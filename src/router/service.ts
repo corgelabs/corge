@@ -218,7 +218,7 @@ export class RouterService {
   }): Promise<unknown> => {
     const { key, wfName, cfg, mode, runTask, parseOut, env, userId, role, parsed, parsedParams, parsedQuery, rawBody, c, wait } =
       opts
-    await this.#guard.enforceGuard(c, cfg, userId, parsed, role)
+    await this.#guard.enforceGuard(c, cfg, userId, parsed, role, rawBody)
     const dedupeKey =
       (cfg.idempotencyKey ? cfg.idempotencyKey(parsed, { userId }) : undefined) ??
       (c?.req.header('idempotency-key')?.trim() || undefined)

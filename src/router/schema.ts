@@ -40,6 +40,7 @@ export interface ResourceGuardConfig<I = any> {
     role: DbRole
     input: I
     env: AppBindings
+    rawBody?: string
     c?: Context<AppEnv>
   }) => boolean | Promise<boolean>
 }

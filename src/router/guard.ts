@@ -162,54 +162,64 @@ export class RouterGuardEngine {
     cfg: BaseRouteConfig,
     userId: EntryId,
     input: unknown,
-    role: DbRole = this.#corge.internals.auth.resolveUserRole(userId)
+    role: DbRole = this.#corge.internals.auth.resolveUserRole(userId),
+    rawBody?: string
   ): Promise<void> => {
     const g = cfg.guard
-    if (!g || !userId) return
+    if (!g) return
     const obj = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>
 
-    this.#enforceFileRefCheck(g.checkFileRef, c, userId, input, obj, role)
+    if (userId) {
+      this.#enforceFileRefCheck(g.checkFileRef, c, userId, input, obj, role)
 
-    if (g.checkCollectionField) {
-      const { collection, param } = g.checkCollectionField
-      const docId = c?.req.param(param) ?? (typeof obj[param] === 'string' ? (obj[param] as string) : '')
-      const doc = await this.#corge.db.read(collection, docId, false, { bypassRbac: true })
-      if (!doc) {
-        return this.#corge.errors.httpError(
-          404,
-          `${collection === 'chat' ? 'Chat' : 'Document'} not found`,
-          'NOT_FOUND'
-        )
+      if (g.checkCollectionField) {
+        const { collection, param } = g.checkCollectionField
+        const docId = c?.req.param(param) ?? (typeof obj[param] === 'string' ? (obj[param] as string) : '')
+        const doc = await this.#corge.db.read(collection, docId, false, { bypassRbac: true })
+        if (!doc) {
+          return this.#corge.errors.httpError(
+            404,
+            `${collection === 'chat' ? 'Chat' : 'Document'} not found`,
+            'NOT_FOUND'
+          )
+        }
+        if (!(await this.#corge.db.canAccess(collection, doc, userId, 'read', role))) {
+          return this.#corge.errors.httpError(403, 'Forbidden', 'FORBIDDEN')
+        }
       }
-      if (!(await this.#corge.db.canAccess(collection, doc, userId, 'read', role))) {
-        return this.#corge.errors.httpError(403, 'Forbidden', 'FORBIDDEN')
-      }
-    }
 
-    if (g.checkUserId) {
-      const targetUserId =
-        typeof g.checkUserId === 'function'
-          ? g.checkUserId(input, c)
-          : typeof obj.userId === 'string'
-            ? obj.userId
-            : undefined
-      if (targetUserId && role !== 'admin' && userId !== CORGE_CONFIG.auth.adminUserId && targetUserId !== userId) {
-        this.#corge.errors.httpError(403, 'Forbidden', 'FORBIDDEN')
+      if (g.checkUserId) {
+        const targetUserId =
+          typeof g.checkUserId === 'function'
+            ? g.checkUserId(input, c)
+            : typeof obj.userId === 'string'
+              ? obj.userId
+              : undefined
+        if (targetUserId && role !== 'admin' && userId !== CORGE_CONFIG.auth.adminUserId && targetUserId !== userId) {
+          this.#corge.errors.httpError(403, 'Forbidden', 'FORBIDDEN')
+        }
+        if (obj.backupBeforeErase && role !== 'admin' && userId !== CORGE_CONFIG.auth.adminUserId) {
+          this.#corge.errors.httpError(403, 'Forbidden', 'FORBIDDEN')
+        }
       }
-      if (obj.backupBeforeErase && role !== 'admin' && userId !== CORGE_CONFIG.auth.adminUserId) {
-        this.#corge.errors.httpError(403, 'Forbidden', 'FORBIDDEN')
-      }
-    }
 
-    if (g.requireEmailVerified && role !== 'admin' && userId !== CORGE_CONFIG.auth.adminUserId) {
-      const authUser = await this.#corge.auth.getUser(userId)
-      if (!authUser?.emailVerified) {
-        this.#corge.errors.httpError(403, 'Email verification required', 'EMAIL_NOT_VERIFIED')
+      if (g.requireEmailVerified && role !== 'admin' && userId !== CORGE_CONFIG.auth.adminUserId) {
+        const authUser = await this.#corge.auth.getUser(userId)
+        if (!authUser?.emailVerified) {
+          this.#corge.errors.httpError(403, 'Email verification required', 'EMAIL_NOT_VERIFIED')
+        }
       }
     }
 
     if (g.custom) {
-      const ok = await g.custom({ userId, role, input, env: this.#corge.env, ...(c ? { c } : {}) })
+      const ok = await g.custom({
+        userId,
+        role,
+        input,
+        env: this.#corge.env,
+        ...(rawBody !== undefined ? { rawBody } : {}),
+        ...(c ? { c } : {})
+      })
       if (ok === false) this.#corge.errors.httpError(403, 'Forbidden', 'FORBIDDEN')
     }
   }
