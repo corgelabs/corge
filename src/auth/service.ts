@@ -84,15 +84,56 @@ export class AuthService {
     await this.#session.recordRevocation(uid, this.#corge.env.isDev)
   }
 
-  listUsers = async (includeDeleted = false): Promise<AuthUser[]> => {
-    const { users } = await this.#session.getAuth().listUsers(1000)
-    return users.map((u) => mapUserRecord(u)).filter((u) => includeDeleted || !u.deleted)
+  listUsersPage = async (opts?: {
+    includeDeleted?: boolean
+    limit?: number
+    pageToken?: string
+  }): Promise<{ users: AuthUser[]; nextPageToken?: string }> => {
+    const pageLimit = Math.min(1000, Math.max(1, opts?.limit ?? 1000))
+    const { users, pageToken } = await this.#session.getAuth().listUsers(pageLimit, opts?.pageToken)
+    const includeDeleted = Boolean(opts?.includeDeleted)
+    const mapped = users.map((u) => mapUserRecord(u)).filter((u) => includeDeleted || !u.deleted)
+    return { users: mapped, ...(pageToken ? { nextPageToken: pageToken } : {}) }
+  }
+
+  listUsers = async (
+    includeDeletedOrOpts: boolean | { includeDeleted?: boolean; limit?: number; pageToken?: string } = false
+  ): Promise<AuthUser[]> => {
+    if (
+      typeof includeDeletedOrOpts === 'object' &&
+      (includeDeletedOrOpts.limit !== undefined || includeDeletedOrOpts.pageToken !== undefined)
+    ) {
+      return (await this.listUsersPage(includeDeletedOrOpts)).users
+    }
+    const includeDeleted =
+      typeof includeDeletedOrOpts === 'boolean' ? includeDeletedOrOpts : Boolean(includeDeletedOrOpts.includeDeleted)
+    const all: AuthUser[] = []
+    let pageToken: string | undefined
+    do {
+      const page = await this.listUsersPage({
+        includeDeleted,
+        limit: 1000,
+        ...(pageToken ? { pageToken } : {})
+      })
+      all.push(...page.users)
+      pageToken = page.nextPageToken
+    } while (pageToken)
+    return all
   }
 
   blockUser = async (
     userId: EntryId = this.#corge.userId,
     blocked = true
   ): Promise<{ userId: EntryId; blocked: boolean }> => {
+    const callerId = this.#corge.userId
+    const isAdmin = this.#corge.role === 'admin' || callerId === CORGE_CONFIG.auth.adminUserId
+    if (!isAdmin && (!blocked || userId !== callerId)) {
+      return this.#corge.errors.httpError(
+        403,
+        'Admin privileges required to unblock users or block another user',
+        'FORBIDDEN'
+      )
+    }
     const auth = this.#session.getAuth()
     this.#session.evictUserTokens(userId)
     await Promise.all([
@@ -118,7 +159,8 @@ export class AuthService {
       {
         method: 'POST',
         headers: { Authorization: `Bearer ${accessToken}`, 'content-type': 'application/json' },
-        body: JSON.stringify({ outputUriPrefix, collectionIds: getRegisteredCollectionNames() })
+        body: JSON.stringify({ outputUriPrefix, collectionIds: getRegisteredCollectionNames() }),
+        signal: AbortSignal.timeout(15_000)
       }
     )
     if (!res.ok) throw new Error(`Firestore exportDocuments failed (${res.status}): ${await res.text()}`)

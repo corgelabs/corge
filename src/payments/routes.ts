@@ -26,26 +26,44 @@ import {
   type SubscribeInput
 } from './schema'
 
+const assertCustomLineItemAdmin = (corge: Corge, custom: unknown): void => {
+  if (custom !== undefined && corge.role !== 'admin') {
+    corge.errors.httpError(403, 'Forbidden: custom line items require admin role', 'FORBIDDEN')
+  }
+}
+
 export const corgePaymentRoutes = {
   'payments.checkout': {
     input: createCheckoutInput,
     output: checkoutSessionResultSchema,
-    handler: async ({ corge, input }: { corge: Corge; input: CreateCheckoutInput }) => corge.payments.createCheckout(input)
+    handler: async ({ corge, input }: { corge: Corge; input: CreateCheckoutInput }) => {
+      assertCustomLineItemAdmin(corge, input.custom)
+      return corge.payments.createCheckout(input)
+    }
   },
   'payments.paymentLink': {
     input: createPaymentLinkInput,
     output: paymentLinkResultSchema,
-    handler: async ({ corge, input }: { corge: Corge; input: CreatePaymentLinkInput }) => corge.payments.createPaymentLink(input)
+    handler: async ({ corge, input }: { corge: Corge; input: CreatePaymentLinkInput }) => {
+      assertCustomLineItemAdmin(corge, input.custom)
+      return corge.payments.createPaymentLink(input)
+    }
   },
   'payments.invoice': {
     input: createInvoiceInput,
     output: invoiceResultSchema,
-    handler: async ({ corge, input }: { corge: Corge; input: CreateInvoiceInput }) => corge.payments.createInvoice(input)
+    handler: async ({ corge, input }: { corge: Corge; input: CreateInvoiceInput }) => {
+      assertCustomLineItemAdmin(corge, input.custom)
+      return corge.payments.createInvoice(input)
+    }
   },
   'payments.charge': {
     input: directChargeInput,
     output: chargeResultSchema,
-    handler: async ({ corge, input }: { corge: Corge; input: DirectChargeInput }) => corge.payments.charge(input)
+    handler: async ({ corge, input }: { corge: Corge; input: DirectChargeInput }) => {
+      assertCustomLineItemAdmin(corge, input.custom)
+      return corge.payments.charge(input)
+    }
   },
   'payments.subscribe': {
     input: subscribeInput,

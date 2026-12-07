@@ -8,7 +8,8 @@ import {
   resolveCloudDbPoolConfig,
   resolvePemValue
 } from '../src/cloud'
-import { corge, pgCore, sqlOps } from '../src/index'
+import { corge } from '../src/index'
+import { pgCore, sqlOps } from '../src/sql'
 import { buildUnifiedToolSchema, splitUnifiedToolInput } from '../src/router/guard'
 import {
   matchesEventPattern,

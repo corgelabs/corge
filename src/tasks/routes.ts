@@ -2,7 +2,7 @@ import type { Context } from 'hono'
 import type { z } from 'zod'
 import { CORGE_CONFIG, type AppEnv } from '../config'
 import { collectionRegistry, getEffectiveRbac } from '../db'
-import { corge } from '../index'
+import type { Corge } from '../index'
 import { CORGE_ROUTE_DEFAULTS, type BaseRouteConfig } from '../router'
 import {
   signalTaskBody,
@@ -149,7 +149,7 @@ export const renderApiContractMarkdown = (meta: RoutesIntrospectionResponse): st
 
 export const buildHealthRoute = () => ({
   mode: 'rest' as const,
-  handler: async () => ({
+  handler: async ({ corge }: { corge: Corge }) => ({
     ok: true,
     status: 'healthy' as const,
     service: CORGE_CONFIG.appName,
@@ -180,7 +180,7 @@ export const buildRoutesListRoute = (routeItems: () => RouteRegistryItem[]) => (
 
 export const buildTaskStatusRoute = () => ({
   mode: 'rest' as const,
-  handler: async ({ c }: { c: Context<AppEnv> }) => {
+  handler: async ({ corge, c }: { corge: Corge; c: Context<AppEnv> }) => {
     const taskId = c.req.param('taskId') ?? ''
     const status = await corge.tasks.status(taskId)
     if (
@@ -215,7 +215,7 @@ export const buildTaskStatusRoute = () => ({
 export const buildTaskSignalRoute = () => ({
   mode: 'rest' as const,
   input: signalTaskBody,
-  handler: async ({ c, input }: { c: Context<AppEnv>; input: z.infer<typeof signalTaskBody> }) => {
+  handler: async ({ corge, c, input }: { corge: Corge; c: Context<AppEnv>; input: z.infer<typeof signalTaskBody> }) => {
     const taskId = c.req.param('taskId') ?? ''
     return corge.tasks.signal(taskId, input.signal, input.payload)
   }
@@ -223,7 +223,7 @@ export const buildTaskSignalRoute = () => ({
 
 export const buildTaskCancelRoute = () => ({
   mode: 'rest' as const,
-  handler: async ({ c }: { c: Context<AppEnv> }) => {
+  handler: async ({ corge, c }: { corge: Corge; c: Context<AppEnv> }) => {
     const taskId = c.req.param('taskId') ?? ''
     return corge.tasks.cancel(taskId)
   }

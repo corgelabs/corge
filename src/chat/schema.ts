@@ -167,6 +167,7 @@ export interface WorkflowToolSpec {
   input: z.ZodType<any>
   mcp?: boolean
   tool?: boolean
+  auth?: AuthLevel
   scopes?: readonly string[]
   execute: (input: any, userId: EntryId, opts?: { signal?: AbortSignal; role?: DbRole }) => Promise<unknown>
 }
@@ -210,6 +211,19 @@ export interface RawAttachmentPart {
   messageIndex?: number
 }
 
+export interface TurnLockParams {
+  chatDocRef: import('firebase-admin/firestore').DocumentReference
+  chatId: string
+  userId: EntryId
+  isAdmin: boolean
+  resolvedAgentId: string
+  requestedAgentId?: string
+  title: string
+  selectedModel: string
+  generationId: string
+  generationController: AbortController
+}
+
 export interface PersistTurnCompletionOpts {
   turn: ReturnType<typeof import('ai').streamText>
   getAccumulatedText: () => string
@@ -229,6 +243,7 @@ export interface PersistTurnCompletionOpts {
   stagedRefs: FileRef[]
   unsubCancelWatch: (() => void) | undefined
   key: string
+  onFinally?: () => void
 }
 
 export const chatIdParam = z.object({ chatId: entryId })

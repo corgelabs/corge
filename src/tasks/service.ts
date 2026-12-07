@@ -1,5 +1,5 @@
 import { Timestamp, type DocumentReference } from 'firebase-admin/firestore'
-import { CORGE_CONFIG } from '../config'
+import { CORGE_CONFIG, type DbRole } from '../config'
 import type { Corge } from '../index'
 import {
   StaleWorkerEpochError,
@@ -36,7 +36,7 @@ export class TasksService {
     if (!data) throw this.#corge.errors.httpError(404, 'Task not found', 'NOT_FOUND')
     const caller = this.#corge.caller
     if (!caller || caller.role === 'admin' || caller.userId === CORGE_CONFIG.auth.adminUserId) return
-    if (typeof data.userId === 'string' && data.userId !== caller.userId) {
+    if (typeof data.userId !== 'string' || !data.userId || data.userId !== caller.userId) {
       throw this.#corge.errors.httpError(403, 'Forbidden', 'FORBIDDEN')
     }
   }
@@ -91,15 +91,12 @@ export class TasksService {
       const currentEpoch = typeof data!.epoch === 'number' ? data!.epoch : 0
       const nextEpoch = wasWaiting ? currentEpoch + 1 : currentEpoch
 
-      tx.set(
-        docRef,
-        {
-          signals,
-          ...(wasWaiting ? { status: 'running', waitingSignal: null, epoch: nextEpoch, activeRunId: null } : {}),
-          updatedAt: new Date().toISOString()
-        },
-        { merge: true }
-      )
+      const patch: Record<string, unknown> = {
+        signals,
+        ...(wasWaiting ? { status: 'running', waitingSignal: null, epoch: nextEpoch, activeRunId: null } : {}),
+        updatedAt: new Date().toISOString()
+      }
+      tx.set(docRef, patch, { mergeFields: Object.keys(patch) })
       return { workflowName, params, wasWaiting, nextEpoch }
     })
 
@@ -163,10 +160,16 @@ export class TasksService {
       replayOnly: true
     })
     const params = (freshData.params as Record<string, unknown> | undefined) ?? {}
+    const ownerUserId =
+      typeof freshData.userId === 'string' && freshData.userId ? freshData.userId : this.#corge.userId
+    const ownerRole = this.#corge.internals.auth.resolveUserRole(
+      ownerUserId,
+      freshData.userRole as DbRole | undefined
+    )
     try {
       await this.#worker.runWithWorkflowContext({ workflow: wfCtx, step: replayStep, env: effectiveEnv }, () =>
         this.#corge.internals.context.run(
-          { env: effectiveEnv, userId: this.#corge.userId, role: this.#corge.role, step: replayStep },
+          { env: effectiveEnv, userId: ownerUserId, role: ownerRole, step: replayStep },
           () => wf.runTask(params, replayStep)
         )
       )
@@ -192,16 +195,13 @@ export class TasksService {
 
       const currentEpoch = typeof data!.epoch === 'number' ? data!.epoch : 0
       const nextEpoch = currentEpoch + 1
-      tx.set(
-        docRef,
-        {
-          status: 'compensating',
-          epoch: nextEpoch,
-          activeRunId: null,
-          updatedAt: new Date().toISOString()
-        },
-        { merge: true }
-      )
+      const patch = {
+        status: 'compensating',
+        epoch: nextEpoch,
+        activeRunId: null,
+        updatedAt: new Date().toISOString()
+      }
+      tx.set(docRef, patch, { mergeFields: Object.keys(patch) })
       return { alreadyTerminal: false as const, nextEpoch, data: data! }
     })
 
@@ -222,15 +222,20 @@ export class TasksService {
       const freshData = (freshSnap?.data() as Record<string, unknown> | undefined) ?? txResult.data
       await this.#replayUncompensatedSteps(taskId, docRef, freshData, isDev)
 
-      await docRef.set(
-        {
+      await db.runTransaction(async (tx) => {
+        const snap = await tx.get(docRef)
+        const data = snap.data()
+        const docEpoch = typeof data?.epoch === 'number' ? data.epoch : undefined
+        if (docEpoch !== txResult.nextEpoch || data?.status !== 'compensating') return
+        const patch = {
           status: 'cancelled',
+          epoch: txResult.nextEpoch,
           activeRunId: null,
           error: 'Cancelled by caller',
           updatedAt: new Date().toISOString()
-        },
-        { merge: true }
-      )
+        }
+        tx.set(docRef, patch, { mergeFields: Object.keys(patch) })
+      })
     }
 
     return { taskId, status: 'cancelled' }

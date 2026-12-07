@@ -1,5 +1,6 @@
 import { applicationDefault } from 'firebase-admin/app'
-import { CORGE_CONFIG } from '../config'
+import { CORGE_CONFIG, type CorgeConfig } from '../config'
+import { resolveEnvScopedKey } from '../utils'
 
 const REQUIRED_APIS = [
   'documentai.googleapis.com',
@@ -10,10 +11,14 @@ const REQUIRED_APIS = [
 ] as const
 
 const GEMINI_KEY_DISPLAY_NAME = 'corge-gemini-decisions-key'
+const GCP_FETCH_TIMEOUT_MS = 15_000
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
 
 type GcpHeaders = Record<string, string>
+
+const gcpFetch = (url: string, init?: RequestInit): Promise<Response> =>
+  fetch(url, { ...init, signal: init?.signal ?? AbortSignal.timeout(GCP_FETCH_TIMEOUT_MS) })
 
 const ensureGoogleApisEnabled = async (project: string, headers: GcpHeaders): Promise<void> => {
   const enabled = new Set<string>()
@@ -22,7 +27,7 @@ const ensureGoogleApisEnabled = async (project: string, headers: GcpHeaders): Pr
     const url = `https://serviceusage.googleapis.com/v1/projects/${project}/services?filter=state:ENABLED&pageSize=200${
       pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''
     }`
-    const res = await fetch(url, { headers })
+    const res = await gcpFetch(url, { headers })
     if (!res.ok) break
     const data = (await res.json()) as {
       services?: { name?: string; config?: { name?: string } }[]
@@ -39,7 +44,7 @@ const ensureGoogleApisEnabled = async (project: string, headers: GcpHeaders): Pr
   if (missing.length === 0) return
 
   console.log(`i  gcp: enabling required APIs (${missing.join(', ')})...`)
-  const enableRes = await fetch(`https://serviceusage.googleapis.com/v1/projects/${project}/services:batchEnable`, {
+  const enableRes = await gcpFetch(`https://serviceusage.googleapis.com/v1/projects/${project}/services:batchEnable`, {
     method: 'POST',
     headers,
     body: JSON.stringify({ serviceIds: missing })
@@ -51,22 +56,22 @@ const ensureGoogleApisEnabled = async (project: string, headers: GcpHeaders): Pr
   let op = (await enableRes.json()) as { name?: string; done?: boolean }
   for (let i = 0; i < 40 && !op.done && op.name; i++) {
     await sleep(1_500)
-    const poll = await fetch(`https://serviceusage.googleapis.com/v1/${op.name}`, { headers })
+    const poll = await gcpFetch(`https://serviceusage.googleapis.com/v1/${op.name}`, { headers })
     if (poll.ok) op = (await poll.json()) as { name?: string; done?: boolean }
   }
   await sleep(2_500)
   console.log('✔  gcp: required APIs enabled')
 }
 
-const ensureDocAiProcessor = async (project: string, headers: GcpHeaders): Promise<void> => {
-  const loc = CORGE_CONFIG.ai.vertex.docAiLocation || 'eu'
-  const displayName = CORGE_CONFIG.ai.vertex.docAiProcessorDisplayName || 'corge-ocr'
-  if (CORGE_CONFIG.ai.vertex.docAiProcessorId) return
+const ensureDocAiProcessor = async (project: string, headers: GcpHeaders, config: CorgeConfig): Promise<void> => {
+  const loc = config.ai.vertex.docAiLocation || 'eu'
+  const displayName = config.ai.vertex.docAiProcessorDisplayName || 'corge-ocr'
+  if (config.ai.vertex.docAiProcessorId) return
   const parentUrl = `https://${loc}-documentai.googleapis.com/v1/projects/${project}/locations/${loc}/processors`
 
   let listData: { processors?: { name?: string; displayName?: string; type?: string; state?: string }[] } | undefined
   for (let attempt = 0; attempt < 4; attempt++) {
-    const res = await fetch(`${parentUrl}?pageSize=100`, { headers })
+    const res = await gcpFetch(`${parentUrl}?pageSize=100`, { headers })
     if (res.ok) {
       listData = (await res.json()) as typeof listData
       break
@@ -84,7 +89,7 @@ const ensureDocAiProcessor = async (project: string, headers: GcpHeaders): Promi
   if (existing) return
 
   console.log(`i  documentai: creating OCR_PROCESSOR "${displayName}" in ${loc}...`)
-  const createRes = await fetch(parentUrl, {
+  const createRes = await gcpFetch(parentUrl, {
     method: 'POST',
     headers,
     body: JSON.stringify({ displayName, type: 'OCR_PROCESSOR' })
@@ -101,16 +106,17 @@ const ensureSecretRuntimeIam = async (
   project: string,
   secretId: string,
   versionResourceName: string | undefined,
-  headers: GcpHeaders
+  headers: GcpHeaders,
+  config: CorgeConfig
 ): Promise<void> => {
   const projectNumber = /^projects\/(\d+)\//.exec(versionResourceName ?? '')?.[1]
   const targetMembers = new Set<string>()
   if (projectNumber) targetMembers.add(`serviceAccount:${projectNumber}-compute@developer.gserviceaccount.com`)
-  if (CORGE_CONFIG.serviceAccount) targetMembers.add(`serviceAccount:${CORGE_CONFIG.serviceAccount}`)
+  if (config.serviceAccount) targetMembers.add(`serviceAccount:${config.serviceAccount}`)
   if (targetMembers.size === 0) return
 
   const policyUrl = `https://secretmanager.googleapis.com/v1/projects/${project}/secrets/${secretId}`
-  const getRes = await fetch(`${policyUrl}:getIamPolicy`, { headers })
+  const getRes = await gcpFetch(`${policyUrl}:getIamPolicy`, { headers })
   if (!getRes.ok) return
   const policy = (await getRes.json()) as {
     version?: number
@@ -132,31 +138,16 @@ const ensureSecretRuntimeIam = async (
   }
   if (!changed) return
 
-  await fetch(`${policyUrl}:setIamPolicy`, {
+  await gcpFetch(`${policyUrl}:setIamPolicy`, {
     method: 'POST',
     headers,
     body: JSON.stringify({ policy: { ...policy, bindings } })
   })
 }
 
-const ensureGeminiApiKeySecret = async (project: string, headers: GcpHeaders): Promise<void> => {
-  const secretCheck = await fetch(
-    `https://secretmanager.googleapis.com/v1/projects/${project}/secrets/GEMINI_API_KEY/versions/latest:access`,
-    { headers }
-  )
-  if (secretCheck.ok) {
-    const existingSecret = (await secretCheck.json()) as { name?: string; payload?: { data?: string } }
-    if (existingSecret.payload?.data) {
-      await ensureSecretRuntimeIam(project, 'GEMINI_API_KEY', existingSecret.name, headers)
-      return
-    }
-  }
-
-  console.log('i  gemini: provisioning restricted GEMINI_API_KEY for Generative Language / Decisions API...')
+const findOrCreateGeminiApiKey = async (project: string, headers: GcpHeaders): Promise<string> => {
   const keysBase = `https://apikeys.googleapis.com/v2/projects/${project}/locations/global/keys`
-  let keyResourceName = ''
-
-  const listKeysRes = await fetch(`${keysBase}?pageSize=100`, { headers })
+  const listKeysRes = await gcpFetch(`${keysBase}?pageSize=100`, { headers })
   if (listKeysRes.ok) {
     const listKeysData = (await listKeysRes.json()) as {
       keys?: { name?: string; displayName?: string; deleteTime?: string }[]
@@ -164,60 +155,46 @@ const ensureGeminiApiKeySecret = async (project: string, headers: GcpHeaders): P
     const found = (listKeysData.keys ?? []).find(
       (k) => k.displayName === GEMINI_KEY_DISPLAY_NAME && !k.deleteTime && k.name
     )
-    if (found?.name) keyResourceName = found.name
+    if (found?.name) return found.name
   }
 
-  if (!keyResourceName) {
-    const createKeyRes = await fetch(keysBase, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        displayName: GEMINI_KEY_DISPLAY_NAME,
-        restrictions: {
-          apiTargets: [{ service: 'generativelanguage.googleapis.com' }]
-        }
-      })
+  const createKeyRes = await gcpFetch(keysBase, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      displayName: GEMINI_KEY_DISPLAY_NAME,
+      restrictions: { apiTargets: [{ service: 'generativelanguage.googleapis.com' }] }
     })
-    if (!createKeyRes.ok) {
-      console.warn(`⚠  gemini: failed to create GCP API key (${createKeyRes.status}): ${await createKeyRes.text()}`)
-      return
-    }
-    let op = (await createKeyRes.json()) as { name?: string; done?: boolean; response?: { name?: string } }
-    for (let i = 0; i < 30 && !op.done && op.name; i++) {
-      await sleep(1_000)
-      const poll = await fetch(`https://apikeys.googleapis.com/v2/${op.name}`, { headers })
-      if (poll.ok) op = (await poll.json()) as typeof op
-    }
-    keyResourceName = op.response?.name ?? ''
+  })
+  if (!createKeyRes.ok) {
+    console.warn(`⚠  gemini: failed to create GCP API key (${createKeyRes.status}): ${await createKeyRes.text()}`)
+    return ''
   }
-
-  if (!keyResourceName) {
-    console.warn('⚠  gemini: API key creation returned empty resource name')
-    return
+  let op = (await createKeyRes.json()) as { name?: string; done?: boolean; response?: { name?: string } }
+  for (let i = 0; i < 30 && !op.done && op.name; i++) {
+    await sleep(1_000)
+    const poll = await gcpFetch(`https://apikeys.googleapis.com/v2/${op.name}`, { headers })
+    if (poll.ok) op = (await poll.json()) as typeof op
   }
+  return op.response?.name ?? ''
+}
 
-  const keyStrRes = await fetch(`https://apikeys.googleapis.com/v2/${keyResourceName}/keyString`, { headers })
-  if (!keyStrRes.ok) {
-    console.warn(`⚠  gemini: failed to read keyString (${keyStrRes.status}): ${await keyStrRes.text()}`)
-    return
-  }
-  const { keyString } = (await keyStrRes.json()) as { keyString?: string }
-  if (!keyString) return
-
-  const createSecretRes = await fetch(
+const storeGeminiSecretVersion = async (
+  project: string,
+  keyString: string,
+  headers: GcpHeaders,
+  config: CorgeConfig
+): Promise<void> => {
+  const createSecretRes = await gcpFetch(
     `https://secretmanager.googleapis.com/v1/projects/${project}/secrets?secretId=GEMINI_API_KEY`,
-    {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ replication: { automatic: {} } })
-    }
+    { method: 'POST', headers, body: JSON.stringify({ replication: { automatic: {} } }) }
   )
   if (!createSecretRes.ok && createSecretRes.status !== 409) {
     console.warn(`⚠  gemini: failed to create GEMINI_API_KEY secret (${createSecretRes.status})`)
     return
   }
 
-  const addVerRes = await fetch(
+  const addVerRes = await gcpFetch(
     `https://secretmanager.googleapis.com/v1/projects/${project}/secrets/GEMINI_API_KEY:addVersion`,
     {
       method: 'POST',
@@ -230,63 +207,124 @@ const ensureGeminiApiKeySecret = async (project: string, headers: GcpHeaders): P
     return
   }
   const addedVer = (await addVerRes.json()) as { name?: string }
-  await ensureSecretRuntimeIam(project, 'GEMINI_API_KEY', addedVer.name, headers)
+  await ensureSecretRuntimeIam(project, 'GEMINI_API_KEY', addedVer.name, headers, config)
   console.log('✔  gemini: stored GEMINI_API_KEY in GCP Secret Manager')
 }
 
-const ensureCloudTasksShardQueues = async (
-  project: string,
-  target: 'prod' | 'dev',
-  headers: GcpHeaders
-): Promise<void> => {
-  const shardsCount = Math.max(1, CORGE_CONFIG.tasks.defaultShardsCount)
-  if (shardsCount <= 1) return
-  const region = CORGE_CONFIG.region
-  const baseQueueId = target === 'prod' ? `${project}-tasks` : `${project}-tasks-dev`
-  const parentLoc = `projects/${project}/locations/${region}`
+const ensureGeminiApiKeySecret = async (project: string, headers: GcpHeaders, config: CorgeConfig): Promise<void> => {
+  const secretCheck = await gcpFetch(
+    `https://secretmanager.googleapis.com/v1/projects/${project}/secrets/GEMINI_API_KEY/versions/latest:access`,
+    { headers }
+  )
+  if (secretCheck.ok) {
+    const existingSecret = (await secretCheck.json()) as { name?: string; payload?: { data?: string } }
+    if (existingSecret.payload?.data) {
+      await ensureSecretRuntimeIam(project, 'GEMINI_API_KEY', existingSecret.name, headers, config)
+      return
+    }
+  }
 
+  console.log('i  gemini: provisioning restricted GEMINI_API_KEY for Generative Language / Decisions API...')
+  const keyResourceName = await findOrCreateGeminiApiKey(project, headers)
+  if (!keyResourceName) {
+    console.warn('⚠  gemini: API key creation returned empty resource name')
+    return
+  }
+  const keyStrRes = await gcpFetch(`https://apikeys.googleapis.com/v2/${keyResourceName}/keyString`, { headers })
+  if (!keyStrRes.ok) {
+    console.warn(`⚠  gemini: failed to read keyString (${keyStrRes.status}): ${await keyStrRes.text()}`)
+    return
+  }
+  const { keyString } = (await keyStrRes.json()) as { keyString?: string }
+  if (keyString) await storeGeminiSecretVersion(project, keyString, headers, config)
+}
+
+const listExistingCloudQueues = async (parentLoc: string, headers: GcpHeaders): Promise<Set<string> | undefined> => {
   const existing = new Set<string>()
   let pageToken = ''
   do {
     const url = `https://cloudtasks.googleapis.com/v2/${parentLoc}/queues?pageSize=100${
       pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''
     }`
-    const res = await fetch(url, { headers })
-    if (!res.ok) return
+    const res = await gcpFetch(url, { headers })
+    if (!res.ok) return undefined
     const data = (await res.json()) as { queues?: { name?: string }[]; nextPageToken?: string }
     for (const q of data.queues ?? []) {
       if (q.name) existing.add(q.name)
     }
     pageToken = data.nextPageToken ?? ''
   } while (pageToken)
+  return existing
+}
 
-  const missing: string[] = []
+const ensureCloudTasksQueues = async (
+  project: string,
+  target: 'prod' | 'dev',
+  headers: GcpHeaders,
+  config: CorgeConfig
+): Promise<void> => {
+  const region = config.region
+  const parentLoc = `projects/${project}/locations/${region}`
+  const existing = await listExistingCloudQueues(parentLoc, headers)
+  if (!existing) return
+
+  const shardsCount = Math.max(1, config.tasks.defaultShardsCount)
+  const baseQueueId = target === 'prod' ? `${project}-tasks` : `${project}-tasks-dev`
+  const toCreate: Array<{
+    name: string
+    rateLimits: { maxDispatchesPerSecond: number; maxConcurrentDispatches: number }
+    retryConfig: { maxAttempts: number; minBackoff: string; maxBackoff: string }
+  }> = []
+
   for (let idx = 1; idx < shardsCount; idx++) {
-    const fullName = `${parentLoc}/queues/${baseQueueId}-${String(idx).padStart(2, '0')}`
-    if (!existing.has(fullName)) missing.push(fullName)
+    const name = `${parentLoc}/queues/${baseQueueId}-${String(idx).padStart(2, '0')}`
+    if (!existing.has(name)) {
+      toCreate.push({
+        name,
+        rateLimits: { maxDispatchesPerSecond: 500, maxConcurrentDispatches: 1000 },
+        retryConfig: { maxAttempts: config.tasks.maxAttempts, minBackoff: '2s', maxBackoff: '20s' }
+      })
+    }
   }
-  if (missing.length === 0) return
 
-  console.log(`i  cloudtasks: provisioning ${missing.length} shard queue(s) for ${baseQueueId} in ${region}...`)
+  if (config.cloud.tasks.enabled !== false) {
+    const isDev = target === 'dev'
+    const customQueue = resolveEnvScopedKey(config.cloud.tasks.queue, isDev)
+    const scheduledQueueId = customQueue ?? `${project}-scheduled${isDev ? '-dev' : ''}`
+    const scheduledName = `${parentLoc}/queues/${scheduledQueueId}`
+    if (!existing.has(scheduledName)) {
+      toCreate.push({
+        name: scheduledName,
+        rateLimits: {
+          maxDispatchesPerSecond: config.cloud.tasks.maxDispatchesPerSecond,
+          maxConcurrentDispatches: config.cloud.tasks.maxConcurrentDispatches
+        },
+        retryConfig: { maxAttempts: config.cloud.tasks.maxAttempts, minBackoff: '5s', maxBackoff: '60s' }
+      })
+    }
+  }
+
+  if (toCreate.length === 0) return
+  console.log(`i  cloudtasks: provisioning ${toCreate.length} queue(s) in ${region}...`)
   await Promise.all(
-    missing.map(async (name) => {
-      const res = await fetch(`https://cloudtasks.googleapis.com/v2/${parentLoc}/queues`, {
+    toCreate.map(async (queueBody) => {
+      const res = await gcpFetch(`https://cloudtasks.googleapis.com/v2/${parentLoc}/queues`, {
         method: 'POST',
         headers,
-        body: JSON.stringify({
-          name,
-          rateLimits: { maxDispatchesPerSecond: 500, maxConcurrentDispatches: 1000 },
-          retryConfig: { maxAttempts: CORGE_CONFIG.tasks.maxAttempts, minBackoff: '2s', maxBackoff: '20s' }
-        })
+        body: JSON.stringify(queueBody)
       })
       if (!res.ok && res.status !== 409) {
-        console.warn(`⚠  cloudtasks: failed to create ${name} (${res.status}): ${await res.text()}`)
+        console.warn(`⚠  cloudtasks: failed to create ${queueBody.name} (${res.status}): ${await res.text()}`)
       }
     })
   )
 }
 
-export const provisionCorgeGcpInfra = async (project: string, target: 'prod' | 'dev'): Promise<void> => {
+export const provisionCorgeGcpInfra = async (
+  project: string,
+  target: 'prod' | 'dev',
+  config: CorgeConfig = CORGE_CONFIG
+): Promise<void> => {
   const { access_token } = await applicationDefault().getAccessToken()
   if (!access_token) return
   const headers: GcpHeaders = {
@@ -296,13 +334,15 @@ export const provisionCorgeGcpInfra = async (project: string, target: 'prod' | '
   }
 
   const activeAiProviders = [
-    ...new Set([CORGE_CONFIG.ai.provider, ...(CORGE_CONFIG.ai.fallbackProviders ?? []).slice(0, 2)])
+    ...new Set([config.ai.provider, ...(config.ai.fallbackProviders ?? []).slice(0, 2)])
   ]
   const usesVertex = activeAiProviders.includes('vertex')
 
   await ensureGoogleApisEnabled(project, headers)
   await Promise.all([
-    ...(usesVertex ? [ensureDocAiProcessor(project, headers), ensureGeminiApiKeySecret(project, headers)] : []),
-    ensureCloudTasksShardQueues(project, target, headers)
+    ...(usesVertex
+      ? [ensureDocAiProcessor(project, headers, config), ensureGeminiApiKeySecret(project, headers, config)]
+      : []),
+    ensureCloudTasksQueues(project, target, headers, config)
   ])
 }

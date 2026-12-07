@@ -1,16 +1,10 @@
 import { z } from 'zod'
 import type { DbRole } from '../config'
+import { buildUnifiedToolSchema } from '../router'
+import { isScopeMatch } from '../utils'
 import type { CodeSearchInput, CodeSearchResult, CodeSearchRouteItem, RegisteredRouteRuntime } from './schema'
 
-export const isScopeMatch = (
-  requiredScopes: readonly string[] | undefined,
-  callerScopes: readonly string[] | undefined
-): boolean => {
-  if (!requiredScopes || requiredScopes.length === 0) return true
-  if (!callerScopes || callerScopes.length === 0) return false
-  if (callerScopes.includes('*')) return true
-  return requiredScopes.some((req) => callerScopes.includes(req))
-}
+export { isScopeMatch }
 
 const jsonSchemaToTs = (schema: Record<string, unknown> | undefined, depth = 0): string => {
   if (!schema || depth > 4) return 'unknown'
@@ -39,33 +33,17 @@ const jsonSchemaToTs = (schema: Record<string, unknown> | undefined, depth = 0):
     const entries = Object.entries(props)
     if (entries.length === 0) return 'Record<string, unknown>'
     const fields = entries.map(
-      ([k, v]) => `${/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(k) ? k : JSON.stringify(k)}${required.has(k) ? '' : '?'}: ${jsonSchemaToTs(v, depth + 1)}`
+      ([k, v]) =>
+        `${/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(k) ? k : JSON.stringify(k)}${required.has(k) ? '' : '?'}: ${jsonSchemaToTs(v, depth + 1)}`
     )
     return `{ ${fields.join('; ')} }`
   }
   return 'unknown'
 }
 
-const mergeRouteToolSchema = (rt: RegisteredRouteRuntime): z.ZodType<any> => {
-  const stripSet = new Set(rt.cfg.mcpStripFields ?? [])
-  const mergedShape: Record<string, z.ZodType<any>> = {}
-  const addShape = (schema: z.ZodType<any> | undefined) => {
-    if (!(schema instanceof z.ZodObject)) return false
-    for (const [k, v] of Object.entries(schema.shape as Record<string, z.ZodType<any>>)) {
-      if (!stripSet.has(k)) mergedShape[k] = v
-    }
-    return true
-  }
-  const hasParams = addShape(rt.cfg.params)
-  const hasQuery = addShape(rt.cfg.query)
-  const hasObjInput = addShape(rt.cfg.input)
-  if (!hasParams && !hasQuery && rt.cfg.input && !hasObjInput) return rt.cfg.input
-  return z.object(mergedShape)
-}
-
 const routeInputToTs = (rt: RegisteredRouteRuntime): string => {
   try {
-    const schema = mergeRouteToolSchema(rt)
+    const { schema } = buildUnifiedToolSchema(rt.cfg)
     const raw = z.toJSONSchema(schema, { unrepresentable: 'any' }) as Record<string, unknown>
     return jsonSchemaToTs(raw, 0)
   } catch {
@@ -134,9 +112,7 @@ export const buildCodeSearchResult = (opts: {
     .map((x) => x.item)
 
   const includeDts = opts.input.includeDts !== false
-  const dts = includeDts
-    ? renderScopedDts(matchedRoutes, opts.sdkNamespaces, opts.role)
-    : ''
+  const dts = includeDts ? renderScopedDts(matchedRoutes, opts.sdkNamespaces, opts.role) : ''
 
   return {
     role: opts.role,
@@ -152,7 +128,9 @@ const renderScopedDts = (
   sdkNamespaces: readonly string[],
   role: DbRole
 ): string => {
-  const routeLines = routes.map((r) => `    /** ${r.description.replace(/\*\//g, '* /').slice(0, 180)} */\n    ${r.signature}`)
+  const routeLines = routes.map(
+    (r) => `    /** ${r.description.replace(/\*\//g, '* /').slice(0, 180)} */\n    ${r.signature}`
+  )
   const blocks: string[] = [
     'declare const ctx: { userId: string; role: "admin" | "user" | "anon"; scopes: string[]; isDev: boolean; input: unknown; dryRun: boolean; chainDepth: number; taskId?: string; now: string }',
     'declare const corge: {',
@@ -184,20 +162,31 @@ const renderScopedDts = (
     }
     if (sdkNamespaces.includes('cloud.push')) {
       cloudParts.push(
-        'push: { send(input: { token: string; title?: string; body?: string; link?: string; badge?: number; silent?: boolean; data?: Record<string, string> }): Promise<{ delivered: boolean; messageId?: string; permanentTokenError: boolean; status: number }> }'
+        'push: { send(input: { token: string; title?: string; body?: string; link?: string; badge?: number; silent?: boolean; data?: Record<string, string> }): Promise<{ delivered: boolean; messageId?: string; permanentTokenError: boolean; status: number }>; sendBatch(inputs: Array<{ token: string; title?: string; body?: string; link?: string; badge?: number; silent?: boolean; data?: Record<string, string> }>): Promise<{ total: number; delivered: number; failed: number; permanentTokenErrors: number; results: Array<{ delivered: boolean; messageId?: string; permanentTokenError: boolean; status: number }> }> }'
       )
     }
     blocks.push(`  cloud: { ${cloudParts.join('; ')} }`)
   }
   if (role === 'admin') {
     if (sdkNamespaces.includes('ai')) {
-      blocks.push('  ai: { generate(prompt: string, opts?: Record<string, unknown>): Promise<unknown>; decide(state: unknown, questions: Record<string, unknown>): Promise<unknown>; embed(text: string): Promise<number[] | null> }')
+      blocks.push(
+        '  ai: { generate(prompt: string, opts?: Record<string, unknown>): Promise<unknown>; decide(state: unknown, questions: Record<string, unknown>): Promise<unknown>; embed(text: string): Promise<number[] | null> }'
+      )
     }
     if (sdkNamespaces.includes('emails')) {
-      blocks.push('  emails: { send(input: Record<string, unknown>): Promise<unknown>; sendBatch(inputs: Record<string, unknown>[]): Promise<unknown> }')
+      blocks.push(
+        '  emails: { send(input: Record<string, unknown>): Promise<unknown>; sendBatch(inputs: Record<string, unknown>[]): Promise<unknown> }'
+      )
+    }
+    if (sdkNamespaces.includes('payments')) {
+      blocks.push(
+        '  payments: { getSubscription(userId?: string): Promise<unknown>; getUsage(userId?: string): Promise<unknown>; checkQuota(metric?: string, requiredAmount?: number, userId?: string, throwOnExceeded?: boolean): Promise<unknown> }'
+      )
     }
     if (sdkNamespaces.includes('webhooks')) {
-      blocks.push('  webhooks: { emit(eventType: string, payload: Record<string, unknown>, opts?: { eventId?: string; isDev?: boolean }): Promise<unknown> }')
+      blocks.push(
+        '  webhooks: { emit(eventType: string, payload: Record<string, unknown>, opts?: { eventId?: string; isDev?: boolean }): Promise<unknown> }'
+      )
     }
   }
 

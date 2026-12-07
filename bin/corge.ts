@@ -55,7 +55,8 @@ switch (command) {
         '  corge check                Run tsc --noEmit in workspace',
         '  corge init                 Scaffold consumer project structure',
         '  corge link [path]          Link local corgelabs/corge checkout into node_modules',
-        '  corge unlink               Restore published @corgelabs/corge from npm'
+        '  corge unlink               Restore published @corgelabs/corge from npm',
+        '  corge env [SECRETS] -- cmd Run command with GCP Secret Manager env vars injected'
       ].join('\n')
     )
     if (command && command !== '--help' && command !== '-h') {

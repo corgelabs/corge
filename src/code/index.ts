@@ -1,7 +1,8 @@
 export * from './schema'
-export { buildCodeSearchResult, isRouteCallableInCodeMode, isScopeMatch } from './dts'
+export { isScopeMatch } from '../utils'
+export { isRouteCallableInCodeMode } from './dts'
 export { corgeCodeRoutes } from './routes'
-export { prepareSandboxSource, runCodeInWasmSandbox, type RunSandboxOptions, type SandboxRpcDispatcher } from './sandbox'
+export type { RunSandboxOptions, SandboxRpcDispatcher } from './sandbox'
 export {
   CodeModeService,
   getCallerScopesResolver,

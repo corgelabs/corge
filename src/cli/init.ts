@@ -92,6 +92,19 @@ export const initConsumerProject = (cwd = process.cwd()): void => {
   )
 
   writeIfMissing(
+    'firebase.json',
+    JSON.stringify(
+      {
+        functions: [{ source: '.', configDir: 'dist', codebase: 'dev', runtime: 'nodejs24' }],
+        firestore: [{ database: '(default)', rules: 'firestore.rules', indexes: 'firestore.indexes.json' }],
+        storage: [{ bucket: 'default', rules: 'storage.rules' }]
+      },
+      null,
+      2
+    ) + '\n'
+  )
+
+  writeIfMissing(
     'src/index.ts',
     [
       "import { corge } from '@corgelabs/corge'",

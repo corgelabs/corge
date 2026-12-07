@@ -5,7 +5,8 @@ import { CORGE_CONFIG, type AppEnv, type DbRole } from '../config'
 import type { EntryId } from '../db'
 import type { Corge } from '../index'
 import type { AuthUser, CachedTokenEntry, UserAuthMetaRecord } from './schema'
-import { fetchIdentityToolkit, normalizeDate, parseLinkedProviders, resolveTokenRole } from './utils'
+import { getUserAuthMetaDoc, upsertUserAuthMetaDoc } from './meta'
+import { fetchIdentityToolkit, resolveTokenRole } from './utils'
 
 type InternalVerifier = { signatureVerifier?: { keyFetcher?: { fetchPublicKeys?: () => Promise<unknown> } } }
 let authWarmPromise: Promise<unknown> | undefined
@@ -179,9 +180,7 @@ export class AuthSessionEngine {
           for (const [uid, revokedAt] of Object.entries(remote)) {
             if (typeof revokedAt === 'number') this.evictUserTokens(uid, revokedAt)
           }
-        } catch {
-          state.lastSyncedAt = Date.now()
-        }
+        } catch {}
         return state.revokedUsers
       },
       { scope: 'global' }
@@ -199,7 +198,8 @@ export class AuthSessionEngine {
     let hit = tokenCache.get(token)
     if (hit && hit.exp > Date.now()) {
       if (Date.now() - state.lastSyncedAt >= REVOCATION_SYNC_TTL_MS) {
-        void this.syncRevocations(targetIsDev)
+        if (checkRevoked) await this.syncRevocations(targetIsDev)
+        else void this.syncRevocations(targetIsDev)
       }
       const revokedAt = state.revokedUsers[hit.uid]
       if (typeof revokedAt === 'number' && revokedAt >= hit.cachedAt) {
@@ -234,94 +234,15 @@ export class AuthSessionEngine {
     )
   }
 
-  getUserAuthMeta = async (uid: EntryId, isDev?: boolean): Promise<UserAuthMetaRecord | undefined> => {
-    if (!uid) return undefined
-    try {
-      const snap = await this.#corge.db
-        .firestore(this.resolveDefaultIsDev(isDev))
-        .collection('user_auth_meta')
-        .doc(uid)
-        .get()
-      if (!snap.exists) return undefined
-      const raw = snap.data() as Record<string, unknown> | undefined
-      if (!raw || raw.deleted === true) return undefined
-      const linkedProviders = parseLinkedProviders(raw.linkedProviders)
-      return {
-        ...(typeof raw.email === 'string' || raw.email === null ? { email: raw.email } : {}),
-        ...(typeof raw.emailVerified === 'boolean' ? { emailVerified: raw.emailVerified } : {}),
-        ...(typeof raw.name === 'string' || raw.name === null ? { name: raw.name } : {}),
-        ...(typeof raw.avatarUrl === 'string' || raw.avatarUrl === null ? { avatarUrl: raw.avatarUrl } : {}),
-        ...(typeof raw.recoveryEmail === 'string' || raw.recoveryEmail === null
-          ? { recoveryEmail: raw.recoveryEmail }
-          : {}),
-        ...(typeof raw.recoveryEmailVerified === 'boolean'
-          ? { recoveryEmailVerified: raw.recoveryEmailVerified }
-          : {}),
-        ...(linkedProviders.length > 0 ? { linkedProviders } : {}),
-        ...(Array.isArray(raw.providerKeys) ? { providerKeys: raw.providerKeys.map(String) } : {}),
-        createdAt: normalizeDate(raw.createdAt),
-        updatedAt: normalizeDate(raw.updatedAt)
-      }
-    } catch {
-      return undefined
-    }
-  }
+  getUserAuthMeta = (uid: EntryId, isDev?: boolean): Promise<UserAuthMetaRecord | undefined> =>
+    getUserAuthMetaDoc(this.#corge.db.firestore(this.resolveDefaultIsDev(isDev)), uid)
 
-  upsertUserAuthMeta = async (
+  upsertUserAuthMeta = (
     uid: EntryId,
     patch: Partial<UserAuthMetaRecord>,
     isDev?: boolean
-  ): Promise<UserAuthMetaRecord> => {
-    const db = this.#corge.db.firestore(this.resolveDefaultIsDev(isDev))
-    const docRef = db.collection('user_auth_meta').doc(uid)
-    const now = new Date()
-    let merged: UserAuthMetaRecord = { ...patch, updatedAt: now }
-    await db.runTransaction(async (tx) => {
-      const snap = await tx.get(docRef)
-      const existing = snap.exists ? (snap.data() as Record<string, unknown>) : undefined
-      const createdAt = existing?.createdAt ? normalizeDate(existing.createdAt, now) : now
-      const existingProviders = parseLinkedProviders(existing?.linkedProviders, now)
-      const nextProviders = patch.linkedProviders ?? existingProviders
-      const providerKeys = Array.from(
-        new Set([
-          ...(Array.isArray(existing?.providerKeys) ? existing.providerKeys.map(String) : []),
-          ...(patch.providerKeys ?? []),
-          ...nextProviders.map((p) => `${p.provider}:${p.providerUserId}`)
-        ])
-      )
-      const nextDoc: Record<string, unknown> = {
-        id: uid,
-        deleted: false,
-        email: patch.email !== undefined ? patch.email : (existing?.email ?? null),
-        emailVerified: patch.emailVerified !== undefined ? patch.emailVerified : Boolean(existing?.emailVerified),
-        name: patch.name !== undefined ? patch.name : (existing?.name ?? null),
-        avatarUrl: patch.avatarUrl !== undefined ? patch.avatarUrl : (existing?.avatarUrl ?? null),
-        recoveryEmail: patch.recoveryEmail !== undefined ? patch.recoveryEmail : (existing?.recoveryEmail ?? null),
-        recoveryEmailVerified:
-          patch.recoveryEmailVerified !== undefined
-            ? patch.recoveryEmailVerified
-            : Boolean(existing?.recoveryEmailVerified),
-        linkedProviders: nextProviders,
-        providerKeys,
-        createdAt,
-        updatedAt: now
-      }
-      tx.set(docRef, nextDoc, { merge: true })
-      merged = {
-        email: nextDoc.email as string | null,
-        emailVerified: nextDoc.emailVerified as boolean,
-        name: nextDoc.name as string | null,
-        avatarUrl: nextDoc.avatarUrl as string | null,
-        recoveryEmail: nextDoc.recoveryEmail as string | null,
-        recoveryEmailVerified: nextDoc.recoveryEmailVerified as boolean,
-        linkedProviders: nextProviders,
-        providerKeys,
-        createdAt,
-        updatedAt: now
-      }
-    })
-    return merged
-  }
+  ): Promise<UserAuthMetaRecord> =>
+    upsertUserAuthMetaDoc(this.#corge.db.firestore(this.resolveDefaultIsDev(isDev)), uid, patch)
 
   setSessionCookie = (c: Context<AppEnv>, sessionCookie: string): void => {
     setCookie(c, CORGE_CONFIG.auth.sessionCookie, sessionCookie, {
@@ -346,36 +267,25 @@ export class AuthSessionEngine {
   }> => {
     const auth = this.getAuth()
     const customToken = await auth.createCustomToken(uid, opts?.role ? { role: opts.role } : undefined)
-    if (!opts?.exchangeToken) {
-      return { uid, customToken, ...(opts?.role ? { role: opts.role } : {}) }
-    }
+    if (!opts?.exchangeToken) return { uid, customToken, ...(opts?.role ? { role: opts.role } : {}) }
     const webApiKey = this.#corge.env.WEB_API_KEY
     if (!webApiKey) {
       return this.#corge.errors.httpError(500, 'WEB_API_KEY is required for server-side token exchange', 'CONFIG_ERROR')
     }
-    const res = await fetch(
-      `https://identitytoolkit.googleapis.com/v1/accounts:signInWithCustomToken?key=${encodeURIComponent(webApiKey)}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ token: customToken, returnSecureToken: true }),
-        signal: AbortSignal.timeout(10_000)
-      }
+    const { ok, status, data } = await fetchIdentityToolkit<{ idToken?: string }>(
+      'accounts:signInWithCustomToken',
+      encodeURIComponent(webApiKey),
+      { token: customToken, returnSecureToken: true }
     )
-    if (!res.ok) {
-      return this.#corge.errors.httpError(502, `IdentityToolkit token exchange HTTP ${res.status}`, 'UPSTREAM_ERROR')
-    }
-    const { idToken } = (await res.json()) as { idToken?: string }
-    if (!idToken) {
-      return this.#corge.errors.httpError(502, 'IdentityToolkit returned empty idToken', 'UPSTREAM_ERROR')
-    }
+    if (!ok) return this.#corge.errors.httpError(502, `IdentityToolkit token exchange HTTP ${status}`, 'UPSTREAM_ERROR')
+    if (!data.idToken) return this.#corge.errors.httpError(502, 'IdentityToolkit returned empty idToken', 'UPSTREAM_ERROR')
     const expiresInMs = CORGE_CONFIG.auth.sessionExpiresInMs
-    const sessionToken = await auth.createSessionCookie(idToken, { expiresIn: expiresInMs })
+    const sessionToken = await auth.createSessionCookie(data.idToken, { expiresIn: expiresInMs })
     return {
       uid,
       role: opts.role ?? 'user',
       customToken,
-      idToken,
+      idToken: data.idToken,
       token: sessionToken,
       expiresInSeconds: Math.floor(expiresInMs / 1000)
     }

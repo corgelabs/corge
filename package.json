@@ -46,6 +46,10 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
+    "./sql": {
+      "types": "./dist/sql.d.ts",
+      "default": "./dist/sql.js"
+    },
     "./tsconfig.base.json": "./tsconfig.base.json",
     "./spec": "./docs/SPEC.md"
   },
@@ -61,13 +65,16 @@
     "node": ">=24"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.build.json && esbuild src/index.ts --bundle --platform=node --target=node24 --format=esm --packages=external --sourcemap --outfile=dist/index.js && esbuild bin/corge.ts --bundle --platform=node --target=node24 --format=esm --packages=external --banner:js=\"#!/usr/bin/env node\" --outfile=dist/bin/corge.js && chmod +x dist/bin/corge.js",
+    "build": "rm -rf dist && tsc -p tsconfig.build.json && esbuild src/index.ts --bundle --platform=node --target=node24 --format=esm --packages=external --sourcemap --outfile=dist/index.js && esbuild src/sql.ts --bundle --platform=node --target=node24 --format=esm --packages=external --sourcemap --outfile=dist/sql.js && esbuild bin/corge.ts --bundle --platform=node --target=node24 --format=esm --packages=external --banner:js=\"#!/usr/bin/env node\" --outfile=dist/bin/corge.js && chmod +x dist/bin/corge.js",
     "check": "tsc --noEmit",
     "test": "node dist/bin/corge.js test",
     "test:providers": "esbuild tests/providers.test.ts --bundle --platform=node --target=node24 --format=esm --packages=external --outfile=.corge/providers.test.js && node --test .corge/providers.test.js && rm -rf .corge",
     "test:v41": "esbuild tests/cloud-webhooks-mcp.test.ts --bundle --platform=node --target=node24 --format=esm --packages=external --outfile=.corge/cloud-webhooks-mcp.test.js && node --test .corge/cloud-webhooks-mcp.test.js && rm -rf .corge",
     "test:code-tasks": "esbuild tests/code-tasks-push.test.ts --bundle --platform=node --target=node24 --format=esm --packages=external --outfile=.corge/code-tasks-push.test.js && node --test .corge/code-tasks-push.test.js && rm -rf .corge",
-    "prepublishOnly": "npm run check && npm run build"
+    "test:security": "esbuild tests/security.test.ts --bundle --platform=node --target=node24 --format=esm --packages=external --outfile=.corge/security.test.js && node --test .corge/security.test.js && rm -rf .corge",
+    "test:spec-drift": "esbuild tests/spec-drift.test.ts --bundle --platform=node --target=node24 --format=esm --packages=external --outfile=.corge/spec-drift.test.js && node --test .corge/spec-drift.test.js && rm -rf .corge",
+    "test:offline": "npm run test:providers && npm run test:v41 && npm run test:code-tasks && npm run test:security && npm run test:spec-drift",
+    "prepublishOnly": "npm run check && npm run test:offline && npm run build"
   },
   "dependencies": {
     "@ai-sdk/anthropic": "^4.0.106",

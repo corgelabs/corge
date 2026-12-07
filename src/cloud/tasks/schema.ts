@@ -126,7 +126,8 @@ export const cloudTaskRecordSchema = z.object({
   result: z.unknown().optional(),
   error: z.string().optional(),
   errorCode: z.string().optional(),
-  executedAt: z.string().optional()
+  executedAt: z.string().optional(),
+  leaseUntilMs: z.number().int().nonnegative().optional()
 })
 
 export type CloudTaskRecord = z.infer<typeof cloudTaskRecordSchema>

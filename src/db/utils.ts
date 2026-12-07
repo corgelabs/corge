@@ -1,5 +1,8 @@
-import { FieldPath, Timestamp } from 'firebase-admin/firestore'
-import type { DbAction, DbRole } from '../config'
+import { Agent } from 'node:https'
+import { getApps, initializeApp } from 'firebase-admin/app'
+import { FieldPath, getFirestore, Timestamp, type Firestore } from 'firebase-admin/firestore'
+import { getStorage } from 'firebase-admin/storage'
+import { CORGE_CONFIG, type DbAction, type DbRole } from '../config'
 import type { Corge } from '../index'
 import {
   collectionRegistry,
@@ -10,6 +13,53 @@ import {
   type SelectModel,
   type UserRelationConfig
 } from './schema'
+
+export type StorageBucket = ReturnType<ReturnType<typeof getStorage>['bucket']>
+
+const dbs: [Firestore | undefined, Firestore | undefined] = [undefined, undefined]
+const buckets: [StorageBucket | undefined, StorageBucket | undefined] = [undefined, undefined]
+
+export const ensureFirebaseApp = (): void => {
+  if (!getApps().length) {
+    initializeApp({
+      projectId: CORGE_CONFIG.gcpProject,
+      storageBucket: CORGE_CONFIG.storageBuckets.prod,
+      serviceAccountId: CORGE_CONFIG.serviceAccount,
+      httpAgent: new Agent({ keepAlive: true })
+    })
+  }
+}
+
+export const getFirestoreInstance = (isDev: boolean): Firestore => {
+  ensureFirebaseApp()
+  const idx = isDev ? 1 : 0
+  if (!dbs[idx]) {
+    const db = getFirestore(isDev ? CORGE_CONFIG.firestoreDbs.dev : CORGE_CONFIG.firestoreDbs.prod)
+    try {
+      db.settings({ ignoreUndefinedProperties: true })
+    } catch {}
+    dbs[idx] = db
+  }
+  return dbs[idx]!
+}
+
+export const getBucketInstance = (isDev: boolean): StorageBucket => {
+  ensureFirebaseApp()
+  const idx = isDev ? 1 : 0
+  if (!buckets[idx]) {
+    buckets[idx] = getStorage().bucket(isDev ? CORGE_CONFIG.storageBuckets.dev : CORGE_CONFIG.storageBuckets.prod)
+  }
+  return buckets[idx]!
+}
+
+export const isFirestoreAlreadyExistsError = (err: unknown): boolean => {
+  const code = err && typeof err === 'object' ? (err as { code?: unknown }).code : undefined
+  return (
+    code === 6 ||
+    (typeof code === 'string' && code.toLowerCase() === 'already-exists') ||
+    (err instanceof Error && err.message.includes('ALREADY_EXISTS'))
+  )
+}
 
 export const resolveJunction = (collection: string, j: NonNullable<UserRelationConfig['junction']>) => ({
   collection: j.collection,
@@ -83,16 +133,87 @@ export const drainQueryBatchDelete = async (
   batchSize = 400
 ): Promise<number> => {
   let deleted = 0
+  let lastDoc: FirebaseFirestore.QueryDocumentSnapshot | undefined
   while (true) {
-    const snap = await query.limit(batchSize).get()
+    const q = lastDoc ? query.startAfter(lastDoc).limit(batchSize) : query.limit(batchSize)
+    const snap = await q.get()
     if (snap.empty) break
     const batch = db.batch()
     for (const doc of snap.docs) batch.delete(doc.ref)
     await batch.commit()
     deleted += snap.size
     if (snap.size < batchSize) break
+    lastDoc = snap.docs[snap.docs.length - 1]
   }
   return deleted
+}
+
+export const inspectWhereFilters = (
+  where: Record<string, unknown> | undefined,
+  onTooManyInValues: (field: string, count: number) => never
+): { emptyInFilter: boolean } => {
+  if (!where) return { emptyInFilter: false }
+  let emptyInFilter = false
+  for (const [field, value] of Object.entries(where)) {
+    if (!Array.isArray(value)) continue
+    if (value.length > 30) onTooManyInValues(field, value.length)
+    if (value.length === 0) emptyInFilter = true
+  }
+  return { emptyInFilter }
+}
+
+const matchesWhereValue = (docVal: unknown, expected: unknown): boolean => {
+  if (Array.isArray(expected)) return expected.some((v) => matchesWhereValue(docVal, v))
+  if (docVal instanceof Date && expected instanceof Date) return docVal.getTime() === expected.getTime()
+  return docVal === expected
+}
+
+export const sortAndSliceFallbackDocs = <T extends Record<string, any> & { id: string }>(
+  docs: T[],
+  sortField: string | undefined,
+  sortDir: 'asc' | 'desc',
+  cursor: string | undefined,
+  sortedInDb: boolean,
+  appliedCursorInDb: boolean
+): T[] => {
+  let result = [...docs]
+  if (!sortedInDb) {
+    result.sort((a, b) => {
+      if (sortField) {
+        const va = a[sortField] instanceof Date ? a[sortField].getTime() : a[sortField]
+        const vb = b[sortField] instanceof Date ? b[sortField].getTime() : b[sortField]
+        if (va !== vb) return sortDir === 'asc' ? (va > vb ? 1 : -1) : va < vb ? 1 : -1
+        return sortDir === 'asc' ? a.id.localeCompare(b.id) : b.id.localeCompare(a.id)
+      }
+      return a.id.localeCompare(b.id)
+    })
+  }
+  if (cursor && !appliedCursorInDb) {
+    const idx = result.findIndex((d) => d.id === cursor)
+    result = idx >= 0 ? result.slice(idx + 1) : []
+  }
+  return result
+}
+
+export const filterAndOrderInMemoryDocs = <N extends CollectionName>(
+  collection: N,
+  docs: SelectModel<N>[],
+  opts: DbListOptions<SelectModel<N>> | undefined,
+  maxDocs: number
+): SelectModel<N>[] => {
+  const def = getCollectionDef(collection)
+  const where = opts?.where as Record<string, unknown> | undefined
+  const filtered = where
+    ? docs.filter((doc) =>
+        Object.entries(where).every(([field, expected]) =>
+          expected === undefined ? true : matchesWhereValue((doc as Record<string, unknown>)[field], expected)
+        )
+      )
+    : docs
+  const sortField = opts?.orderBy?.field ?? (def.sortByUpdated ? 'updatedAt' : undefined)
+  const sortDir = opts?.orderBy?.direction ?? 'desc'
+  const shouldSort = Boolean(sortField || opts?.cursor)
+  return sortAndSliceFallbackDocs(filtered, sortField, sortDir, opts?.cursor, !shouldSort, false).slice(0, maxDocs)
 }
 
 export const executeFilteredListQuery = async <N extends CollectionName>(
@@ -114,7 +235,9 @@ export const executeFilteredListQuery = async <N extends CollectionName>(
   let sortedInDb = false
   let appliedCursorInDb = false
   try {
-    let q = sortField ? filteredQuery.orderBy(sortField, sortDir) : filteredQuery.orderBy(FieldPath.documentId(), 'asc')
+    let q = sortField
+      ? filteredQuery.orderBy(sortField, sortDir).orderBy(FieldPath.documentId(), sortDir)
+      : filteredQuery.orderBy(FieldPath.documentId(), 'asc')
     if (cursorSnap?.exists) q = q.startAfter(cursorSnap)
     snap = await q.limit(maxDocs).get()
     sortedInDb = true
@@ -139,32 +262,6 @@ export const executeFilteredListQuery = async <N extends CollectionName>(
   return sortAndSliceFallbackDocs(docs, sortField, sortDir, opts?.cursor, sortedInDb, appliedCursorInDb)
 }
 
-export const sortAndSliceFallbackDocs = <T extends Record<string, any> & { id: string }>(
-  docs: T[],
-  sortField: string | undefined,
-  sortDir: 'asc' | 'desc',
-  cursor: string | undefined,
-  sortedInDb: boolean,
-  appliedCursorInDb: boolean
-): T[] => {
-  let result = docs
-  if (!sortedInDb) {
-    result.sort((a, b) => {
-      if (sortField) {
-        const va = a[sortField] instanceof Date ? a[sortField].getTime() : a[sortField]
-        const vb = b[sortField] instanceof Date ? b[sortField].getTime() : b[sortField]
-        if (va !== vb) return sortDir === 'asc' ? (va > vb ? 1 : -1) : va < vb ? 1 : -1
-      }
-      return a.id.localeCompare(b.id)
-    })
-  }
-  if (cursor && !appliedCursorInDb) {
-    const idx = result.findIndex((d) => d.id === cursor)
-    result = idx >= 0 ? result.slice(idx + 1) : []
-  }
-  return result
-}
-
 export const runChunked = async <T>(
   items: readonly T[],
   fn: (item: T) => Promise<unknown>,
@@ -184,14 +281,15 @@ export const isCreateOwnScopeAllowed = (
   const def = getCollectionDef(collection)
   const rel = def.userRelation?.type ?? '1:N'
   if (rel === 'global') return false
-  if (rel === '1:1' || rel === '1:N') {
+  if (rel === '1:1' || rel === '1:N' || rel === 'N:1') {
     const uf = def.userRelation?.userField ?? (rel === '1:1' ? 'id' : 'userId')
     const ownerVal = data[uf] ?? (uf === 'id' ? data.id : undefined)
-    if (ownerVal && ownerVal !== userId) return false
-  } else if (rel === 'M:N' && !def.userRelation?.junction) {
+    return typeof ownerVal === 'string' && ownerVal === userId
+  }
+  if (rel === 'M:N' && !def.userRelation?.junction) {
     const uif = def.userRelation?.userIdsField ?? 'userIds'
     const ownerIds = data[uif]
-    if (Array.isArray(ownerIds) && !ownerIds.includes(userId)) return false
+    return Array.isArray(ownerIds) && ownerIds.includes(userId)
   }
   return true
 }
@@ -208,14 +306,14 @@ export const buildScopedCollectionQuery = (
   let q = baseQuery
   if (scopedUserId && rel !== 'global') {
     q =
-      rel === '1:1' || rel === '1:N'
+      rel === '1:1' || rel === '1:N' || rel === 'N:1'
         ? q.where(def.userRelation?.userField ?? 'userId', '==', scopedUserId)
         : q.where(def.userRelation?.userIdsField ?? 'userIds', 'array-contains', scopedUserId)
   }
   if (where) {
     for (const [field, value] of Object.entries(where)) {
       if (value === undefined) continue
-      q = Array.isArray(value) ? q.where(field, 'in', value.slice(0, 30)) : q.where(field, '==', value)
+      q = Array.isArray(value) ? q.where(field, 'in', value) : q.where(field, '==', value)
     }
   }
   if (select?.length) q = q.select(...(select as string[]))

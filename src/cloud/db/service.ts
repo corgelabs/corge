@@ -1,8 +1,10 @@
-import * as sqlOps from 'drizzle-orm'
-import { drizzle as drizzlePg, type NodePgDatabase } from 'drizzle-orm/node-postgres'
-import pg, { type Pool, type QueryResultRow } from 'pg'
+import { createRequire } from 'node:module'
+import type * as DrizzleOrm from 'drizzle-orm'
+import type { NodePgDatabase } from 'drizzle-orm/node-postgres'
+import type { Pool, PoolConfig, QueryResultRow } from 'pg'
 import { CORGE_CONFIG } from '../../config'
 import type { Corge } from '../../index'
+import { resolveScopedEnvMap } from '../../utils'
 import {
   type CloudDbAliasConfig,
   type CloudDbDefinition,
@@ -21,10 +23,54 @@ interface RegisteredCloudDb {
   schema: Record<string, unknown>
 }
 
+interface LazySqlDeps {
+  Pool: new (config?: PoolConfig) => Pool
+  drizzlePg: (client: Pool, config?: { schema?: Record<string, unknown> }) => NodePgDatabase<any>
+  sql: typeof DrizzleOrm.sql
+}
+
 const cloudDbRegistry = new Map<string, RegisteredCloudDb>()
 const poolCache = new Map<string, Pool>()
 const drizzleCache = new Map<string, NodePgDatabase<any>>()
 const testDbOverrides = new Map<string, NodePgDatabase<any>>()
+let cachedSqlDeps: LazySqlDeps | undefined
+
+const loadSqlDeps = (): LazySqlDeps => {
+  if (cachedSqlDeps) return cachedSqlDeps
+  const req = createRequire(import.meta.url || `${process.cwd()}/package.json`)
+  const pgMod = req('pg') as {
+    Pool?: new (config?: PoolConfig) => Pool
+    default?: { Pool?: new (config?: PoolConfig) => Pool }
+  }
+  const drizzleNodePg = req('drizzle-orm/node-postgres') as { drizzle: LazySqlDeps['drizzlePg'] }
+  const drizzleOrm = req('drizzle-orm') as { sql: typeof DrizzleOrm.sql }
+  const PoolCtor = pgMod.Pool ?? pgMod.default?.Pool
+  if (!PoolCtor) throw new Error('Unable to load pg.Pool')
+  cachedSqlDeps = { Pool: PoolCtor, drizzlePg: drizzleNodePg.drizzle, sql: drizzleOrm.sql }
+  return cachedSqlDeps
+}
+
+const toAbortError = (signal: AbortSignal): Error =>
+  signal.reason instanceof Error
+    ? signal.reason
+    : Object.assign(new Error('Cloud DB query aborted'), { name: 'AbortError' })
+
+const runWithAbortSignal = async <T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T> => {
+  if (!signal) return fn()
+  if (signal.aborted) throw toAbortError(signal)
+  let onAbort: (() => void) | undefined
+  const abortPromise = new Promise<never>((_resolve, reject) => {
+    onAbort = () => reject(toAbortError(signal))
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+  const queryPromise = fn()
+  queryPromise.catch(() => {})
+  try {
+    return await Promise.race([queryPromise, abortPromise])
+  } finally {
+    if (onAbort) signal.removeEventListener('abort', onAbort)
+  }
+}
 
 export const registerCloudDbs = (defs: CloudDbsMap, reset = false): void => {
   if (reset) {
@@ -58,6 +104,7 @@ const cacheKey = (alias: string, isDev: boolean) => `${alias}:${isDev ? 'dev' : 
 
 export class CloudDbService {
   readonly #corge: Corge
+  readonly #handles = new Map<string, CloudDbHandle<any>>()
 
   constructor(corgeClient: Corge) {
     this.#corge = corgeClient
@@ -91,7 +138,8 @@ export class CloudDbService {
     const key = cacheKey(alias, isDev)
     const cached = poolCache.get(key)
     if (cached) return cached
-    const poolConfig = resolveCloudDbPoolConfig(cfg, isDev, process.env)
+    const envMap = resolveScopedEnvMap(this.#corge.env)
+    const poolConfig = resolveCloudDbPoolConfig(cfg, isDev, envMap)
     if (!poolConfig) {
       return this.#corge.errors.httpError(
         503,
@@ -99,7 +147,8 @@ export class CloudDbService {
         'CLOUD_DB_NOT_CONFIGURED'
       )
     }
-    const pool = new pg.Pool(poolConfig)
+    const { Pool: PoolCtor } = loadSqlDeps()
+    const pool = new PoolCtor(poolConfig)
     pool.on('error', (err) => {
       console.error(`[corge.cloud.db.${alias}:${isDev ? 'dev' : 'prod'}] idle pool error:`, err)
     })
@@ -115,6 +164,7 @@ export class CloudDbService {
     if (cached) return cached as NodePgDatabase<TSchema>
     const { schema } = this.#assertEntry(alias)
     const pool = this.#getPool(alias, isDev)
+    const { drizzlePg } = loadSqlDeps()
     const db = drizzlePg(pool, { schema }) as unknown as NodePgDatabase<TSchema>
     drizzleCache.set(key, db)
     return db
@@ -125,86 +175,113 @@ export class CloudDbService {
     namespace: string,
     key: string | number
   ): Promise<void> => {
+    const { sql } = loadSqlDeps()
     const lockKey = buildAdvisoryLockKey(namespace, key)
-    await tx.execute(sqlOps.sql`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`)
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`)
+  }
+
+  #runTransaction = async <TSchema extends Record<string, unknown>, TResult>(
+    alias: string,
+    fn: (tx: CloudDbTx<TSchema>) => Promise<TResult>,
+    opts?: CloudDbTransactionOptions
+  ): Promise<TResult> => {
+    await this.#corge.internals.resilience.acquireLimit('cloudDb')
+    const isDev = opts?.isDev ?? Boolean(this.#corge.env.isDev)
+    const entry = this.#resolveEntry(alias)
+    const db = this.#getDrizzle<TSchema>(alias, isDev)
+    const runTx = () =>
+      db.transaction(async (tx) => {
+        if (opts?.advisoryLock) {
+          await this.#advisoryLock(tx, opts.advisoryLock.namespace, opts.advisoryLock.key)
+        }
+        return fn(tx)
+      })
+    const isTest = testDbOverrides.has(cacheKey(alias, isDev)) || testDbOverrides.has(`${alias}:any`)
+    if (isTest || !entry) return runTx()
+    return this.#corge.internals.resilience.circuitBreaker(this.#breakerKey(alias, entry.cfg), runTx, undefined, { isDev })
+  }
+
+  #runQuery = async <TRow extends QueryResultRow>(
+    alias: string,
+    text: string,
+    params?: readonly unknown[],
+    opts?: CloudDbQueryOptions
+  ): Promise<TRow[]> => {
+    if (opts?.signal?.aborted) throw toAbortError(opts.signal)
+    await this.#corge.internals.resilience.acquireLimit('cloudDb')
+    const isDev = opts?.isDev ?? Boolean(this.#corge.env.isDev)
+    const { cfg } = this.#assertEntry(alias)
+    const pool = this.#getPool(alias, isDev)
+    const res = await runWithAbortSignal(
+      () =>
+        this.#corge.internals.resilience.circuitBreaker(
+          this.#breakerKey(alias, cfg),
+          () => pool.query<TRow>(text, params ? [...params] : undefined),
+          undefined,
+          { isDev }
+        ),
+      opts?.signal
+    )
+    return res.rows
+  }
+
+  #checkHealth = async (alias: string, isDev: boolean): Promise<CloudDbHealthResult> => {
+    const started = performance.now()
+    try {
+      const key = cacheKey(alias, isDev)
+      if (testDbOverrides.has(key) || testDbOverrides.has(`${alias}:any`)) {
+        return { alias, isDev, ok: true, latencyMs: Math.round(performance.now() - started) }
+      }
+      const pool = this.#getPool(alias, isDev)
+      await pool.query('SELECT 1')
+      return { alias, isDev, ok: true, latencyMs: Math.round(performance.now() - started) }
+    } catch (err) {
+      return {
+        alias,
+        isDev,
+        ok: false,
+        latencyMs: Math.round(performance.now() - started),
+        error: err instanceof Error ? err.message : String(err)
+      }
+    }
+  }
+
+  #closeAlias = async (alias: string): Promise<void> => {
+    for (const flag of [false, true]) {
+      const key = cacheKey(alias, flag)
+      const pool = poolCache.get(key)
+      poolCache.delete(key)
+      drizzleCache.delete(key)
+      if (pool) await pool.end().catch(() => {})
+    }
   }
 
   handle = <TSchema extends Record<string, unknown> = Record<string, unknown>>(
     alias: string
-  ): CloudDbHandle<TSchema> => ({
-    alias,
-    isConfigured: (isDev = Boolean(this.#corge.env.isDev)): boolean => {
-      const key = cacheKey(alias, isDev)
-      if (testDbOverrides.has(key) || testDbOverrides.has(`${alias}:any`)) return true
-      const entry = this.#resolveEntry(alias)
-      if (!entry) return false
-      return Boolean(resolveCloudDbPoolConfig(entry.cfg, isDev, process.env))
-    },
-    pool: (isDev = Boolean(this.#corge.env.isDev)): Pool => this.#getPool(alias, isDev),
-    drizzle: (isDev = Boolean(this.#corge.env.isDev)): NodePgDatabase<TSchema> =>
-      this.#getDrizzle<TSchema>(alias, isDev),
-    transaction: async <TResult>(
-      fn: (tx: CloudDbTx<TSchema>) => Promise<TResult>,
-      opts?: CloudDbTransactionOptions
-    ): Promise<TResult> => {
-      const isDev = opts?.isDev ?? Boolean(this.#corge.env.isDev)
-      const entry = this.#resolveEntry(alias)
-      const db = this.#getDrizzle<TSchema>(alias, isDev)
-      const runTx = () =>
-        db.transaction(async (tx) => {
-          if (opts?.advisoryLock) {
-            await this.#advisoryLock(tx, opts.advisoryLock.namespace, opts.advisoryLock.key)
-          }
-          return fn(tx)
-        })
-      const isTest = testDbOverrides.has(cacheKey(alias, isDev)) || testDbOverrides.has(`${alias}:any`)
-      if (isTest || !entry) return runTx()
-      return this.#corge.internals.resilience.circuitBreaker(this.#breakerKey(alias, entry.cfg), runTx)
-    },
-    advisoryLock: this.#advisoryLock,
-    query: async <TRow extends QueryResultRow = QueryResultRow>(
-      text: string,
-      params?: readonly unknown[],
-      opts?: CloudDbQueryOptions
-    ): Promise<TRow[]> => {
-      const isDev = opts?.isDev ?? Boolean(this.#corge.env.isDev)
-      const { cfg } = this.#assertEntry(alias)
-      const pool = this.#getPool(alias, isDev)
-      const res = await this.#corge.internals.resilience.circuitBreaker(this.#breakerKey(alias, cfg), () =>
-        pool.query<TRow>(text, params ? [...params] : undefined)
-      )
-      return res.rows
-    },
-    health: async (isDev = Boolean(this.#corge.env.isDev)): Promise<CloudDbHealthResult> => {
-      const started = performance.now()
-      try {
+  ): CloudDbHandle<TSchema> => {
+    const cached = this.#handles.get(alias)
+    if (cached) return cached as CloudDbHandle<TSchema>
+    const created: CloudDbHandle<TSchema> = {
+      alias,
+      isConfigured: (isDev = Boolean(this.#corge.env.isDev)): boolean => {
         const key = cacheKey(alias, isDev)
-        if (testDbOverrides.has(key) || testDbOverrides.has(`${alias}:any`)) {
-          return { alias, isDev, ok: true, latencyMs: Math.round(performance.now() - started) }
-        }
-        const pool = this.#getPool(alias, isDev)
-        await pool.query('SELECT 1')
-        return { alias, isDev, ok: true, latencyMs: Math.round(performance.now() - started) }
-      } catch (err) {
-        return {
-          alias,
-          isDev,
-          ok: false,
-          latencyMs: Math.round(performance.now() - started),
-          error: err instanceof Error ? err.message : String(err)
-        }
-      }
-    },
-    close: async (): Promise<void> => {
-      for (const flag of [false, true]) {
-        const key = cacheKey(alias, flag)
-        const pool = poolCache.get(key)
-        poolCache.delete(key)
-        drizzleCache.delete(key)
-        if (pool) await pool.end().catch(() => {})
-      }
+        if (testDbOverrides.has(key) || testDbOverrides.has(`${alias}:any`)) return true
+        const entry = this.#resolveEntry(alias)
+        if (!entry) return false
+        return Boolean(resolveCloudDbPoolConfig(entry.cfg, isDev, resolveScopedEnvMap(this.#corge.env)))
+      },
+      pool: (isDev = Boolean(this.#corge.env.isDev)): Pool => this.#getPool(alias, isDev),
+      drizzle: (isDev = Boolean(this.#corge.env.isDev)): NodePgDatabase<TSchema> =>
+        this.#getDrizzle<TSchema>(alias, isDev),
+      transaction: (fn, opts) => this.#runTransaction<TSchema, any>(alias, fn, opts),
+      advisoryLock: this.#advisoryLock,
+      query: (text, params, opts) => this.#runQuery(alias, text, params, opts),
+      health: (isDev = Boolean(this.#corge.env.isDev)) => this.#checkHealth(alias, isDev),
+      close: () => this.#closeAlias(alias)
     }
-  })
+    this.#handles.set(alias, created)
+    return created
+  }
 
   createProxy = (): CloudDbProxy =>
     new Proxy({} as CloudDbProxy, {

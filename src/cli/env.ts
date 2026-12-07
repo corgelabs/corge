@@ -13,7 +13,10 @@ const readDotEnv = (cwd = process.cwd()): Record<string, string> => {
 
 const getSecretText = async (projectId: string, accessToken: string, secretName: string): Promise<string> => {
   const url = `https://secretmanager.googleapis.com/v1/projects/${projectId}/secrets/${secretName}/versions/latest:access`
-  const res = await fetch(url, { headers: { Authorization: `Bearer ${accessToken}` } })
+  const res = await fetch(url, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+    signal: AbortSignal.timeout(15_000)
+  })
   const data = (await res.json()) as { payload?: { data?: string }; error?: { message?: string } }
   if (!res.ok || !data.payload?.data) {
     throw new Error(`Secret is empty or not defined: ${secretName} (${data.error?.message ?? res.status})`)

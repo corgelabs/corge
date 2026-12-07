@@ -20,7 +20,9 @@ interface JwksCacheEntry {
 }
 
 const jwksCache = new Map<OAuthProvider, JwksCacheEntry>()
+const lastForceRefreshAt = new Map<OAuthProvider, number>()
 const JWKS_TTL_MS = 60 * 60 * 1000
+const JWKS_FORCE_COOLDOWN_MS = 30_000
 const JWKS_URLS: Record<OAuthProvider, string> = {
   google: 'https://www.googleapis.com/oauth2/v3/certs',
   apple: 'https://appleid.apple.com/auth/keys'
@@ -45,16 +47,35 @@ export class AuthOidcEngine {
     provider: OAuthProvider,
     force = false
   ): Promise<(JsonWebKey & { kid?: string })[]> => {
+    const now = Date.now()
     const cached = jwksCache.get(provider)
-    if (!force && cached && Date.now() - cached.fetchedAt < JWKS_TTL_MS) {
+    if (!force && cached && now - cached.fetchedAt < JWKS_TTL_MS) {
       return cached.keys
     }
-    const res = await fetch(JWKS_URLS[provider], { signal: AbortSignal.timeout(10_000) })
-    if (!res.ok) throw new Error(`Failed to fetch ${provider} JWKS (${res.status})`)
-    const data = (await res.json()) as { keys?: (JsonWebKey & { kid?: string })[] }
-    const keys = data.keys ?? []
-    jwksCache.set(provider, { keys, fetchedAt: Date.now() })
-    return keys
+    if (force && cached && now - (lastForceRefreshAt.get(provider) ?? 0) < JWKS_FORCE_COOLDOWN_MS) {
+      return cached.keys
+    }
+    return this.#corge.internals.resilience.singleflight(
+      `auth:jwks:${provider}`,
+      async () => {
+        const currentNow = Date.now()
+        const latest = jwksCache.get(provider)
+        if (!force && latest && currentNow - latest.fetchedAt < JWKS_TTL_MS) {
+          return latest.keys
+        }
+        if (force && latest && currentNow - (lastForceRefreshAt.get(provider) ?? 0) < JWKS_FORCE_COOLDOWN_MS) {
+          return latest.keys
+        }
+        if (force) lastForceRefreshAt.set(provider, currentNow)
+        const res = await fetch(JWKS_URLS[provider], { signal: AbortSignal.timeout(10_000) })
+        if (!res.ok) throw new Error(`Failed to fetch ${provider} JWKS (${res.status})`)
+        const data = (await res.json()) as { keys?: (JsonWebKey & { kid?: string })[] }
+        const keys = data.keys ?? []
+        jwksCache.set(provider, { keys, fetchedAt: Date.now() })
+        return keys
+      },
+      { scope: 'global' }
+    )
   }
 
   #verifyNonceClaim = (rawNonce: string | undefined, tokenNonce: unknown): void => {
@@ -103,25 +124,37 @@ export class AuthOidcEngine {
     }
   }
 
+  #parseOidcJwt = (
+    idToken: string
+  ): {
+    headerB64: string
+    payloadB64: string
+    sigB64: string
+    header: { kid?: string; alg?: string }
+    payload: Record<string, unknown>
+  } => {
+    const parts = idToken.split('.')
+    if (parts.length !== 3) return this.#corge.errors.httpError(401, 'Malformed OIDC ID token', 'INVALID_ID_TOKEN')
+    const [headerB64, payloadB64, sigB64] = parts as [string, string, string]
+    try {
+      const header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8')) as {
+        kid?: string
+        alg?: string
+      }
+      const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as Record<string, unknown>
+      return { headerB64, payloadB64, sigB64, header, payload }
+    } catch {
+      return this.#corge.errors.httpError(401, 'Malformed OIDC ID token JSON', 'INVALID_ID_TOKEN')
+    }
+  }
+
   verifyOidcIdToken = async (
     provider: OAuthProvider,
     idToken: string,
     nonce?: string,
     isDev?: boolean
   ): Promise<VerifiedOidcClaims> => {
-    const parts = idToken.split('.')
-    if (parts.length !== 3) return this.#corge.errors.httpError(401, 'Malformed OIDC ID token', 'INVALID_ID_TOKEN')
-    const [headerB64, payloadB64, sigB64] = parts as [string, string, string]
-
-    let header: { kid?: string; alg?: string }
-    let payload: Record<string, unknown>
-    try {
-      header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8')) as { kid?: string; alg?: string }
-      payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as Record<string, unknown>
-    } catch {
-      return this.#corge.errors.httpError(401, 'Malformed OIDC ID token JSON', 'INVALID_ID_TOKEN')
-    }
-
+    const { headerB64, payloadB64, sigB64, header, payload } = this.#parseOidcJwt(idToken)
     if (header.alg !== 'RS256') {
       return this.#corge.errors.httpError(401, 'Unsupported OIDC signature algorithm', 'INVALID_ID_TOKEN')
     }
@@ -140,9 +173,16 @@ export class AuthOidcEngine {
       return this.#corge.errors.httpError(401, `Invalid OIDC issuer for ${provider}: ${iss}`, 'INVALID_ISSUER')
     }
 
+    const targetIsDev = this.#session.resolveDefaultIsDev(isDev)
+    const usingDevTestKey = Boolean(
+      targetIsDev && testOidcPublicKeyJwk && header.kid === (testOidcPublicKeyJwk.kid ?? 'test-oidc-key')
+    )
     const allowedClientIds =
       provider === 'google' ? CORGE_CONFIG.auth.oauth?.googleClientIds : CORGE_CONFIG.auth.oauth?.appleClientIds
-    if (allowedClientIds && allowedClientIds.length > 0) {
+    if (!usingDevTestKey && !allowedClientIds?.length) {
+      return this.#corge.errors.httpError(503, `OIDC ${provider} client IDs not configured`, 'OIDC_NOT_CONFIGURED')
+    }
+    if (allowedClientIds?.length) {
       const aud = payload.aud
       const audList = Array.isArray(aud) ? aud.map(String) : [String(aud ?? '')]
       if (!audList.some((a) => allowedClientIds.includes(a))) {
@@ -151,14 +191,7 @@ export class AuthOidcEngine {
     }
 
     this.#verifyNonceClaim(nonce, payload.nonce)
-    await this.#verifyOidcSignature(
-      provider,
-      header,
-      headerB64,
-      payloadB64,
-      sigB64,
-      this.#session.resolveDefaultIsDev(isDev)
-    )
+    await this.#verifyOidcSignature(provider, header, headerB64, payloadB64, sigB64, targetIsDev)
 
     const sub = String(payload.sub ?? '').trim()
     if (!sub) return this.#corge.errors.httpError(401, 'Missing OIDC subject (sub) claim', 'INVALID_ID_TOKEN')
@@ -193,11 +226,17 @@ export class AuthOidcEngine {
 
     if (!existingProviderSnap.empty) {
       userRecord = await auth.getUser(existingProviderSnap.docs[0]!.id).catch(() => undefined)
+      if (userRecord?.disabled) {
+        return this.#corge.errors.httpError(403, 'Account is disabled', 'ACCOUNT_DISABLED')
+      }
     }
 
     if (!userRecord && oidcClaims.email && oidcClaims.emailVerified) {
       userRecord = await auth.getUserByEmail(oidcClaims.email).catch(() => undefined)
-      if (userRecord && !userRecord.emailVerified) {
+      if (userRecord?.disabled) {
+        return this.#corge.errors.httpError(403, 'Account is disabled', 'ACCOUNT_DISABLED')
+      }
+      if (userRecord && !userRecord.disabled && !userRecord.emailVerified) {
         userRecord = await auth.updateUser(userRecord.uid, { emailVerified: true }).catch(() => userRecord)
       }
     }
@@ -210,6 +249,10 @@ export class AuthOidcEngine {
         ...(resolvedAvatar ? { photoURL: resolvedAvatar } : {})
       })
       return { userRecord: created, isNewUser: true }
+    }
+
+    if (userRecord.disabled) {
+      return this.#corge.errors.httpError(403, 'Account is disabled', 'ACCOUNT_DISABLED')
     }
 
     const updates: { displayName?: string; photoURL?: string; emailVerified?: boolean } = {}

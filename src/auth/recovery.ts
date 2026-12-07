@@ -205,11 +205,13 @@ export class AuthRecoveryEngine {
       'Invalid email or verification token',
       'INVALID_TOKEN'
     )
-    await this.#consumeAndUpsertMeta(user.uid, 'verify_email', user.email!, codeOrToken, {
-      email: normalizedEmail,
-      emailVerified: true
-    })
+    await this.#consumeAuthToken(user.uid, 'verify_email', user.email!, codeOrToken)
     await this.#session.getAuth().updateUser(user.uid, { emailVerified: true })
+    await this.#session.upsertUserAuthMeta(
+      user.uid,
+      { email: normalizedEmail, emailVerified: true },
+      this.#corge.env.isDev
+    )
     this.#session.evictUserTokens(user.uid)
     return { verified: true, userId: user.uid }
   }
@@ -342,20 +344,23 @@ export class AuthRecoveryEngine {
       return this.#corge.errors.httpError(400, 'Invalid account recovery request or token', 'INVALID_RECOVERY_REQUEST')
     }
 
-    await this.#consumeAndUpsertMeta(user.uid, 'account_recovery', normRecovery, codeOrToken, {
-      email: normNewPrimary,
-      emailVerified: true
-    })
+    await this.#consumeAuthToken(user.uid, 'account_recovery', normRecovery, codeOrToken)
     await this.#session.getAuth().updateUser(user.uid, {
       email: normNewPrimary,
-      emailVerified: true,
+      emailVerified: false,
       ...(newPassword ? { password: newPassword } : {})
     })
+    await this.#session.upsertUserAuthMeta(
+      user.uid,
+      { email: normNewPrimary, emailVerified: false },
+      this.#corge.env.isDev
+    )
     await this.#revokeAllUserSessions(user.uid)
+    await this.#issueAuthToken(user.uid, 'verify_email', normNewPrimary, this.#corge.config.emails.otpTtlMinutes)
 
     return this.#session.mintSessionForUid(user.uid, {
       email: normNewPrimary,
-      emailVerified: true
+      emailVerified: false
     })
   }
 }

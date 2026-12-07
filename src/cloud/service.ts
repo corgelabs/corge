@@ -1,5 +1,3 @@
-import * as sqlOps from 'drizzle-orm'
-import * as pgCore from 'drizzle-orm/pg-core'
 import type { Corge } from '../index'
 import { CloudDbService, getRegisteredCloudDbs, registerCloudDbs, type CloudDbProxy } from './db'
 import { CloudPushService } from './push'
@@ -16,8 +14,6 @@ export class CloudService {
   readonly db: CloudDbProxy
   readonly tasks: CloudTasksService
   readonly push: CloudPushService
-  readonly pg = pgCore
-  readonly ops = sqlOps
 
   constructor(corgeClient: Corge) {
     this.#dbService = new CloudDbService(corgeClient)

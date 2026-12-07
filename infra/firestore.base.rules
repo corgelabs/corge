@@ -65,6 +65,8 @@ rules_version = '2';
 //   - payment_customer/{userId}: 1:1 customer billing state, active subscription tier & bonus token balances (corgeCollections.payment_customer)
 //   - payment_usage/{usageId}: Per-period AI token & custom metric consumption ledger (corgeCollections.payment_usage)
 //   - payment_transaction/{txId}: Immutable payment & webhook event audit ledger (corgeCollections.payment_transaction)
+//   - cloud_task/{taskId}: Scheduled Cloud Tasks state & hop metadata (corgeCollections.cloud_task)
+//   - webhook_delivery/{deliveryId}: Outbound HMAC webhook delivery audit & dedupe log (corgeCollections.webhook_delivery)
 //   - _tasks/{taskId}: Durable task queue state & execution leases
 //   - _idempotency/{key}: Request & webhook idempotency locks
 //   - _system/{docId}: Internal system state, rate limits & circuit-breaker metadata
@@ -78,15 +80,15 @@ service cloud.firestore {
     // Helper Functions
     // ===============================================================
 
-    function isAuthenticated() {
+    function _corgeIsAuthenticated() {
       return request.auth != null;
     }
 
-    function isResourceOwner() {
-      return isAuthenticated() && resource.data.userId == request.auth.uid;
+    function _corgeIsResourceOwner() {
+      return _corgeIsAuthenticated() && resource.data.userId == request.auth.uid;
     }
 
-    function isNotDeleted() {
+    function _corgeIsNotDeleted() {
       return resource.data.deleted != true;
     }
 
@@ -97,26 +99,26 @@ service cloud.firestore {
     // Chats: authenticated users can read non-deleted chats they own.
     // All writes are server-side only via Firebase Admin SDK.
     match /chat/{chatId} {
-      allow read: if isResourceOwner() && isNotDeleted();
+      allow read: if _corgeIsResourceOwner() && _corgeIsNotDeleted();
       allow write: if false;
     }
 
     // Chat messages: authenticated users can read messages they own (including collectionGroup('messages') queries).
     // All writes are server-side only via Firebase Admin SDK.
     match /chat/{chatId}/messages/{messageId} {
-      allow read: if isResourceOwner();
+      allow read: if _corgeIsResourceOwner();
       allow write: if false;
     }
 
     match /{path=**}/messages/{messageId} {
-      allow read: if isResourceOwner();
+      allow read: if _corgeIsResourceOwner() && resource.data.chatId is string;
       allow write: if false;
     }
 
     // File metadata: authenticated users can read non-deleted file metadata they own.
     // All writes are server-side only via Firebase Admin SDK.
     match /file/{fileId} {
-      allow read: if isResourceOwner() && isNotDeleted();
+      allow read: if _corgeIsResourceOwner() && _corgeIsNotDeleted();
       allow write: if false;
     }
 

@@ -1,7 +1,10 @@
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres'
 import type { Pool, QueryResultRow } from 'pg'
 import type { EnvScopedString } from '../../config'
+import type { CloudDbRegistry } from '../../index'
 import type { CircuitBreakerKey } from '../../utils'
+
+export type { CloudDbRegistry }
 
 export type CloudDbProvider = 'cloud-sql-postgres' | 'postgres'
 
@@ -42,6 +45,7 @@ export interface CloudDbEnvOverride {
 export interface CloudDbAliasConfig {
   enabled?: boolean
   provider?: CloudDbProvider
+  instanceConnectionName?: EnvScopedString
   port?: number
   ssl?: Partial<CloudDbSslConfig>
   pool?: Partial<CloudDbPoolConfig>
@@ -59,18 +63,6 @@ export interface CloudDbDefinition<TSchema extends Record<string, unknown> = Rec
 }
 
 export type CloudDbsMap = Record<string, CloudDbDefinition<any>>
-
-/**
- * Augmentable registry interface so apps can declare typed aliases for `corge.cloud.db.<alias>`:
- * ```ts
- * declare module '@corgelabs/corge' {
- *   interface CloudDbRegistry {
- *     club: typeof pgSchema
- *   }
- * }
- * ```
- */
-export interface CloudDbRegistry {}
 
 export interface CloudDbTransactionOptions {
   isDev?: boolean

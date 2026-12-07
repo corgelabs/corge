@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { isTransientProviderError } from '../utils'
 import type {
   AiConfig,
   AiProvider,
@@ -64,6 +65,14 @@ export const resolveModelForProvider = (
   return spec.defaultModel
 }
 
+export const withSignalTimeout = (ms: number, signal?: AbortSignal): AbortSignal => {
+  const timeout = AbortSignal.timeout(ms)
+  return signal ? AbortSignal.any([signal, timeout]) : timeout
+}
+
+export const httpStatusError = (message: string, status: number): Error =>
+  Object.assign(new Error(message), { status })
+
 const unwrapSdkError = (err: unknown): Record<string, unknown> => {
   if (!err || typeof err !== 'object') return {}
   const rec = err as Record<string, unknown>
@@ -78,45 +87,28 @@ const unwrapSdkError = (err: unknown): Record<string, unknown> => {
 
 export const isAiFailoverEligible = (err: unknown): boolean => {
   if (!err) return false
-  if (typeof err === 'object' && (err as { isCircuitBreakerOpen?: unknown }).isCircuitBreakerOpen === true) {
-    return true
-  }
-  const top = typeof err === 'object' ? (err as Record<string, unknown>) : {}
+  if (isTransientProviderError(err)) return true
   const inner = unwrapSdkError(err)
+  if (inner !== err && isTransientProviderError(inner)) return true
   const rawStatus =
-    typeof top.statusCode === 'number'
-      ? top.statusCode
-      : typeof top.status === 'number'
-        ? top.status
+    typeof (err as Record<string, unknown>).statusCode === 'number'
+      ? (err as Record<string, unknown>).statusCode
+      : typeof (err as Record<string, unknown>).status === 'number'
+        ? (err as Record<string, unknown>).status
         : typeof inner.statusCode === 'number'
           ? inner.statusCode
           : typeof inner.status === 'number'
             ? inner.status
             : undefined
-  const msg = `${err instanceof Error ? err.message : String(err)} ${typeof inner.message === 'string' ? inner.message : ''}`
-  const lower = msg.toLowerCase()
-  const parsedStatusMatch = /\b(?:status(?:\s+code)?|http)\s*[:=]?\s*(\d{3})\b/i.exec(msg)
-  const status = rawStatus ?? (parsedStatusMatch?.[1] ? Number(parsedStatusMatch[1]) : undefined)
-
-  if (status !== undefined) {
-    return status === 408 || status === 429 || status >= 500
+  if (typeof rawStatus === 'number' && rawStatus >= 400 && rawStatus < 500 && rawStatus !== 408 && rawStatus !== 429) {
+    return false
   }
-
+  const msg = `${err instanceof Error ? err.message : String(err)} ${typeof inner.message === 'string' ? inner.message : ''}`.toLowerCase()
   return (
-    top.name === 'AbortError' ||
-    top.name === 'TimeoutError' ||
-    inner.name === 'AbortError' ||
-    inner.name === 'TimeoutError' ||
-    lower.includes('timed out') ||
-    lower.includes('timeout') ||
-    lower.includes('econnreset') ||
-    lower.includes('econnrefused') ||
-    lower.includes('etimedout') ||
-    lower.includes('socket hang up') ||
-    lower.includes('fetch failed') ||
-    lower.includes('overloaded') ||
-    lower.includes('service unavailable') ||
-    lower.includes('bad gateway')
+    msg.includes('overloaded') ||
+    msg.includes('fetch failed') ||
+    msg.includes('timed out') ||
+    msg.includes('timeout')
   )
 }
 

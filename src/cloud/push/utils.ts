@@ -1,11 +1,16 @@
 import { CORGE_CONFIG } from '../../config'
-import { readEnvValue, resolveEnvScopedKey } from '../db'
+import { readEnvValue, resolveEnvScopedKey } from '../../utils'
 import type { CloudPushConfig, FcmApiResponse, SendPushInput } from './schema'
 
-export const isUsableDeviceToken = (token: string | null | undefined): token is string => {
+export const isUsableDeviceToken = (
+  token: string | null | undefined,
+  ignoredSubstrings?: readonly string[]
+): token is string => {
   if (!token) return false
   const trimmed = token.trim()
-  return trimmed.length > 0 && !trimmed.includes('BrowserToken')
+  if (!trimmed) return false
+  if (ignoredSubstrings?.some((sub) => sub && trimmed.includes(sub))) return false
+  return true
 }
 
 export const resolveFcmProjectId = (
@@ -28,7 +33,12 @@ export const collectCloudPushSecrets = (cfg: CloudPushConfig, isDev: boolean): s
   return key ? [key] : []
 }
 
-const resolveWebUrl = (link: string | undefined, webLink: string | undefined, cfg: CloudPushConfig, isDev: boolean): URL | undefined => {
+const resolveWebUrl = (
+  link: string | undefined,
+  webLink: string | undefined,
+  cfg: CloudPushConfig,
+  isDev: boolean
+): URL | undefined => {
   const raw = webLink?.trim() || link?.trim()
   if (!raw) return undefined
   if (/^https?:\/\//i.test(raw)) {

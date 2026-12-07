@@ -1,3 +1,5 @@
 export * from './schema'
+export { CORGE_ROUTE_DEFAULTS } from './defaults'
+export { collectCloudFunctionSecrets } from './functions'
 export { buildUnifiedToolSchema, splitUnifiedToolInput } from './guard'
 export { RouterService } from './service'

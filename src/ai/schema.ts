@@ -1,7 +1,12 @@
+import type { LanguageModel } from 'ai'
 import { z } from 'zod'
 import type { AiConfig, AiModelTier, AiProvider } from '../config'
 
 export type { AiConfig, AiModelTier, AiProvider }
+
+export type CorgeLanguageModel = Extract<LanguageModel, { specificationVersion: 'v4' }>
+
+export type AiUsageSource = 'generate' | 'vision' | 'decide' | 'chat'
 
 export type DecisionQuestion =
   | { type: 'noul'; instructions: string; criteria?: { true: string; false: string } }
@@ -181,7 +186,7 @@ export interface AiGenerateOptions<O = string> {
 export interface AiGenerateResult<O = string> {
   text: string
   output: O
-  usage: unknown
+  usage: AiUsageSummary
 }
 
 export const DEFAULT_EXTRACTION_PROMPT =

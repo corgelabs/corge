@@ -9,6 +9,7 @@ export interface CloudPushConfig {
   defaultIconUrl?: string
   defaultBadgeUrl?: string
   webBaseUrl?: EnvScopedString
+  ignoredTokenSubstrings?: readonly string[]
   timeoutMs: number
 }
 

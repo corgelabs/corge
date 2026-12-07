@@ -1,23 +1,10 @@
-import type { Context } from 'hono'
-import type { CloudDbConfig, CloudPushConfig, CloudTasksConfig } from './cloud'
-import type { CodeModeConfig } from './code'
-import type { Corge } from './index'
+import type { CorgeConfig, DeepPartial } from './config-types'
+
+export * from './config-types'
 
 try {
   process.loadEnvFile()
 } catch {}
-
-export type DbRole = 'admin' | 'user' | 'anon'
-export type DbAction = 'read' | 'write' | 'create' | 'delete' | '*'
-export type DbAccessScope = 'own' | 'any'
-
-export type RbacRoleScopes = {
-  [Scope in DbAccessScope]?: readonly DbAction[]
-}
-
-export type RbacConfig = {
-  [Role in DbRole]?: RbacRoleScopes
-}
 
 export const SECRET_NAMES = [
   'SDK_API_KEY',
@@ -55,297 +42,6 @@ export const PAYMENT_SECRET_NAMES = [
   'PADDLE_SANDBOX_WEBHOOK_SECRET'
 ] as const
 
-export interface AppBindings {
-  SDK_API_KEY: string
-  GEMINI_API_KEY: string
-  ANTHROPIC_API_KEY: string
-  OPENAI_API_KEY: string
-  JINA_API_KEY: string
-  WEB_API_KEY: string
-  RESEND_API_KEY: string
-  RESEND_WEBHOOK_SECRET: string
-  POSTMARK_API_KEY: string
-  POSTMARK_SANDBOX_API_KEY?: string
-  POSTMARK_WEBHOOK_SECRET: string
-  MAILTRAP_API_KEY: string
-  MAILTRAP_SANDBOX_API_KEY?: string
-  MAILTRAP_WEBHOOK_SECRET: string
-  STRIPE_API_KEY: string
-  STRIPE_SANDBOX_API_KEY: string
-  STRIPE_WEBHOOK_SECRET: string
-  STRIPE_SANDBOX_WEBHOOK_SECRET: string
-  DODO_API_KEY: string
-  DODO_SANDBOX_API_KEY: string
-  DODO_WEBHOOK_SECRET: string
-  DODO_SANDBOX_WEBHOOK_SECRET: string
-  PADDLE_API_KEY: string
-  PADDLE_SANDBOX_API_KEY: string
-  PADDLE_WEBHOOK_SECRET: string
-  PADDLE_SANDBOX_WEBHOOK_SECRET: string
-  isDev: boolean
-}
-
-export interface AppEnv {
-  Bindings: AppBindings
-  Variables: { userId: string; userRole: DbRole }
-}
-
-export interface RateLimitSpec {
-  max: number
-  windowMs: number
-  keyBy?: 'user' | 'ip' | ((c: Context<AppEnv>) => string)
-}
-
-export type RateLimitConfig = RateLimitSpec | false
-
-export type AiProvider = 'vertex' | 'anthropic' | 'openai'
-export type AiModelTier = 'default' | 'expert'
-export type McpMode = 'code' | 'tools' | 'hybrid'
-
-export interface McpConfig {
-  mode: McpMode
-}
-
-export interface AiConfig {
-  provider: AiProvider
-  fallbackProviders?: readonly AiProvider[]
-  defaultAgentMaxSteps: number
-  vertex: {
-    location: string
-    defaultModel: string
-    expertModel: string
-    extractionModel: string
-    decisionsModel: string
-    embeddingModel: string
-    docAiLocation: string
-    docAiProcessorDisplayName: string
-    docAiProcessorId: string
-  }
-  anthropic: {
-    baseUrl: string
-    defaultModel: string
-    expertModel: string
-    ocrModel: string
-    decisionsModel: string
-  }
-  openai: {
-    baseUrl: string
-    defaultModel: string
-    expertModel: string
-    ocrModel: string
-    decisionsModel: string
-    embeddingModel: string
-  }
-  jina: {
-    baseUrl: string
-    embeddingModel: string
-  }
-}
-
-export type EmailProvider = 'resend' | 'postmark' | 'mailtrap'
-
-export type AuthTokenPurpose =
-  | 'verify_email'
-  | 'reset_password'
-  | 'verify_recovery_email'
-  | 'account_recovery'
-
-export type AuthEmailPurpose =
-  | AuthTokenPurpose
-  | 'welcome'
-  | 'security_alert'
-
-export interface TransactionalEmailPayload {
-  to: string
-  purpose: AuthEmailPurpose
-  code: string
-  token: string
-  expiresInMinutes: number
-  userId: string
-}
-
-export interface AuthEmailVariables {
-  appName: string
-  userId: string
-  email: string
-  purpose: AuthEmailPurpose
-  code: string
-  token: string
-  actionUrl: string
-  expiresInMinutes: number
-  [key: string]: unknown
-}
-
-export type AuthFlowEmailHook = (
-  payload: AuthEmailVariables,
-  context: { corge: Corge; env: AppBindings }
-) => Promise<boolean | Partial<AuthEmailVariables> | void>
-
-export interface AuthFlowConfigSpec {
-  subject?: string
-  actionPath?: string
-  onSend?: AuthFlowEmailHook
-}
-
-export interface EmailsConfig {
-  provider: EmailProvider
-  fallbackProviders?: readonly EmailProvider[]
-  fromEmail: string
-  fromName: string
-  replyTo?: string
-  actionBaseUrl: string
-  otpTtlMinutes: number
-  recoveryOtpTtlMinutes: number
-  maxVerifyAttempts: number
-  enforceSuppressionList: boolean
-  webhookToleranceSeconds: number
-  onAuthEmail?: AuthFlowEmailHook
-  authFlows: Record<AuthEmailPurpose, AuthFlowConfigSpec>
-  resend: {
-    baseUrl: string
-  }
-  postmark: {
-    baseUrl: string
-    messageStream: string
-  }
-  mailtrap: {
-    baseUrl: string
-    sandboxBaseUrl: string
-    sandboxInboxId?: string
-  }
-}
-
-export type PaymentProvider = 'stripe' | 'dodo' | 'paddle'
-
-export type EnvScopedString = string | { prod: string; dev: string }
-
-export interface PaymentsConfig {
-  enabled: boolean
-  provider: PaymentProvider
-  fallbackProviders?: readonly PaymentProvider[]
-  defaultCurrency: Lowercase<string>
-  defaultPlanId: string
-  autoTrackAiTokens: boolean
-  aiTokenMeterName: string
-  webhookToleranceSeconds: number
-  urls: {
-    successUrl: EnvScopedString
-    cancelUrl: EnvScopedString
-    returnUrl: EnvScopedString
-  }
-  dodo: {
-    liveBaseUrl: string
-    testBaseUrl: string
-  }
-  stripe: {
-    baseUrl: string
-    apiVersion: string
-  }
-  paddle: {
-    liveBaseUrl: string
-    testBaseUrl: string
-    taxCategory: 'saas' | 'digital-goods' | 'standard'
-    checkoutUrl?: EnvScopedString
-  }
-}
-
-export type DeepPartial<T> = {
-  [K in keyof T]?: T[K] extends readonly (infer U)[]
-    ? readonly U[]
-    : T[K] extends object
-      ? T[K] extends (...args: any[]) => any
-        ? T[K]
-        : DeepPartial<T[K]>
-      : T[K]
-}
-
-export interface CorgeConfig {
-  appName: string
-  gcpProject: string
-  region: string
-  secrets: readonly string[]
-  firestoreDbs: { prod: string; dev: string }
-  storageBuckets: { prod: string; dev: string }
-  db: {
-    rbac: RbacConfig
-  }
-  context: {
-    dir: string
-    maxSources: number
-    userContextTimeoutMs: number
-  }
-  serviceAccount: string
-  computeAccount: string
-  workerUris: { prod: string; dev: string }
-  queueBaseNames: { prod: string; dev: string }
-  cloudRun: {
-    memory: '1GiB' | '2GiB' | '4GiB' | '8GiB'
-    cpu: number
-    http: { timeoutSeconds: number; concurrency: number; maxInstances: number; invoker: 'public' | 'private' }
-    worker: { timeoutSeconds: number; concurrency: number; maxInstances: number }
-  }
-  tasks: {
-    useCloudTasks: boolean
-    defaultShardsCount: number
-    batchCreateSize: number
-    maxAttempts: number
-    hedgeAfterMs: number
-    heartbeatIntervalMs: number
-    heartbeatStaleMs: number
-    timeoutMs: number
-    ttlMs: number
-    scanDeadlineSeconds: number
-    defaultDeadlineSeconds: number
-    claimCheckThresholdBytes: number
-    yieldBudgetRatio: number
-  }
-  ai: AiConfig
-  limits: {
-    maxAttachments: number
-    maxChatAttachments: number
-    chatMessagesLimit: number
-    defaultListLimit: number
-    maxFileBytes: number
-    maxBodyBytes: number
-    maxWaitMs: number
-    httpUser: RateLimitSpec
-    httpIp: RateLimitSpec
-    buckets: {
-      docai: { windowMs: number; max: number }
-      decisions: { windowMs: number; max: number }
-      ai: { windowMs: number; max: number }
-      workflows: { windowMs: number; max: number }
-      firestore: { windowMs: number; max: number }
-      storage: { windowMs: number; max: number }
-      emails: { windowMs: number; max: number }
-      payments: { windowMs: number; max: number }
-      webhooks: { windowMs: number; max: number }
-      cloudDb: { windowMs: number; max: number }
-    }
-  }
-  cloud: {
-    db: CloudDbConfig
-    tasks: CloudTasksConfig
-    push: CloudPushConfig
-  }
-  codeMode: CodeModeConfig
-  mcp: McpConfig
-  auth: {
-    sessionCookie: string
-    sessionExpiresInMs: number
-    tokenCacheTtlMs: number
-    tokenCacheMaxSize: number
-    adminUserId: string
-    allowedOrigins: (string | RegExp)[]
-    oauth?: {
-      googleClientIds?: string[]
-      appleClientIds?: string[]
-    }
-  }
-  emails: EmailsConfig
-  payments: PaymentsConfig
-}
-
 const resolveGcpProject = (): string => {
   if (process.env.GCP_PROJECT) return process.env.GCP_PROJECT
   if (process.env.GCLOUD_PROJECT) return process.env.GCLOUD_PROJECT
@@ -358,6 +54,11 @@ const resolveGcpProject = (): string => {
   }
   return ''
 }
+
+export const buildDefaultAllowedOrigins = (project: string): (string | RegExp)[] => [
+  /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i,
+  ...(project ? [`https://${project}.web.app`, `https://${project}.firebaseapp.com`] : [])
+]
 
 const gcpProject = resolveGcpProject()
 const region = 'me-central1'
@@ -456,6 +157,7 @@ export const CORGE_CONFIG: CorgeConfig = {
     maxFileBytes: 20 * 1024 * 1024,
     maxBodyBytes: 25 * 1024 * 1024,
     maxWaitMs: 60_000,
+    trustedProxyHops: 1,
     httpUser: { max: 300, windowMs: 60_000, keyBy: 'user' },
     httpIp: { max: 60, windowMs: 60_000, keyBy: 'ip' },
     buckets: {
@@ -468,7 +170,8 @@ export const CORGE_CONFIG: CorgeConfig = {
       emails: { windowMs: 1_000, max: 50 },
       payments: { windowMs: 1_000, max: 100 },
       webhooks: { windowMs: 1_000, max: 200 },
-      cloudDb: { windowMs: 1_000, max: 500 }
+      cloudDb: { windowMs: 1_000, max: 500 },
+      codeMode: { windowMs: 60_000, max: 60 }
     }
   },
   cloud: {
@@ -495,7 +198,8 @@ export const CORGE_CONFIG: CorgeConfig = {
     maxCodeBytes: 32_768,
     maxResultBytes: 256_000,
     maxLogs: 50,
-    allowUserDb: true,
+    maxConcurrentExecutions: 8,
+    allowDbAccess: false,
     allowUserFiles: true,
     allowUserTasks: true,
     allowUserCloudTasks: true,
@@ -510,11 +214,7 @@ export const CORGE_CONFIG: CorgeConfig = {
     tokenCacheTtlMs: 5 * 60_000,
     tokenCacheMaxSize: 2000,
     adminUserId: 'admin',
-    allowedOrigins: [
-      /^https:\/\/[a-z0-9-]+\.a\.run\.app$/i,
-      /^https:\/\/([a-z0-9-]+\.)?(web\.app|firebaseapp\.com)$/i,
-      /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i
-    ]
+    allowedOrigins: buildDefaultAllowedOrigins(gcpProject)
   },
   emails: {
     provider: 'resend',
@@ -577,34 +277,40 @@ export const CORGE_CONFIG: CorgeConfig = {
   }
 }
 
-const mergeDeep = <T extends Record<string, any>>(target: T, source?: DeepPartial<T>): T => {
+const mergeDeep = <T extends object>(target: T, source?: DeepPartial<T>): T => {
   if (!source) return target
+  const t = target as Record<string, unknown>
   for (const [k, v] of Object.entries(source)) {
-    if (v && typeof v === 'object' && !Array.isArray(v) && !(v instanceof RegExp) && typeof target[k] === 'object') {
-      mergeDeep(target[k], v as any)
+    const existing = t[k]
+    if (
+      v &&
+      typeof v === 'object' &&
+      !Array.isArray(v) &&
+      !(v instanceof RegExp) &&
+      existing &&
+      typeof existing === 'object' &&
+      !Array.isArray(existing)
+    ) {
+      mergeDeep(existing, v as DeepPartial<typeof existing>)
     } else if (v !== undefined) {
-      ;(target as any)[k] = v
+      t[k] = v
     }
   }
   return target
 }
 
 export const defineConfig = (overrides?: DeepPartial<CorgeConfig>): CorgeConfig => {
-  if (overrides?.gcpProject && overrides.gcpProject !== CORGE_CONFIG.gcpProject) {
-    const p = overrides.gcpProject
-    const r = overrides.region ?? CORGE_CONFIG.region
+  const projectChanged = Boolean(overrides?.gcpProject && overrides.gcpProject !== CORGE_CONFIG.gcpProject)
+  const regionChanged = Boolean(overrides?.region && overrides.region !== CORGE_CONFIG.region)
+  const p = overrides?.gcpProject ?? CORGE_CONFIG.gcpProject
+  const r = overrides?.region ?? CORGE_CONFIG.region
+
+  if (projectChanged) {
     CORGE_CONFIG.appName = p
     CORGE_CONFIG.firestoreDbs = { prod: p, dev: `${p}-dev` }
     CORGE_CONFIG.storageBuckets = { prod: `${p}.firebasestorage.app`, dev: `${p}-dev` }
     CORGE_CONFIG.serviceAccount = `firebase-adminsdk-fbsvc@${p}.iam.gserviceaccount.com`
-    CORGE_CONFIG.workerUris = {
-      prod: `https://${r}-${p}.cloudfunctions.net/${p}-tasks`,
-      dev: `https://${r}-${p}.cloudfunctions.net/${p}-tasks-dev`
-    }
-    CORGE_CONFIG.queueBaseNames = {
-      prod: `${p}-tasks`,
-      dev: `${p}-tasks-dev`
-    }
+    CORGE_CONFIG.queueBaseNames = { prod: `${p}-tasks`, dev: `${p}-tasks-dev` }
     CORGE_CONFIG.emails.fromEmail = `no-reply@${p}.firebaseapp.com`
     CORGE_CONFIG.emails.fromName = p
     CORGE_CONFIG.emails.actionBaseUrl = `https://${p}.web.app`
@@ -613,6 +319,17 @@ export const defineConfig = (overrides?: DeepPartial<CorgeConfig>): CorgeConfig 
       cancelUrl: `https://${p}.web.app/billing/cancel`,
       returnUrl: `https://${p}.web.app/billing`
     }
+    if (!overrides?.auth?.allowedOrigins) {
+      CORGE_CONFIG.auth.allowedOrigins = buildDefaultAllowedOrigins(p)
+    }
   }
+
+  if (projectChanged || regionChanged) {
+    CORGE_CONFIG.workerUris = {
+      prod: `https://${r}-${p}.cloudfunctions.net/${p}-tasks`,
+      dev: `https://${r}-${p}.cloudfunctions.net/${p}-tasks-dev`
+    }
+  }
+
   return mergeDeep(CORGE_CONFIG, overrides)
 }

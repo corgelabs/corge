@@ -1,5 +1,4 @@
 import { createHash } from 'node:crypto'
-import type { Bucket } from '@google-cloud/storage'
 import type { DbRole } from '../config'
 import {
   entryId,
@@ -21,6 +20,8 @@ import {
 } from './schema'
 import { canAccessFile } from './utils'
 
+type StorageBucket = ReturnType<Corge['db']['bucket']>
+
 export class FilesService {
   readonly #corge: Corge
 
@@ -28,7 +29,7 @@ export class FilesService {
     this.#corge = corgeClient
   }
 
-  bucket = (isDev: boolean = this.#corge.env.isDev): Bucket => this.#corge.db.bucket(isDev)
+  bucket = (isDev: boolean = this.#corge.env.isDev): StorageBucket => this.#corge.db.bucket(isDev)
 
   canAccess = (
     ref: string,
@@ -40,10 +41,22 @@ export class FilesService {
     if (!this.canAccess(ref)) this.#corge.errors.httpError(403, 'Forbidden: file access denied', 'FORBIDDEN')
   }
 
+  #assertUploadOwner = (userId: EntryId): void => {
+    if (
+      !userId ||
+      (this.#corge.role !== 'admin' &&
+        this.#corge.userId !== this.#corge.config.auth.adminUserId &&
+        userId !== this.#corge.userId)
+    ) {
+      this.#corge.errors.httpError(403, 'Forbidden: cannot upload file for another user', 'FORBIDDEN')
+    }
+  }
+
   upload = async (
     file: FileBody,
     userId: EntryId = this.#corge.userId || this.#corge.config.auth.adminUserId
   ): Promise<{ ref: FileRef }> => {
+    this.#assertUploadOwner(userId)
     entryId.parse(userId)
     fileBody.parse(file)
     const shaSum = createHash('sha256').update(file.bytes).digest('hex').slice(0, 24)
@@ -140,6 +153,7 @@ export class FilesService {
     userId: EntryId = this.#corge.userId || this.#corge.config.auth.adminUserId,
     expiresInMs = 15 * 60_000
   ): Promise<SignedUploadUrlResult> => {
+    this.#assertUploadOwner(userId)
     entryId.parse(userId)
     const input = signedUploadInput.parse(rawInput)
     const shaSum = input.sha256.toLowerCase().slice(0, 24)
@@ -169,6 +183,8 @@ export class FilesService {
   }
 
   download = async (ref: FileRef): Promise<Buffer> => {
+    fileRef.parse(ref)
+    this.#assertAccess(ref)
     await this.#corge.internals.resilience.acquireLimit('storage')
     try {
       return (await this.bucket().file(ref).download())[0]
@@ -213,19 +229,34 @@ export class FilesService {
       'hard-delete-file',
       async () => {
         const prev = await this.#corge.db.read('file', ref, true, { bypassRbac: true })
+        const bucket = this.bucket()
+        const srcFile = bucket.file(ref)
+        const [exists] = await srcFile.exists().catch(() => [false] as [boolean])
+        let trashPath: string | null = null
+        if (exists) {
+          trashPath = `_trash/${ref}_${Date.now()}`
+          await this.#corge.internals.resilience.acquireLimit('storage')
+          await srcFile.copy(bucket.file(trashPath))
+        }
         await this.#corge.db.hardDelete('file', ref, { bypassRbac: true })
-        return prev ?? null
+        return { prev: prev ?? null, trashPath }
       },
       {
-        rollback: async (prev) => {
-          if (!prev) return
+        rollback: async (state) => {
+          if (state?.trashPath) {
+            const bucket = this.bucket()
+            await this.#corge.internals.resilience.acquireLimit('storage').catch(() => {})
+            await bucket.file(state.trashPath).copy(bucket.file(ref)).catch(() => {})
+            await bucket.file(state.trashPath).delete({ ignoreNotFound: true }).catch(() => {})
+          }
+          if (!state?.prev) return
           await this.#corge.db
             .firestore()
             .collection('file')
             .doc(ref)
             .set({
-              ...prev,
-              createdAt: prev.createdAt ? new Date(prev.createdAt) : new Date(),
+              ...state.prev,
+              createdAt: state.prev.createdAt ? new Date(state.prev.createdAt) : new Date(),
               updatedAt: new Date()
             })
             .catch(() => {})

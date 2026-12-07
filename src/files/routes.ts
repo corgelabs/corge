@@ -1,15 +1,16 @@
 import type { Context } from 'hono'
 import type { AppEnv } from '../config'
 import type { EntryId } from '../db'
-import { corge } from '../index'
+import type { Corge } from '../index'
 import type { FileType } from './schema'
 
 export const corgeFilesRoutes = {
   'files.list': {
-    handler: async ({ userId }: { userId: EntryId }) => corge.db.list('file', { userId }, { bypassRbac: true })
+    handler: async ({ corge, userId }: { corge: Corge; userId: EntryId }) =>
+      corge.db.list('file', { userId }, { bypassRbac: true })
   },
   'files.upload': {
-    handler: async ({ c, userId }: { c: Context<AppEnv>; userId: EntryId }) => {
+    handler: async ({ corge, c, userId }: { corge: Corge; c: Context<AppEnv>; userId: EntryId }) => {
       const file = (await c!.req.formData()).get('file')
       if (!(file instanceof File)) return corge.errors.httpError(400, 'Missing "file" field', 'INVALID_FILE')
       return corge.files.upload(
@@ -23,7 +24,7 @@ export const corgeFilesRoutes = {
     }
   },
   'files.get': {
-    handler: async ({ c }: { c: Context<AppEnv> }) => {
+    handler: async ({ corge, c }: { corge: Corge; c: Context<AppEnv> }) => {
       const ref = c!.req.param('ref') ?? ''
       if (c!.req.query('meta') === 'true') {
         const entry = await corge.db.read('file', ref, false, { bypassRbac: true })
@@ -39,6 +40,6 @@ export const corgeFilesRoutes = {
     }
   },
   'files.delete': {
-    handler: async ({ c }: { c: Context<AppEnv> }) => corge.files.delete(c!.req.param('ref') ?? '')
+    handler: async ({ corge, c }: { corge: Corge; c: Context<AppEnv> }) => corge.files.delete(c!.req.param('ref') ?? '')
   }
 }

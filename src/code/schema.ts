@@ -11,7 +11,8 @@ export interface CodeModeConfig {
   maxCodeBytes: number
   maxResultBytes: number
   maxLogs: number
-  allowUserDb: boolean
+  maxConcurrentExecutions: number
+  allowDbAccess: boolean
   allowUserFiles: boolean
   allowUserTasks: boolean
   allowUserCloudTasks: boolean

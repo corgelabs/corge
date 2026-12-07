@@ -77,7 +77,8 @@ export class TaskWatcherEngine {
           const res = await fetch(`https://cloudtasks.googleapis.com/v2/${targetParent}/tasks:batchCreate`, {
             method: 'POST',
             headers,
-            body: JSON.stringify({ requests: buildRequests(targetParent) })
+            body: JSON.stringify({ requests: buildRequests(targetParent) }),
+            signal: AbortSignal.timeout(15_000)
           })
           if (res.status === 404 && targetParent !== queueBase) {
             const createRes = await fetch(`https://cloudtasks.googleapis.com/v2/${getQueueLoc()}/queues`, {
@@ -87,7 +88,8 @@ export class TaskWatcherEngine {
                 name: targetParent,
                 rateLimits: { maxDispatchesPerSecond: 500, maxConcurrentDispatches: 1000 },
                 retryConfig: { maxAttempts: CORGE_CONFIG.tasks.maxAttempts, minBackoff: '2s', maxBackoff: '20s' }
-              })
+              }),
+              signal: AbortSignal.timeout(15_000)
             }).catch(() => null)
             if (!createRes?.ok) targetParent = queueBase
             continue

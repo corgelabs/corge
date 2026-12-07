@@ -30,6 +30,12 @@ export class AttachmentsService {
     this.#corge = corgeClient
   }
 
+  #assertFileAccess = (ref: string): void => {
+    if (!this.#corge.files.canAccess(ref)) {
+      this.#corge.errors.httpError(403, 'Forbidden file reference', 'FORBIDDEN')
+    }
+  }
+
   #wrapScanStep = async <T>(fn: () => Promise<T>, onDefect: (defect: FileScanError) => void): Promise<T> => {
     try {
       return await fn()
@@ -97,6 +103,50 @@ export class AttachmentsService {
       : { attachmentType: 'other', confidence: 0 }
   }
 
+  #extractFields = async (opts: {
+    resolvedType: string | undefined
+    markdown: string
+    types: AttachmentTypesMap
+    getDataUrl: () => Promise<string>
+    step: StepRunner
+    onDefect: (d: FileScanError) => void
+  }): Promise<{ fields: Record<string, unknown>; markdown: string }> => {
+    const { resolvedType, types, getDataUrl, step, onDefect } = opts
+    let markdown = opts.markdown
+    let fields: Record<string, unknown> = {}
+    const typeSpec = resolvedType && resolvedType !== 'other' ? types[resolvedType] : undefined
+    if (!typeSpec || !resolvedType) return { fields, markdown }
+
+    if (markdown) {
+      const extracted = await step('extract', ({ signal }) =>
+        this.#wrapScanStep(
+          async () =>
+            (
+              await this.#corge.ai.generate(markdown, {
+                model: this.#corge.config.ai.vertex.extractionModel,
+                system: DEFAULT_EXTRACTION_PROMPT,
+                schema: typeSpec.schema,
+                signal
+              })
+            ).output as Record<string, unknown>,
+          onDefect
+        )
+      )
+      fields = parseFields(resolvedType, extracted, types)
+      return { fields, markdown }
+    }
+
+    const schema = schemaFor(resolvedType, types)
+    if (schema) {
+      const extract = await step('extract', ({ signal }) =>
+        this.#wrapScanStep(async () => this.#corge.ai.vision(await getDataUrl(), { schema, signal }), onDefect)
+      )
+      fields = parseFields(resolvedType, extract.annotation, types)
+      markdown = extract.markdown
+    }
+    return { fields, markdown }
+  }
+
   #executeScanOcrAndClassify = async (opts: {
     ref: FileRef
     contentType: string
@@ -144,36 +194,9 @@ export class AttachmentsService {
       }
     }
 
-    let fields: Record<string, unknown> = {}
-    const typeSpec = resolvedType && resolvedType !== 'other' ? types[resolvedType] : undefined
-    if (typeSpec && resolvedType) {
-      if (markdown) {
-        const extracted = await step('extract', ({ signal }) =>
-          this.#wrapScanStep(
-            async () =>
-              (
-                await this.#corge.ai.generate(markdown, {
-                  model: this.#corge.config.ai.vertex.extractionModel,
-                  system: DEFAULT_EXTRACTION_PROMPT,
-                  schema: typeSpec.schema,
-                  signal
-                })
-              ).output as Record<string, unknown>,
-            onDefect
-          )
-        )
-        fields = parseFields(resolvedType, extracted, types)
-      } else {
-        const schema = schemaFor(resolvedType, types)
-        if (schema) {
-          const extract = await step('extract', ({ signal }) =>
-            this.#wrapScanStep(async () => this.#corge.ai.vision(await getDataUrl(), { schema, signal }), onDefect)
-          )
-          fields = parseFields(resolvedType, extract.annotation, types)
-          markdown = extract.markdown
-        }
-      }
-    }
+    const extracted = await this.#extractFields({ resolvedType, markdown, types, getDataUrl, step, onDefect })
+    const fields = extracted.fields
+    markdown = extracted.markdown
 
     if (markdown.trim().length < 5 && Object.keys(fields).length === 0) {
       const defect = buildScanError(
@@ -195,6 +218,7 @@ export class AttachmentsService {
     const types = opts?.types ?? getRegisteredAttachmentTypes()
     const preloadedFile = opts?.preloadedFile
     const { ref, type } = scanAttachmentInput.parse(raw)
+    this.#assertFileAccess(ref)
     if (type && type !== 'other' && Object.keys(types).length > 0 && !(type in types)) {
       throw new Error(`Invalid attachment type: ${type}`)
     }
@@ -205,7 +229,7 @@ export class AttachmentsService {
         const entry =
           preloadedFile ?? (await step('read-meta', () => this.#corge.db.read('file', ref, false, { bypassRbac: true })))
         if (!entry) throw new Error(`File not found: ${ref}`)
-        if (entry.scan) return scanAttachmentOutput.parse(entry.scan)
+        if (entry.scan && (!type || entry.scan.type === type)) return scanAttachmentOutput.parse(entry.scan)
         if (entry.scanError) {
           return this.#corge.errors.nonRetryableError(entry.scanError.agentHint, entry.scanError.reason)
         }
@@ -259,6 +283,7 @@ export class AttachmentsService {
   }
 
   #scanShortCircuit = async ({ input }: { input: ScanAttachmentInput }): Promise<ScanAttachmentOutput | undefined> => {
+    this.#assertFileAccess(input.ref)
     const entry = await this.#corge.db.read('file', input.ref, false, { bypassRbac: true })
     if (entry?.scan && (!input.type || entry.scan.type === input.type)) return scanAttachmentOutput.parse(entry.scan)
     if (entry?.scanError) {
@@ -273,6 +298,7 @@ export class AttachmentsService {
     input: ProcessAttachmentsInput
   }): Promise<ProcessAttachmentsOutput | undefined> => {
     const tasks = extractAttachmentTasks(input)
+    for (const t of tasks) this.#assertFileAccess(t.ref)
     const uniqueRefs = [...new Set(tasks.map((t) => t.ref))]
     const existingFiles = await this.#corge.db.list('file', { ids: uniqueRefs }, { bypassRbac: true })
     if (existingFiles.length < uniqueRefs.length) return undefined
@@ -317,7 +343,9 @@ export class AttachmentsService {
     opts?: { types?: AttachmentTypesMap; step?: StepRunner }
   ): Promise<ProcessAttachmentsOutput> => {
     const tasks = extractAttachmentTasks(raw)
+    for (const t of tasks) this.#assertFileAccess(t.ref)
     const step = opts?.step ?? this.#corge.step
+    const parentCtx = this.#corge.internals.workflows.getContext()
 
     const uniqueRefs = [...new Set(tasks.map((t) => t.ref))]
     const existingFiles = await this.#corge.db.list('file', { ids: uniqueRefs }, { bypassRbac: true })
@@ -326,10 +354,14 @@ export class AttachmentsService {
     const attachments = await step.map(
       'process-attachments',
       tasks,
-      (taskInput) =>
+      (taskInput, _idx, ctx) =>
         this.#scanTask({
           input: taskInput,
-          step: this.#corge.internals.workflows.createStepRunner('workflow'),
+          step: this.#corge.internals.workflows.createStepRunner('workflow', undefined, {}, undefined, {
+            isDev: this.#corge.env.isDev,
+            workflowContext: { ...parentCtx, signal: ctx.signal },
+            canYield: false
+          }),
           types: opts?.types,
           preloadedFile: fileMap.get(taskInput.ref)
         }),
@@ -337,7 +369,7 @@ export class AttachmentsService {
         timeout: `${this.#corge.config.tasks.scanDeadlineSeconds}s`,
         shortCircuit: (taskInput) => {
           const fileDoc = fileMap.get(taskInput.ref)
-          if (fileDoc?.scan) {
+          if (fileDoc?.scan && (!taskInput.type || fileDoc.scan.type === taskInput.type)) {
             return { ref: taskInput.ref, scan: scanAttachmentOutput.parse(fileDoc.scan) }
           }
           if (fileDoc?.scanError) {

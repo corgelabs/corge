@@ -41,7 +41,8 @@ describe('Corge 4.1.0 — WASM Code Mode, Dedicated-Queue Cloud Tasks & FCM Push
         push: {
           enabled: true,
           projectId: { prod: 'fcm-prod-proj', dev: 'fcm-dev-proj' },
-          webBaseUrl: { prod: 'https://app.example.com', dev: 'https://dev.example.com' }
+          webBaseUrl: { prod: 'https://app.example.com', dev: 'https://dev.example.com' },
+          ignoredTokenSubstrings: []
         }
       }
     })
@@ -344,9 +345,9 @@ describe('Corge 4.1.0 — WASM Code Mode, Dedicated-Queue Cloud Tasks & FCM Push
     )
     assert.equal(scheduled.queue, 'corge-test-proj-scheduled')
     assert.equal(scheduled.hopsRemaining, 3)
-    assert.equal(scheduled.taskId, 'remind-404-90d')
+    assert.match(scheduled.taskId, /^ctd_[a-f0-9]{32}$/)
 
-    // Duplicate dedupeTaskId returns deduplicated without double enqueue
+    // Duplicate dedupeTaskId returns deduplicated without double enqueue (deterministic per user + dedupeTaskId)
     const dup = await corge.cloud.tasks.schedule(
       {
         kind: 'route',
@@ -358,6 +359,7 @@ describe('Corge 4.1.0 — WASM Code Mode, Dedicated-Queue Cloud Tasks & FCM Push
       { userId: 'broker_u1', role: 'user', nowMs: baseMs, isDev: false }
     )
     assert.equal(dup.deduplicated, true)
+    assert.equal(dup.taskId, scheduled.taskId)
     assert.equal(dispatches.length, 1)
 
     // Executing early at +28d hops instead of executing target
@@ -448,7 +450,8 @@ describe('Corge 4.1.0 — WASM Code Mode, Dedicated-Queue Cloud Tasks & FCM Push
   })
 
   test('cloud.push: FCM HTTP v1 payload formatting, BrowserToken filter & permanent error classification', async () => {
-    assert.equal(isUsableDeviceToken('BrowserToken-123'), false)
+    assert.equal(isUsableDeviceToken('BrowserToken-123'), true)
+    assert.equal(isUsableDeviceToken('BrowserToken-123', ['BrowserToken']), false)
     assert.equal(isUsableDeviceToken(''), false)
     assert.equal(isUsableDeviceToken('dValidFcmToken:APA91b'), true)
 
@@ -488,6 +491,7 @@ describe('Corge 4.1.0 — WASM Code Mode, Dedicated-Queue Cloud Tasks & FCM Push
       return { status: 200, data: { name: `projects/${req.projectId}/messages/ok_1` } }
     })
 
+    corge.define.config({ cloud: { push: { ignoredTokenSubstrings: ['BrowserToken'] } } })
     const batch = await corge.cloud.push.sendBatch(
       [
         { token: 'good_tok', title: 'Hi', body: 'World' },

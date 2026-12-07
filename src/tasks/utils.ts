@@ -4,18 +4,13 @@ import { CORGE_CONFIG, type DbRole } from '../config'
 import type { EntryId } from '../db'
 import type { RouteMode } from '../router'
 import type { Duration } from '../utils'
+import { isClaimCheckPointer } from './claim-check'
 import {
-  StaleWorkerEpochError,
-  TaskWaitDetachedSignal,
-  TaskYieldSignal,
-  type ClaimCheckPointer,
-  type StepContext,
-  type StepRetryPolicy,
-  type TaskRecord,
-  type WorkflowContext,
-  type WorkflowTargetRef,
-  type WorkflowTaskPayload
+  StaleWorkerEpochError, TaskWaitDetachedSignal, TaskYieldSignal, type StepContext,
+  type StepRetryPolicy, type TaskRecord, type WorkflowContext, type WorkflowTaskPayload
 } from './schema'
+
+export { isClaimCheckPointer }
 
 export interface StepRunnerState {
   mode: RouteMode
@@ -39,16 +34,14 @@ export interface StepRunnerState {
 }
 
 export const isTaskYieldSignal = (err: unknown): err is TaskYieldSignal =>
-  err instanceof TaskYieldSignal || Boolean(err && typeof err === 'object' && (err as any).isTaskYield === true)
-
-export const isClaimCheckPointer = (val: unknown): val is ClaimCheckPointer =>
-  Boolean(val && typeof val === 'object' && typeof (val as any).__claimCheck === 'string')
+  err instanceof TaskYieldSignal ||
+  Boolean(err && typeof err === 'object' && (err as { isTaskYield?: unknown }).isTaskYield === true)
 
 export const isTaskWaitDetachedSignal = (err: unknown): err is TaskWaitDetachedSignal =>
   err instanceof TaskWaitDetachedSignal ||
   Boolean(err && typeof err === 'object' && (err as { isTaskWaitDetached?: unknown }).isTaskWaitDetached === true)
 
-export const zodToJsonSchemaSafe = (schema?: z.ZodType<any>): Record<string, unknown> | null => {
+export const zodToJsonSchemaSafe = (schema?: z.ZodType): Record<string, unknown> | null => {
   if (!schema) return null
   try {
     const raw = z.toJSONSchema(schema, { unrepresentable: 'any' }) as Record<string, unknown>
@@ -84,33 +77,22 @@ export const setTaskDoc = (docRef: DocumentReference, patch: Record<string, unkn
     .then(() => {})
     .catch(() => {})
 
-export const resolveTargetName = (target: string | WorkflowTargetRef<any, any>): string => {
+export const resolveTargetName = (target: string | { workflowName?: string }): string => {
   if (typeof target === 'string') return target
   if (target.workflowName) return target.workflowName
   throw new Error('Workflow target must specify a workflowName or route key')
 }
 
 export const isFencedOut = (
-  claimedEpoch: number | undefined,
-  docEpoch: number | undefined,
-  docStatus: string | undefined,
-  requireRunning = false
+  claimedEpoch: number | undefined, docEpoch: number | undefined, docStatus: string | undefined, requireRunning = false
 ): boolean => {
   if (claimedEpoch !== undefined && docEpoch !== undefined && docEpoch !== claimedEpoch) return true
   if (requireRunning) return docStatus !== 'running'
-  return (
-    docStatus === 'compensating' ||
-    docStatus === 'cancelled' ||
-    docStatus === 'completed' ||
-    docStatus === 'errored'
-  )
+  return docStatus === 'compensating' || docStatus === 'cancelled' || docStatus === 'completed' || docStatus === 'errored'
 }
 
 export const createStaleEpochError = (
-  taskId: string | undefined,
-  claimedEpoch: number | undefined,
-  actualEpoch: number | undefined,
-  status?: string
+  taskId: string | undefined, claimedEpoch: number | undefined, actualEpoch: number | undefined, status?: string
 ): StaleWorkerEpochError =>
   new StaleWorkerEpochError(
     `Worker epoch ${claimedEpoch ?? 'unknown'} superseded by epoch ${actualEpoch ?? 'unknown'} (status=${status ?? 'unknown'})`,
@@ -217,6 +199,15 @@ export const runStepWithRetry = async <T>(
   throw lastErr
 }
 
+const assertFencedState = (
+  data: Record<string, unknown> | undefined, taskId: string, expectedEpoch: number, expectedStatus: string, label: string
+): void => {
+  const docEpoch = typeof data?.epoch === 'number' ? data.epoch : undefined
+  if (docEpoch !== expectedEpoch || data?.status !== expectedStatus) {
+    throw new StaleWorkerEpochError(`${label} fenced on ${taskId}`, { taskId, claimedEpoch: expectedEpoch, actualEpoch: docEpoch })
+  }
+}
+
 export const claimTaskEpochTx = (
   db: Firestore,
   docRef: DocumentReference,
@@ -226,16 +217,12 @@ export const claimTaskEpochTx = (
 ) =>
   db.runTransaction(async (tx) => {
     const data = (await tx.get(docRef)).data()
-    const currentStatus = data?.status as string | undefined
-    if (['completed', 'errored', 'cancelled', 'compensating'].includes(String(currentStatus))) {
-      return { aborted: true as const }
-    }
+    if (['completed', 'errored', 'cancelled', 'compensating'].includes(String(data?.status))) return { aborted: true as const }
     const currentEpoch = typeof data?.epoch === 'number' ? data.epoch : 0
     if (attempt === 0 && payload.expectedEpoch !== undefined && currentEpoch !== payload.expectedEpoch) {
       return { aborted: true as const }
     }
     const claimedEpoch = currentEpoch + 1
-    const activeRunId = crypto.randomUUID()
     const startedAt = Date.now()
     const expiresAt = Timestamp.fromMillis(startedAt + CORGE_CONFIG.tasks.ttlMs)
     const effectiveParams = (data?.params as Record<string, unknown> | undefined) ?? payload.params
@@ -243,49 +230,18 @@ export const claimTaskEpochTx = (
     const userRole = resolveRole(userId, data?.userRole as DbRole | undefined)
     const steps: Record<string, unknown> = { ...((data?.steps as Record<string, unknown> | undefined) ?? {}) }
     const signals: Record<string, unknown> = { ...((data?.signals as Record<string, unknown> | undefined) ?? {}) }
-    const compensatedSteps: Record<string, boolean> = {
-      ...((data?.compensatedSteps as Record<string, boolean> | undefined) ?? {})
+    const compensatedSteps: Record<string, boolean> = { ...((data?.compensatedSteps as Record<string, boolean> | undefined) ?? {}) }
+    const patch: Record<string, unknown> = {
+      taskId: payload.taskId, workflowName: payload.workflowName, userId, userRole, status: 'running',
+      epoch: claimedEpoch, activeRunId: crypto.randomUUID(), lastHeartbeatAt: startedAt,
+      params: effectiveParams, steps, compensatedSteps, updatedAt: new Date(startedAt).toISOString(), expiresAt
     }
-    tx.set(
-      docRef,
-      {
-        taskId: payload.taskId,
-        workflowName: payload.workflowName,
-        userId,
-        userRole,
-        status: 'running',
-        epoch: claimedEpoch,
-        activeRunId,
-        lastHeartbeatAt: startedAt,
-        params: effectiveParams,
-        steps,
-        compensatedSteps,
-        updatedAt: new Date(startedAt).toISOString(),
-        expiresAt
-      },
-      { merge: true }
-    )
-    return {
-      aborted: false as const,
-      claimedEpoch,
-      startedAt,
-      expiresAt,
-      effectiveParams,
-      userId,
-      userRole,
-      steps,
-      signals,
-      compensatedSteps
-    }
+    tx.set(docRef, patch, { mergeFields: Object.keys(patch) })
+    return { aborted: false as const, claimedEpoch, startedAt, expiresAt, effectiveParams, userId, userRole, steps, signals, compensatedSteps }
   })
 
 export const startTaskHeartbeatTimer = (
-  db: Firestore,
-  docRef: DocumentReference,
-  taskId: string,
-  claimedEpoch: number,
-  expiresAt: Timestamp,
-  controller: AbortController
+  db: Firestore, docRef: DocumentReference, taskId: string, claimedEpoch: number, expiresAt: Timestamp, controller: AbortController
 ): ReturnType<typeof setInterval> => {
   const timer = setInterval(() => {
     void db
@@ -294,14 +250,13 @@ export const startTaskHeartbeatTimer = (
         if (data?.epoch !== claimedEpoch || data?.status !== 'running') {
           controller.abort(
             new StaleWorkerEpochError(`Heartbeat detected stale epoch on ${taskId}`, {
-              taskId,
-              claimedEpoch,
-              actualEpoch: typeof data?.epoch === 'number' ? data.epoch : undefined
+              taskId, claimedEpoch, actualEpoch: typeof data?.epoch === 'number' ? data.epoch : undefined
             })
           )
           return
         }
-        tx.set(docRef, { lastHeartbeatAt: Date.now(), updatedAt: new Date().toISOString(), expiresAt }, { merge: true })
+        const patch = { lastHeartbeatAt: Date.now(), updatedAt: new Date().toISOString(), expiresAt }
+        tx.set(docRef, patch, { mergeFields: Object.keys(patch) })
       })
       .catch(() => {})
   }, CORGE_CONFIG.tasks.heartbeatIntervalMs)
@@ -310,133 +265,59 @@ export const startTaskHeartbeatTimer = (
 }
 
 export const commitTaskCompletionTx = (
-  db: Firestore,
-  docRef: DocumentReference,
-  baseMeta: Record<string, unknown>,
-  taskId: string,
-  claimedEpoch: number,
-  storedResponse: unknown,
-  steps: Record<string, unknown>,
-  expiresAt: Timestamp
+  db: Firestore, docRef: DocumentReference, baseMeta: Record<string, unknown>, taskId: string,
+  claimedEpoch: number, storedResponse: unknown, steps: Record<string, unknown>, expiresAt: Timestamp
 ): Promise<void> =>
   db.runTransaction(async (tx) => {
-    const data = (await tx.get(docRef)).data()
-    const docEpoch = typeof data?.epoch === 'number' ? data.epoch : undefined
-    if (docEpoch !== claimedEpoch || data?.status !== 'running') {
-      throw new StaleWorkerEpochError(`Completion fenced on ${taskId}`, {
-        taskId,
-        claimedEpoch,
-        actualEpoch: docEpoch
-      })
+    assertFencedState((await tx.get(docRef)).data(), taskId, claimedEpoch, 'running', 'Completion')
+    const patch: Record<string, unknown> = {
+      ...baseMeta, status: 'completed', epoch: claimedEpoch, activeRunId: null,
+      ...(storedResponse !== undefined ? { response: storedResponse } : {}),
+      steps, lastHeartbeatAt: Date.now(), updatedAt: new Date().toISOString(), expiresAt
     }
-    tx.set(
-      docRef,
-      {
-        ...baseMeta,
-        status: 'completed',
-        epoch: claimedEpoch,
-        activeRunId: null,
-        response: storedResponse,
-        steps,
-        lastHeartbeatAt: Date.now(),
-        updatedAt: new Date().toISOString(),
-        expiresAt
-      },
-      { merge: true }
-    )
+    tx.set(docRef, patch, { mergeFields: Object.keys(patch).filter((k) => patch[k] !== undefined) })
   })
 
 export const commitTaskYieldTx = async (
-  db: Firestore,
-  docRef: DocumentReference,
-  baseMeta: Record<string, unknown>,
-  taskId: string,
-  claimedEpoch: number,
-  err: TaskYieldSignal,
-  nextEpoch: number,
-  nextParams: Record<string, unknown>,
-  nextSteps: Record<string, unknown>,
-  nextStatus: string,
-  expiresAt: Timestamp
-): Promise<void> => {
-  const yieldCommitted = await db.runTransaction(async (tx) => {
-    const data = (await tx.get(docRef)).data()
-    const docEpoch = typeof data?.epoch === 'number' ? data.epoch : undefined
-    if (docEpoch !== claimedEpoch || data?.status !== 'running') {
-      return { fenced: true as const, docEpoch }
+  db: Firestore, docRef: DocumentReference, baseMeta: Record<string, unknown>, taskId: string, claimedEpoch: number,
+  err: TaskYieldSignal, nextEpoch: number, nextParams: Record<string, unknown>, nextSteps: Record<string, unknown>,
+  nextStatus: string, expiresAt: Timestamp
+): Promise<void> =>
+  db.runTransaction(async (tx) => {
+    assertFencedState((await tx.get(docRef)).data(), taskId, claimedEpoch, 'running', 'Yield')
+    const patch: Record<string, unknown> = {
+      ...baseMeta, status: nextStatus, epoch: nextEpoch, activeRunId: null, params: nextParams, steps: nextSteps,
+      ...(err.reason === 'waiting_signal' ? { waitingSignal: err.meta.signalName ?? null } : {}),
+      updatedAt: new Date().toISOString(), expiresAt
     }
-    tx.set(
-      docRef,
-      {
-        ...baseMeta,
-        status: nextStatus,
-        epoch: nextEpoch,
-        activeRunId: null,
-        params: nextParams,
-        steps: nextSteps,
-        ...(err.reason === 'waiting_signal' ? { waitingSignal: err.meta.signalName ?? null } : {}),
-        updatedAt: new Date().toISOString(),
-        expiresAt
-      },
-      {
-        mergeFields: [
-          'taskId',
-          'workflowName',
-          'userId',
-          'userRole',
-          'status',
-          'epoch',
-          'activeRunId',
-          'params',
-          'steps',
-          ...(err.reason === 'waiting_signal' ? ['waitingSignal'] : []),
-          'updatedAt',
-          'expiresAt'
-        ]
-      }
-    )
-    return { fenced: false as const }
+    tx.set(docRef, patch, { mergeFields: Object.keys(patch).filter((k) => patch[k] !== undefined) })
   })
-  if (yieldCommitted.fenced) {
-    throw new StaleWorkerEpochError(`Yield fenced on ${taskId}`, {
-      taskId,
-      claimedEpoch,
-      actualEpoch: yieldCommitted.docEpoch
-    })
-  }
-}
 
 export const commitTaskCompensatingTx = async (
-  db: Firestore,
-  docRef: DocumentReference,
-  taskId: string,
-  claimedEpoch: number,
-  expiresAt: Timestamp
-): Promise<void> => {
-  const compTransition = await db.runTransaction(async (tx) => {
-    const data = (await tx.get(docRef)).data()
-    const docEpoch = typeof data?.epoch === 'number' ? data.epoch : undefined
-    if (docEpoch !== claimedEpoch || data?.status !== 'running') {
-      return { fenced: true as const, docEpoch }
+  db: Firestore, docRef: DocumentReference, taskId: string, claimedEpoch: number, expiresAt: Timestamp
+): Promise<number> => {
+  const compensatingEpoch = claimedEpoch + 1
+  await db.runTransaction(async (tx) => {
+    assertFencedState((await tx.get(docRef)).data(), taskId, claimedEpoch, 'running', 'Error compensation')
+    const patch = {
+      status: 'compensating', epoch: compensatingEpoch, activeRunId: null, updatedAt: new Date().toISOString(), expiresAt
     }
-    tx.set(
-      docRef,
-      {
-        status: 'compensating',
-        epoch: claimedEpoch + 1,
-        activeRunId: null,
-        updatedAt: new Date().toISOString(),
-        expiresAt
-      },
-      { merge: true }
-    )
-    return { fenced: false as const }
+    tx.set(docRef, patch, { mergeFields: Object.keys(patch) })
   })
-  if (compTransition.fenced) {
-    throw new StaleWorkerEpochError(`Error compensation fenced on ${taskId}`, {
-      taskId,
-      claimedEpoch,
-      actualEpoch: compTransition.docEpoch
-    })
-  }
+  return compensatingEpoch
 }
+
+export const commitTaskErrorTx = async (
+  db: Firestore, docRef: DocumentReference, baseMeta: Record<string, unknown>, taskId: string,
+  compensatingEpoch: number, error: string, nonRetryable: boolean, errorCode: string | undefined,
+  steps: Record<string, unknown>, expiresAt: Timestamp
+): Promise<void> =>
+  db.runTransaction(async (tx) => {
+    assertFencedState((await tx.get(docRef)).data(), taskId, compensatingEpoch, 'compensating', 'Error finalization')
+    const patch: Record<string, unknown> = {
+      ...baseMeta, status: 'errored', epoch: compensatingEpoch, activeRunId: null, error,
+      ...(nonRetryable ? { nonRetryable: true, errorCode } : {}),
+      steps, updatedAt: new Date().toISOString(), expiresAt
+    }
+    tx.set(docRef, patch, { mergeFields: Object.keys(patch).filter((k) => patch[k] !== undefined) })
+  })

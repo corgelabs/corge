@@ -1,92 +1,41 @@
+import { setMaxListeners } from 'node:events'
 import type { DocumentReference, Timestamp } from 'firebase-admin/firestore'
 import { CORGE_CONFIG } from '../config'
 import type { Corge } from '../index'
 import type { RouteMode } from '../router'
 import type { Duration } from '../utils'
+import { maybeHydrateStepValue, maybeOffloadStepValue, offloadCumulativeSteps } from './claim-check'
 import {
-  ReplayCompleteSignal,
-  TaskYieldSignal,
-  type ClaimCheckPointer,
-  type CreateStepRunnerOptions,
-  type RollbackLeg,
-  type StepContext,
-  type StepFn,
-  type StepMapOptions,
-  type StepOptions,
-  type StepRetryPolicy,
-  type StepRunner,
-  type StepSpec,
-  type TaskProgressUpdate,
-  type WorkflowContext,
+  ReplayCompleteSignal, TaskYieldSignal, type CreateStepRunnerOptions, type RollbackLeg, type StepContext,
+  type StepFn, type StepMapOptions, type StepOptions, type StepRunner, type StepSpec, type TaskProgressUpdate,
   type WorkflowTargetRef
 } from './schema'
 import {
-  createStaleEpochError,
-  executeCompensateState,
-  isClaimCheckPointer,
-  isFencedOut,
-  resolveTargetName,
-  runSerializedCompensation,
-  runStepWithRetry,
-  type StepRunnerState
+  createStaleEpochError, executeCompensateState, isFencedOut, resolveTargetName, runSerializedCompensation,
+  runStepWithRetry, type StepRunnerState
 } from './utils'
 
-const CUMULATIVE_STEPS_THRESHOLD_BYTES = 150 * 1024
+type InvokeChildWorkflowFn = (
+  targetName: string,
+  input: unknown,
+  options?: { timeout?: Duration; dedupeKey?: string; wait?: boolean }
+) => Promise<unknown>
 
 export class TaskStepsEngine {
   readonly #corge: Corge
-  readonly #invokeChildWorkflow: (
-    targetName: string,
-    input: unknown,
-    options?: { timeout?: Duration; dedupeKey?: string; wait?: boolean }
-  ) => Promise<any>
+  readonly #invokeChildWorkflow: InvokeChildWorkflowFn
 
-  constructor(
-    corgeClient: Corge,
-    invokeChildWorkflow: (
-      targetName: string,
-      input: unknown,
-      options?: { timeout?: Duration; dedupeKey?: string; wait?: boolean }
-    ) => Promise<any>
-  ) {
+  constructor(corgeClient: Corge, invokeChildWorkflow: InvokeChildWorkflowFn) {
     this.#corge = corgeClient
     this.#invokeChildWorkflow = invokeChildWorkflow
   }
 
-  maybeOffloadStepValue = async (
-    docRef: DocumentReference | undefined,
-    stepId: string,
-    val: unknown,
-    isDev = false,
-    forceOffload = false
-  ): Promise<unknown> => {
-    if (!docRef || val === undefined || val === null || isClaimCheckPointer(val)) return val
-    try {
-      const json = JSON.stringify(val)
-      if (!json) return val
-      if (!forceOffload && Buffer.byteLength(json, 'utf8') <= CORGE_CONFIG.tasks.claimCheckThresholdBytes) {
-        return val
-      }
-      const gcsPath = `_tasks/${docRef.id}/steps/${encodeURIComponent(stepId)}.json`
-      await this.#corge.db
-        .bucket(isDev)
-        .file(gcsPath)
-        .save(Buffer.from(json, 'utf8'), {
-          resumable: false,
-          validation: false,
-          contentType: 'application/json'
-        })
-      return { __claimCheck: gcsPath } satisfies ClaimCheckPointer
-    } catch {
-      return val
-    }
-  }
+  maybeOffloadStepValue = (
+    docRef: DocumentReference | undefined, stepId: string, val: unknown, isDev = false, forceOffload = false
+  ): Promise<unknown> => maybeOffloadStepValue(this.#corge, docRef, stepId, val, isDev, forceOffload)
 
-  maybeHydrateStepValue = async <T>(raw: unknown, isDev = false): Promise<T> => {
-    if (!isClaimCheckPointer(raw)) return raw as T
-    const [buf] = await this.#corge.db.bucket(isDev).file(raw.__claimCheck).download()
-    return JSON.parse(buf.toString('utf8')) as T
-  }
+  maybeHydrateStepValue = <T>(raw: unknown, isDev = false): Promise<T> =>
+    maybeHydrateStepValue<T>(this.#corge, raw, isDev)
 
   allWithRollback = async <T extends readonly unknown[]>(
     legs: { [K in keyof T]: RollbackLeg<T[K]> }
@@ -111,9 +60,7 @@ export class TaskStepsEngine {
   }
 
   #triggerFenceAbort = (s: StepRunnerState, actualEpoch?: number, status?: string): never => {
-    if (!s.fencedError) {
-      s.fencedError = createStaleEpochError(s.docRef?.id, s.claimedEpoch, actualEpoch, status)
-    }
+    if (!s.fencedError) s.fencedError = createStaleEpochError(s.docRef?.id, s.claimedEpoch, actualEpoch, status)
     s.abortController?.abort(s.fencedError)
     throw s.fencedError
   }
@@ -121,26 +68,14 @@ export class TaskStepsEngine {
   #runFencedPersistOnce = async (s: StepRunnerState): Promise<void> => {
     if (!s.docRef) return
     this.#assertNotFenced(s)
-    try {
-      if (Buffer.byteLength(JSON.stringify(s.steps), 'utf8') > CUMULATIVE_STEPS_THRESHOLD_BYTES) {
-        for (const [k, v] of Object.entries(s.steps)) {
-          if (v !== undefined && v !== null && typeof v === 'object' && !isClaimCheckPointer(v)) {
-            s.steps[k] = await this.maybeOffloadStepValue(s.docRef, k, v, s.isDev, true)
-          }
-        }
-      }
-    } catch {}
-
+    await offloadCumulativeSteps(this.#corge, s.docRef, s.steps, s.isDev)
     const docRef = s.docRef
     await docRef.firestore.runTransaction(async (tx) => {
-      const snap = await tx.get(docRef)
-      const data = snap.data()
+      const data = (await tx.get(docRef)).data()
       const docEpoch = typeof data?.epoch === 'number' ? data.epoch : undefined
       const docStatus = typeof data?.status === 'string' ? data.status : undefined
       if (s.claimedEpoch === undefined && docEpoch !== undefined) s.claimedEpoch = docEpoch
-      if (isFencedOut(s.claimedEpoch, docEpoch, docStatus)) {
-        this.#triggerFenceAbort(s, docEpoch, docStatus)
-      }
+      if (isFencedOut(s.claimedEpoch, docEpoch, docStatus)) this.#triggerFenceAbort(s, docEpoch, docStatus)
       const patch: Record<string, unknown> = {
         steps: { ...s.steps },
         lastHeartbeatAt: Date.now(),
@@ -167,17 +102,14 @@ export class TaskStepsEngine {
         s.activePersistPromise = null
       }
     })()
+    loop.catch(() => {})
     s.activePersistPromise = loop
-    s.writes.push(loop.catch(() => {}))
+    s.writes.push(loop)
     return loop
   }
 
   #executeSingleStep = async <T>(
-    s: StepRunnerState,
-    flushFn: () => Promise<unknown>,
-    stepId: string,
-    fnOrSpec: StepSpec<T>,
-    options?: StepOptions<T>
+    s: StepRunnerState, flushFn: () => Promise<unknown>, stepId: string, fnOrSpec: StepSpec<T>, options?: StepOptions<T>
   ): Promise<T> => {
     this.#assertNotFenced(s)
     const fn = typeof fnOrSpec === 'function' ? fnOrSpec : fnOrSpec.fn
@@ -210,14 +142,8 @@ export class TaskStepsEngine {
 
     const val = await (s.mode !== 'rest' || retry !== undefined || timeout !== undefined
       ? runStepWithRetry(
-          fn,
-          retry ?? (s.mode !== 'rest' ? 2 : 0),
-          1000,
-          stepId,
-          timeout,
-          s.wfCtx?.signal,
-          this.#corge.errors.parseDuration,
-          this.#corge.errors.isNonRetryableError
+          fn, retry ?? (s.mode !== 'rest' ? 2 : 0), 1000, stepId, timeout, s.wfCtx?.signal,
+          this.#corge.errors.parseDuration, this.#corge.errors.isNonRetryableError
         )
       : fn({ signal: s.wfCtx?.signal ?? new AbortController().signal, attempt: 1, stepId }))
 
@@ -227,10 +153,8 @@ export class TaskStepsEngine {
       try {
         await this.#persistSteps(s)
       } catch (err) {
-        if (this.#corge.errors.isStaleWorkerEpochError(err)) {
-          delete s.steps[stepId]
-          throw err
-        }
+        delete s.steps[stepId]
+        throw err
       }
     }
     registerRollback(val)
@@ -238,19 +162,14 @@ export class TaskStepsEngine {
   }
 
   #mapStep = async <T, R>(
-    s: StepRunnerState,
-    flushFn: () => Promise<unknown>,
-    stepId: string,
-    items: readonly T[],
-    fn: (item: T, index: number, ctx: StepContext) => Promise<R>,
-    options?: StepMapOptions<T, R>
+    s: StepRunnerState, flushFn: () => Promise<unknown>, stepId: string, items: readonly T[],
+    fn: (item: T, index: number, ctx: StepContext) => Promise<R>, options?: StepMapOptions<T, R>
   ): Promise<R[]> => {
     if (items.length === 0) return []
     if (stepId in s.steps) return this.maybeHydrateStepValue<R[]>(s.steps[stepId], s.isDev)
 
     const results = new Array<R>(items.length)
     const pendingIndices: number[] = []
-
     if (options?.shortCircuit) {
       const checks = await Promise.all(items.map((item, idx) => options.shortCircuit!(item, idx)))
       for (let i = 0; i < items.length; i++) {
@@ -262,18 +181,17 @@ export class TaskStepsEngine {
     }
 
     if (pendingIndices.length > 0) {
+      if (s.wfCtx?.signal) {
+        try {
+          setMaxListeners(Math.max(100, pendingIndices.length + 10), s.wfCtx.signal)
+        } catch {}
+      }
       const concurrency = Math.max(1, options?.concurrency ?? CORGE_CONFIG.tasks.defaultShardsCount)
       let cursor = 0
       const workers = Array.from({ length: Math.min(concurrency, pendingIndices.length) }, async () => {
         while (cursor < pendingIndices.length) {
           const idx = pendingIndices[cursor++]!
-          results[idx] = await this.#executeSingleStep(
-            s,
-            flushFn,
-            `${stepId}:${idx}`,
-            (ctx) => fn(items[idx]!, idx, ctx),
-            options
-          )
+          results[idx] = await this.#executeSingleStep(s, flushFn, `${stepId}:${idx}`, (ctx) => fn(items[idx]!, idx, ctx), options)
         }
       })
       await Promise.all(workers)
@@ -286,11 +204,7 @@ export class TaskStepsEngine {
   }
 
   #waitForSignalStep = async <T = unknown>(
-    s: StepRunnerState,
-    flushFn: () => Promise<unknown>,
-    stepId: string,
-    signalName: string,
-    options?: { timeout?: Duration }
+    s: StepRunnerState, flushFn: () => Promise<unknown>, stepId: string, signalName: string, options?: { timeout?: Duration }
   ): Promise<T> => {
     this.#assertNotFenced(s)
     if (stepId in s.steps) return this.maybeHydrateStepValue<T>(s.steps[stepId], s.isDev)
@@ -333,33 +247,25 @@ export class TaskStepsEngine {
   }
 
   #invokeChildStep = <I, O>(
-    s: StepRunnerState,
-    flush: () => Promise<PromiseSettledResult<unknown>[]>,
-    step: StepFn,
-    stepId: string,
-    target: string | WorkflowTargetRef<I, any>,
-    input: I,
-    options: { timeout?: Duration; dedupeKey?: string } | undefined,
+    s: StepRunnerState, flush: () => Promise<PromiseSettledResult<unknown>[]>, step: StepFn, stepId: string,
+    target: string | WorkflowTargetRef<I, unknown>, input: I, options: { timeout?: Duration; dedupeKey?: string } | undefined,
     wait: boolean
   ): Promise<O> =>
     this.#executeSingleStep(s, flush, stepId, async () => {
       if (wait && typeof target === 'object' && target.handler && !target.workflowName) {
-        return target.handler({ input, step })
+        return (await target.handler({ input, step })) as O
       }
       const workflowName = resolveTargetName(target)
       const timeout = options?.timeout ?? (typeof target === 'object' ? target.timeout : undefined)
-      return this.#invokeChildWorkflow(workflowName, input, {
+      return (await this.#invokeChildWorkflow(workflowName, input, {
         ...(timeout !== undefined ? { timeout } : {}),
         ...(options?.dedupeKey ? { dedupeKey: options.dedupeKey } : {}),
         wait
-      }) as Promise<O>
+      })) as O
     })
 
   #sleepStep = async (
-    s: StepRunnerState,
-    flush: () => Promise<PromiseSettledResult<unknown>[]>,
-    stepId: string,
-    duration: Duration
+    s: StepRunnerState, flush: () => Promise<PromiseSettledResult<unknown>[]>, stepId: string, duration: Duration
   ): Promise<void> => {
     this.#assertNotFenced(s)
     if (s.steps[stepId] === true) return
@@ -387,11 +293,13 @@ export class TaskStepsEngine {
         const docEpoch = typeof data?.epoch === 'number' ? data.epoch : undefined
         const docStatus = typeof data?.status === 'string' ? data.status : undefined
         if (isFencedOut(s.claimedEpoch, docEpoch, docStatus)) this.#triggerFenceAbort(s, docEpoch, docStatus)
-        tx.set(ref, { progress: update, updatedAt: new Date().toISOString(), expiresAt: s.expiresAt }, { merge: true })
+        const patch = { progress: update, updatedAt: new Date().toISOString(), expiresAt: s.expiresAt }
+        tx.set(ref, patch, { mergeFields: Object.keys(patch) })
       })
       .catch((err) => {
         if (this.#corge.errors.isStaleWorkerEpochError(err)) throw err
       })
+    p.catch(() => {})
     s.writes.push(p)
     await p
   }
@@ -401,24 +309,18 @@ export class TaskStepsEngine {
     if (s.docRef && s.claimedEpoch !== undefined && s.writes.length === 0) await this.#persistSteps(s)
     const settled = await Promise.allSettled(s.writes)
     for (const item of settled) {
-      if (item.status === 'rejected' && this.#corge.errors.isStaleWorkerEpochError(item.reason)) throw item.reason
+      if (item.status === 'rejected') throw item.reason
     }
     this.#assertNotFenced(s)
     return settled
   }
 
   createStepRunner = (
-    mode: RouteMode = 'workflow',
-    docRef?: DocumentReference,
-    steps: Record<string, unknown> = {},
-    expiresAt?: Timestamp,
-    runnerOpts?: CreateStepRunnerOptions
+    mode: RouteMode = 'workflow', docRef?: DocumentReference, steps: Record<string, unknown> = {},
+    expiresAt?: Timestamp, runnerOpts?: CreateStepRunnerOptions
   ): StepRunner => {
     const s: StepRunnerState = {
-      mode,
-      docRef,
-      steps,
-      expiresAt,
+      mode, docRef, steps, expiresAt,
       isDev: Boolean(runnerOpts?.isDev ?? this.#corge.env.isDev),
       signals: runnerOpts?.signals ?? {},
       wfCtx: runnerOpts?.workflowContext,
@@ -426,12 +328,8 @@ export class TaskStepsEngine {
       compensatedSteps: runnerOpts?.compensatedSteps ?? {},
       replayOnly: Boolean(runnerOpts?.replayOnly),
       claimedEpoch: runnerOpts?.claimedEpoch,
-      fencedError: null,
-      activePersistPromise: null,
-      pendingPersist: false,
-      writes: [],
-      rollbacks: [],
-      callCounts: new Map<string, number>(),
+      fencedError: null, activePersistPromise: null, pendingPersist: false,
+      writes: [], rollbacks: [], callCounts: new Map<string, number>(),
       abortController: runnerOpts?.abortController
     }
 
@@ -451,7 +349,7 @@ export class TaskStepsEngine {
       map: <T, R>(name: string, items: readonly T[], fn: (item: T, index: number, ctx: StepContext) => Promise<R>, options?: StepMapOptions<T, R>): Promise<R[]> =>
         this.#mapStep(s, flush, nextStepKey(name), items, fn, options),
       invoke: <I = unknown, O = unknown>(name: string, target: string | WorkflowTargetRef<I, O>, input: I, options?: { timeout?: Duration; dedupeKey?: string }): Promise<O> =>
-        this.#invokeChildStep(s, flush, step, nextStepKey(name), target, input, options, true),
+        this.#invokeChildStep<I, O>(s, flush, step, nextStepKey(name), target, input, options, true),
       spawn: <I = unknown>(name: string, target: string | WorkflowTargetRef<I, unknown>, input: I, options?: { dedupeKey?: string; timeout?: Duration }): Promise<{ taskId: string }> =>
         this.#invokeChildStep<I, { taskId: string }>(s, flush, step, nextStepKey(name), target, input, options, false),
       sleep: (name: string, duration: Duration) => this.#sleepStep(s, flush, nextStepKey(name), duration),

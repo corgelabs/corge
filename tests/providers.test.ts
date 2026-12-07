@@ -319,7 +319,9 @@ describe('3x3 Multi-Provider Contracts, Webhooks & Runtime Failover (AI · Email
 
     // Mailtrap webhook HMAC-SHA256 verification
     const mtBody = JSON.stringify({
-      events: [{ event: 'spam complaint', email: 'spam@example.com', message_id: 'mt_99' }]
+      events: [
+        { event: 'spam complaint', email: 'spam@example.com', message_id: 'mt_99', timestamp: Math.floor(Date.now() / 1000) }
+      ]
     })
     const mtSig = createHmac('sha256', 'mt_wh_sec').update(mtBody, 'utf8').digest('hex')
     const mtWh = parseAndVerifyEmailWebhook('mailtrap', mtBody, { 'mailtrap-signature': mtSig }, 'mt_wh_sec', 300)
@@ -337,13 +339,16 @@ describe('3x3 Multi-Provider Contracts, Webhooks & Runtime Failover (AI · Email
         mailtrap: { baseUrl: `${mockUrl}/mailtrap`, sandboxBaseUrl: `${mockUrl}/mailtrap` }
       }
     })
-    corge.define.emailTemplates({
-      welcome_tpl: {
-        variables: z.object({ name: z.string() }),
-        subject: 'Hello {{name}}',
-        html: '<p>Welcome, {{name}}!</p>'
-      }
-    })
+    corge.internals.registry.registerEmailTemplates(
+      corge.define.emailTemplates({
+        welcome_tpl: {
+          variables: z.object({ name: z.string() }),
+          subject: 'Hello {{name}}',
+          html: '<p>Welcome, {{name}}!</p>'
+        }
+      }),
+      true
+    )
     const emailClient = createInMemoryDbCorge({
       RESEND_API_KEY: 're_live',
       POSTMARK_API_KEY: 'pm_live',

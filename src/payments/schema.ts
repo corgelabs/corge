@@ -7,19 +7,9 @@ export type { EnvScopedString, PaymentProvider, PaymentsConfig }
 export const paymentProviderSchema = z.enum(['stripe', 'dodo', 'paddle'])
 
 export interface ProviderPlanMapping {
-  stripe?: {
-    priceId: EnvScopedString
-    meterEventName?: string
-  }
-  dodo?: {
-    productId: EnvScopedString
-    meterEventName?: string
-  }
-  paddle?: {
-    priceId?: EnvScopedString
-    productId?: EnvScopedString
-    overagePriceId?: EnvScopedString
-  }
+  stripe?: { priceId: EnvScopedString; meterEventName?: string }
+  dodo?: { productId: EnvScopedString; meterEventName?: string }
+  paddle?: { priceId?: EnvScopedString; productId?: EnvScopedString; overagePriceId?: EnvScopedString }
 }
 
 export interface PlanQuotaSpec {
@@ -54,17 +44,9 @@ export interface ProductDefinition {
   amount: number
   currency?: Lowercase<string>
   providers?: {
-    stripe?: {
-      priceId?: EnvScopedString
-      productId?: EnvScopedString
-    }
-    dodo?: {
-      productId: EnvScopedString
-    }
-    paddle?: {
-      priceId?: EnvScopedString
-      productId?: EnvScopedString
-    }
+    stripe?: { priceId?: EnvScopedString; productId?: EnvScopedString }
+    dodo?: { productId: EnvScopedString }
+    paddle?: { priceId?: EnvScopedString; productId?: EnvScopedString }
   }
   grants?: {
     aiTokens?: number
@@ -109,21 +91,11 @@ export const clearPaymentDefinitions = (): void => {
   CORGE_CONFIG.payments.enabled = false
 }
 
-export const definePlans = <T extends PlansMap>(plans: T): T => {
-  const normalized = Object.fromEntries(
-    Object.entries(plans).map(([k, def]) => [k, { ...def, id: def.id ?? k }])
-  ) as T
-  registerPlans(normalized, false)
-  return normalized
-}
+export const definePlans = <T extends PlansMap>(plans: T): T =>
+  Object.fromEntries(Object.entries(plans).map(([k, def]) => [k, { ...def, id: def.id ?? k }])) as T
 
-export const defineProducts = <T extends ProductsMap>(products: T): T => {
-  const normalized = Object.fromEntries(
-    Object.entries(products).map(([k, def]) => [k, { ...def, id: def.id ?? k }])
-  ) as T
-  registerProducts(normalized, false)
-  return normalized
-}
+export const defineProducts = <T extends ProductsMap>(products: T): T =>
+  Object.fromEntries(Object.entries(products).map(([k, def]) => [k, { ...def, id: def.id ?? k }])) as T
 
 export const getPlanDefinition = (id: string): (PlanDefinition & { id: string; quota: PlanQuotaSpec }) | undefined =>
   registeredPlans[id]
@@ -131,32 +103,17 @@ export const getPlanDefinition = (id: string): (PlanDefinition & { id: string; q
 export const getProductDefinition = (id: string): (ProductDefinition & { id: string }) | undefined =>
   registeredProducts[id]
 
-export const getRegisteredPlans = (): Record<string, PlanDefinition & { id: string; quota: PlanQuotaSpec }> => registeredPlans
+export const getRegisteredPlans = (): Record<string, PlanDefinition & { id: string; quota: PlanQuotaSpec }> =>
+  registeredPlans
 
 export const getRegisteredProducts = (): Record<string, ProductDefinition & { id: string }> => registeredProducts
 
-export const subscriptionStatusSchema = z.enum([
-  'none',
-  'active',
-  'trialing',
-  'past_due',
-  'on_hold',
-  'cancelled',
-  'expired'
-])
+export const subscriptionStatusSchema = z.enum(['none', 'active', 'trialing', 'past_due', 'on_hold', 'cancelled', 'expired'])
 export type SubscriptionStatus = z.infer<typeof subscriptionStatusSchema>
 
 export const paymentTransactionTypeSchema = z.enum([
-  'checkout.completed',
-  'payment.succeeded',
-  'payment.failed',
-  'invoice.created',
-  'invoice.paid',
-  'subscription.active',
-  'subscription.renewed',
-  'subscription.tier_changed',
-  'subscription.cancelled',
-  'subscription.past_due'
+  'checkout.completed', 'payment.succeeded', 'payment.failed', 'invoice.created', 'invoice.paid',
+  'subscription.active', 'subscription.renewed', 'subscription.tier_changed', 'subscription.cancelled', 'subscription.past_due'
 ])
 export type PaymentTransactionType = z.infer<typeof paymentTransactionTypeSchema>
 
@@ -366,9 +323,7 @@ export const customerBillingSummarySchema = z.object({
 })
 export type CustomerBillingSummary = z.infer<typeof customerBillingSummarySchema>
 
-export const paymentWebhookParamsSchema = z.object({
-  provider: paymentProviderSchema
-})
+export const paymentWebhookParamsSchema = z.object({ provider: paymentProviderSchema })
 export type PaymentWebhookParams = z.infer<typeof paymentWebhookParamsSchema>
 
 export const paymentWebhookResultSchema = z.object({
@@ -382,6 +337,22 @@ export type PaymentWebhookResult = z.infer<typeof paymentWebhookResultSchema>
 export interface PaymentCallOptions {
   provider?: PaymentProvider
   userId?: EntryId
+}
+
+export interface ResolvedPurchaseItem {
+  kind: 'product' | 'plan' | 'custom'
+  id?: string
+  name: string
+  description?: string
+  amount: number
+  currency: string
+  quantity: number
+  interval?: 'month' | 'year' | 'free'
+  stripePriceId?: string
+  dodoProductId?: string
+  paddlePriceId?: string
+  paddleProductId?: string
+  metadata: Record<string, string>
 }
 
 export interface NormalizedPaymentWebhook {

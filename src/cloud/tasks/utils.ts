@@ -1,6 +1,14 @@
 import { CORGE_CONFIG } from '../../config'
-import { resolveEnvScopedKey } from '../db'
-import { HOP_GRACE_SECONDS, MAX_CLOUD_TASK_DELAY_SECONDS } from './schema'
+import { resolveEnvScopedKey } from '../../utils'
+import {
+  CLOUD_TASK_EXECUTE_WORKFLOW,
+  HOP_GRACE_SECONDS,
+  MAX_CLOUD_TASK_DELAY_SECONDS,
+  type CloudTaskExecutionJob,
+  type CloudTaskTestDispatcher
+} from './schema'
+
+const CLOUD_TASKS_HTTP_TIMEOUT_MS = 15_000
 
 export const parseExecuteAtMs = (value: string | number | undefined): number | null => {
   if (value === undefined) return null
@@ -120,7 +128,8 @@ export const createScheduledCloudTaskHttp = async (opts: {
     const res = await fetch(`https://cloudtasks.googleapis.com/v2/${opts.queueParent}/tasks`, {
       method: 'POST',
       headers,
-      body: JSON.stringify({ task: taskBody })
+      body: JSON.stringify({ task: taskBody }),
+      signal: AbortSignal.timeout(CLOUD_TASKS_HTTP_TIMEOUT_MS)
     })
     if (res.status === 409) {
       return {
@@ -143,7 +152,8 @@ export const createScheduledCloudTaskHttp = async (opts: {
             minBackoff: '5s',
             maxBackoff: '60s'
           }
-        })
+        }),
+        signal: AbortSignal.timeout(CLOUD_TASKS_HTTP_TIMEOUT_MS)
       }).catch(() => {})
       continue
     }
@@ -165,6 +175,47 @@ export const deleteScheduledCloudTaskHttp = async (cloudTaskName: string, access
     headers: {
       authorization: `Bearer ${accessToken}`,
       'x-goog-user-project': CORGE_CONFIG.gcpProject
-    }
+    },
+    signal: AbortSignal.timeout(CLOUD_TASKS_HTTP_TIMEOUT_MS)
   }).catch(() => {})
+}
+
+export const enqueueScheduledCloudTask = async (opts: {
+  taskId: string
+  isDev: boolean
+  scheduleTimeIso: string
+  dedupeName?: string
+  dispatcher?: CloudTaskTestDispatcher
+  getAccessToken: () => Promise<string>
+}): Promise<{ cloudTaskName?: string; deduplicated: boolean }> => {
+  const queueParent = getScheduledQueueParent(opts.isDev)
+  const jobPayload: CloudTaskExecutionJob = { taskId: opts.taskId, isDev: opts.isDev }
+  if (opts.dispatcher) {
+    const out = await opts.dispatcher({
+      taskId: opts.taskId,
+      queue: getScheduledQueueName(opts.isDev),
+      scheduleTimeIso: opts.scheduleTimeIso,
+      payload: jobPayload,
+      dedupeName: opts.dedupeName
+    })
+    return {
+      cloudTaskName: out?.cloudTaskName ?? `${queueParent}/tasks/${opts.dedupeName ?? opts.taskId}`,
+      deduplicated: Boolean(out?.deduplicated)
+    }
+  }
+  const accessToken = await opts.getAccessToken()
+  const workerUri = opts.isDev ? CORGE_CONFIG.workerUris.dev : CORGE_CONFIG.workerUris.prod
+  return createScheduledCloudTaskHttp({
+    queueParent,
+    workerUri,
+    accessToken,
+    scheduleTimeIso: opts.scheduleTimeIso,
+    workflowPayload: {
+      taskId: `ct_${opts.taskId}_${Date.now()}`,
+      workflowName: CLOUD_TASK_EXECUTE_WORKFLOW,
+      params: jobPayload,
+      isDev: opts.isDev
+    },
+    dedupeTaskName: opts.dedupeName
+  })
 }

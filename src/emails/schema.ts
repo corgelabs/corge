@@ -65,13 +65,8 @@ export const clearEmailTemplates = (): void => {
   for (const k of Object.keys(registeredEmailTemplates)) delete registeredEmailTemplates[k]
 }
 
-export const defineEmailTemplates = <T extends EmailTemplatesMap>(templates: T): T => {
-  const normalized = Object.fromEntries(
-    Object.entries(templates).map(([k, def]) => [k, { ...def, id: def.id ?? k }])
-  ) as T
-  registerEmailTemplates(normalized, false)
-  return normalized
-}
+export const defineEmailTemplates = <T extends EmailTemplatesMap>(templates: T): T =>
+  Object.fromEntries(Object.entries(templates).map(([k, def]) => [k, { ...def, id: def.id ?? k }])) as T
 
 export const getEmailTemplate = (id: string): EmailTemplateDefinition<any> | undefined =>
   registeredEmailTemplates[id]

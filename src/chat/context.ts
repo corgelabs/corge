@@ -1,3 +1,4 @@
+import { setMaxListeners } from 'node:events'
 import { readFile } from 'node:fs/promises'
 import path from 'node:path'
 import type { ModelMessage } from 'ai'
@@ -5,7 +6,7 @@ import { FieldValue, type Query } from 'firebase-admin/firestore'
 import type { DecisionQuestion } from '../ai'
 import { CORGE_CONFIG, type DbRole } from '../config'
 import { fileScan, fileScanError, type EntryId, type FileRef } from '../db'
-import { Corge } from '../index'
+import type { Corge } from '../index'
 import type {
   AgentConfig,
   ChatMessagePublic,
@@ -33,6 +34,13 @@ import {
 
 let contextCatalog: readonly ContextItemSpec[] = []
 const markdownCache = new Map<string, string>()
+
+const tryBumpMaxListeners = (signal?: AbortSignal): void => {
+  if (!signal) return
+  try {
+    setMaxListeners(100, signal)
+  } catch {}
+}
 
 export class ChatContextEngine {
   readonly #corge: Corge
@@ -150,10 +158,11 @@ export class ChatContextEngine {
     if (!resolver || !opts.userId || role === 'anon') return undefined
     const timeout = AbortSignal.timeout(CORGE_CONFIG.context.userContextTimeoutMs)
     const signal = opts.abortSignal ? AbortSignal.any([opts.abortSignal, timeout]) : timeout
+    tryBumpMaxListeners(signal)
     let onAbort: (() => void) | undefined
     try {
       const state = { env: this.#corge.env, userId: opts.userId, role }
-      const turnCore = new Corge(state)
+      const turnCore = this.#corge.withState(state)
       const aborted = new Promise<undefined>((resolve) => {
         onAbort = () => resolve(undefined)
         if (signal.aborted) return resolve(undefined)
@@ -254,7 +263,11 @@ export class ChatContextEngine {
     return [...inChat, ...crossChat]
   }
 
-  #hydrateAttachmentSummaries = async (refs: readonly string[]): Promise<Map<string, string>> => {
+  #hydrateAttachmentSummaries = async (
+    refs: readonly string[],
+    userId: EntryId,
+    role: DbRole
+  ): Promise<Map<string, string>> => {
     const unique = [...new Set(refs.filter(Boolean))].slice(-CORGE_CONFIG.limits.maxChatAttachments)
     const out = new Map<string, string>()
     if (unique.length === 0) return out
@@ -265,6 +278,7 @@ export class ChatContextEngine {
       for (const snap of snaps) {
         if (!snap.exists) continue
         const raw = snap.data() ?? {}
+        if (raw.deleted === true || (role !== 'admin' && !this.#corge.files.canAccess(snap.id, userId, role))) continue
         const filename = typeof raw.fileName === 'string' && raw.fileName ? raw.fileName : snap.id
         const parsedScan = raw.scan ? fileScan.safeParse(raw.scan) : undefined
         if (parsedScan?.success) {
@@ -278,6 +292,70 @@ export class ChatContextEngine {
       }
     } catch {}
     return out
+  }
+
+  #loadSlidingWindow = async (chatId: string | undefined, slidingWindowSize: number): Promise<ChatMessagePublic[]> => {
+    if (!chatId) return []
+    try {
+      await this.#corge.internals.resilience.acquireLimit('firestore')
+      const snap = await this.#corge.db
+        .firestore()
+        .collection('chat')
+        .doc(chatId)
+        .collection('messages')
+        .select(...PUBLIC_MESSAGE_FIELDS)
+        .orderBy('createdAt', 'desc')
+        .limit(slidingWindowSize)
+        .get()
+      return snap.docs.map((d) => mapFirestoreMessageDoc(d.id, d.data() ?? {})).reverse()
+    } catch {
+      return []
+    }
+  }
+
+  #hydrateAndInlineContext = async (
+    slidingWindowDocs: ChatMessagePublic[],
+    rawRecalled: readonly RecalledMemorySnippet[],
+    chatAttachmentRefs: readonly FileRef[] | undefined,
+    userId: EntryId,
+    role: DbRole
+  ) => {
+    const windowIds = new Set(slidingWindowDocs.map((m) => m.id))
+    const seenRecallIds = new Set<string>()
+    const recalledMemories: RecalledMemorySnippet[] = []
+    for (const mem of rawRecalled) {
+      if (windowIds.has(mem.id) || seenRecallIds.has(mem.id)) continue
+      seenRecallIds.add(mem.id)
+      recalledMemories.push(mem)
+    }
+
+    const windowRefs = slidingWindowDocs.flatMap((d) => d.attachments ?? [])
+    const recallRefs = recalledMemories.flatMap((m) => m.attachments ?? [])
+    const threadRefs = chatAttachmentRefs ?? []
+    const attachmentMap = await this.#hydrateAttachmentSummaries([...threadRefs, ...windowRefs, ...recallRefs], userId, role)
+
+    const inlinedRefs = new Set<string>()
+    for (const r of windowRefs) if (attachmentMap.has(r)) inlinedRefs.add(r)
+    for (const mem of recalledMemories) {
+      const attLines = (mem.attachments ?? [])
+        .map((r) => {
+          const line = attachmentMap.get(r)
+          if (line) inlinedRefs.add(r)
+          return line
+        })
+        .filter((s): s is string => Boolean(s))
+      if (attLines.length > 0) mem.content = [mem.content, ...attLines].filter(Boolean).join('\n\n')
+    }
+
+    const historicalAttachmentSummaries = threadRefs
+      .filter((r) => !inlinedRefs.has(r) && attachmentMap.has(r))
+      .map((r) => attachmentMap.get(r)!)
+
+    const slidingWindowMessages = slidingWindowDocs
+      .map((d) => toModelMessageFromDoc(d, attachmentMap))
+      .filter((m): m is ModelMessage => Boolean(m))
+
+    return { recalledMemories, historicalAttachmentSummaries, slidingWindowMessages }
   }
 
   retrieveContext = async (opts: HybridRetrievalOptions): Promise<HybridRetrievalResult> => {
@@ -294,28 +372,11 @@ export class ChatContextEngine {
       role,
       abortSignal
     } = opts
-    const db = this.#corge.db.firestore()
+    tryBumpMaxListeners(abortSignal)
+    const effectiveRole = role ?? this.#corge.internals.auth.resolveUserRole(userId)
 
-    const userContextPromise = this.#resolveTurnUserContext({ userId, role, agent, abortSignal })
-
-    const slidingWindowPromise = (async (): Promise<ChatMessagePublic[]> => {
-      if (!chatId) return []
-      try {
-        await this.#corge.internals.resilience.acquireLimit('firestore')
-        const snap = await db
-          .collection('chat')
-          .doc(chatId)
-          .collection('messages')
-          .select(...PUBLIC_MESSAGE_FIELDS)
-          .orderBy('createdAt', 'desc')
-          .limit(slidingWindowSize)
-          .get()
-        return snap.docs.map((d) => mapFirestoreMessageDoc(d.id, d.data() ?? {})).reverse()
-      } catch {
-        return []
-      }
-    })()
-
+    const userContextPromise = this.#resolveTurnUserContext({ userId, role: effectiveRole, agent, abortSignal })
+    const slidingWindowPromise = this.#loadSlidingWindow(chatId, slidingWindowSize)
     const vectorRecallPromise = this.#vectorRecall(prompt, userId, chatId, messageCount, slidingWindowSize)
 
     const infobasePromise =
@@ -345,40 +406,8 @@ export class ChatContextEngine {
       userContextPromise
     ])
 
-    const windowIds = new Set(slidingWindowDocs.map((m) => m.id))
-    const seenRecallIds = new Set<string>()
-    const recalledMemories: RecalledMemorySnippet[] = []
-    for (const mem of rawRecalled) {
-      if (windowIds.has(mem.id) || seenRecallIds.has(mem.id)) continue
-      seenRecallIds.add(mem.id)
-      recalledMemories.push(mem)
-    }
-
-    const windowRefs = slidingWindowDocs.flatMap((d) => d.attachments ?? [])
-    const recallRefs = recalledMemories.flatMap((m) => m.attachments ?? [])
-    const threadRefs = chatAttachmentRefs ?? []
-    const attachmentMap = await this.#hydrateAttachmentSummaries([...threadRefs, ...windowRefs, ...recallRefs])
-
-    const inlinedRefs = new Set<string>()
-    for (const r of windowRefs) if (attachmentMap.has(r)) inlinedRefs.add(r)
-    for (const mem of recalledMemories) {
-      const attLines = (mem.attachments ?? [])
-        .map((r) => {
-          const line = attachmentMap.get(r)
-          if (line) inlinedRefs.add(r)
-          return line
-        })
-        .filter((s): s is string => Boolean(s))
-      if (attLines.length > 0) mem.content = [mem.content, ...attLines].filter(Boolean).join('\n\n')
-    }
-
-    const historicalAttachmentSummaries = threadRefs
-      .filter((r) => !inlinedRefs.has(r) && attachmentMap.has(r))
-      .map((r) => attachmentMap.get(r)!)
-
-    const slidingWindowMessages = slidingWindowDocs
-      .map((d) => toModelMessageFromDoc(d, attachmentMap))
-      .filter((m): m is ModelMessage => Boolean(m))
+    const { recalledMemories, historicalAttachmentSummaries, slidingWindowMessages } =
+      await this.#hydrateAndInlineContext(slidingWindowDocs, rawRecalled, chatAttachmentRefs, userId, effectiveRole)
 
     return {
       slidingWindowDocs,

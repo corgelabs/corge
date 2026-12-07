@@ -1,13 +1,14 @@
 import { CORGE_CONFIG, type DbRole } from '../config'
-import type { EntryId } from '../db'
-import type { Corge as CorgeClient, CorgeRuntimeState } from '../index'
+import { CORGE_COLLECTION_NAMES, type DbCallContext, type EntryId } from '../db'
+import type { Corge as CorgeClient } from '../index'
 import type { CallerScopesResolver, RouteConfig, WorkflowRegistryEntry } from '../router'
 import { buildCodeSearchResult, isRouteCallableInCodeMode } from './dts'
-import { runCodeInWasmSandbox } from './sandbox'
+import { prepareSandboxSource, runCodeInWasmSandbox } from './sandbox'
 import type {
   CodeExecuteInput,
   CodeExecuteOptions,
   CodeExecuteResult,
+  CodeModeConfig,
   CodeSearchInput,
   CodeSearchResult,
   RegisteredRouteRuntime,
@@ -39,10 +40,148 @@ export const listRegisteredRouteRuntimes = (): Iterable<RegisteredRouteRuntime> 
 
 export const getCallerScopesResolver = (): CallerScopesResolver | undefined => routeRuntimeState.resolveCallerScopes
 
-const USER_ALLOWED_DB_METHODS = new Set(['read', 'list', 'listPage', 'create', 'update', 'delete'])
-const USER_ALLOWED_FILES_METHODS = new Set(['list', 'get', 'getSignedDownloadUrl'])
-const USER_ALLOWED_TASKS_METHODS = new Set(['status', 'signal', 'cancel'])
-const USER_ALLOWED_CLOUD_TASKS_METHODS = new Set(['schedule', 'status', 'list', 'cancel'])
+interface SdkPrimitiveCtx {
+  userId: EntryId
+  role: DbRole
+  scopes: readonly string[]
+  isDev: boolean
+  dryRun: boolean
+  chainDepth: number
+  signal?: AbortSignal
+}
+
+interface SdkPrimitiveSpec {
+  mutating?: boolean
+  isAllowed: (ctx: SdkPrimitiveCtx, cfg: CodeModeConfig) => boolean
+  checkArgs?: (args: unknown[], ctx: SdkPrimitiveCtx) => boolean
+  invoke: (client: CorgeClient, args: unknown[], ctx: SdkPrimitiveCtx) => Promise<unknown> | unknown
+}
+
+const BUILTIN_COLLECTION_SET = new Set<string>(CORGE_COLLECTION_NAMES)
+
+const isDbAllowed = (_ctx: SdkPrimitiveCtx, cfg: CodeModeConfig): boolean => cfg.allowDbAccess === true
+const isFilesAllowed = (ctx: SdkPrimitiveCtx, cfg: CodeModeConfig): boolean => ctx.role === 'admin' || cfg.allowUserFiles
+const isTasksAllowed = (ctx: SdkPrimitiveCtx, cfg: CodeModeConfig): boolean => ctx.role === 'admin' || cfg.allowUserTasks
+const isCloudTasksAllowed = (ctx: SdkPrimitiveCtx, cfg: CodeModeConfig): boolean =>
+  ctx.role === 'admin' || cfg.allowUserCloudTasks
+const isAdminSdkAllowed = (ctx: SdkPrimitiveCtx, cfg: CodeModeConfig): boolean =>
+  ctx.role === 'admin' && cfg.allowAdminSdk
+
+const canMutateDbCollection = (args: unknown[], ctx: SdkPrimitiveCtx): boolean =>
+  ctx.role === 'admin' || !BUILTIN_COLLECTION_SET.has(String(args[0] ?? ''))
+
+const toDbCallCtx = (ctx: SdkPrimitiveCtx): DbCallContext => ({
+  userId: ctx.userId,
+  userRole: ctx.role,
+  bypassRbac: false
+})
+
+const SDK_PRIMITIVES: Record<string, SdkPrimitiveSpec> = {
+  'db.read': {
+    isAllowed: isDbAllowed,
+    invoke: (c, a, ctx) => c.db.read(String(a[0] ?? '') as never, String(a[1] ?? ''), false, toDbCallCtx(ctx))
+  },
+  'db.list': {
+    isAllowed: isDbAllowed,
+    invoke: (c, a, ctx) => c.db.list(String(a[0] ?? '') as never, (a[1] as never) ?? {}, toDbCallCtx(ctx))
+  },
+  'db.listPage': {
+    isAllowed: isDbAllowed,
+    invoke: (c, a, ctx) => c.db.listPage(String(a[0] ?? '') as never, (a[1] as never) ?? {}, toDbCallCtx(ctx))
+  },
+  'db.create': {
+    mutating: true,
+    isAllowed: isDbAllowed,
+    checkArgs: canMutateDbCollection,
+    invoke: (c, a, ctx) => c.db.create(String(a[0] ?? '') as never, (a[1] as never) ?? {}, toDbCallCtx(ctx))
+  },
+  'db.update': {
+    mutating: true,
+    isAllowed: isDbAllowed,
+    checkArgs: canMutateDbCollection,
+    invoke: (c, a, ctx) =>
+      c.db.update(String(a[0] ?? '') as never, String(a[1] ?? ''), (a[2] as never) ?? {}, toDbCallCtx(ctx))
+  },
+  'db.delete': {
+    mutating: true,
+    isAllowed: isDbAllowed,
+    checkArgs: canMutateDbCollection,
+    invoke: (c, a, ctx) => c.db.delete(String(a[0] ?? '') as never, String(a[1] ?? ''), toDbCallCtx(ctx))
+  },
+  'files.list': { isAllowed: isFilesAllowed, invoke: (c, a) => c.files.list((a[0] as never) ?? {}) },
+  'files.get': { isAllowed: isFilesAllowed, invoke: (c, a) => c.files.get(String(a[0] ?? '')) },
+  'files.getSignedDownloadUrl': {
+    isAllowed: isFilesAllowed,
+    invoke: (c, a) => c.files.getSignedDownloadUrl(String(a[0] ?? ''), typeof a[1] === 'number' ? a[1] : undefined)
+  },
+  'tasks.status': { isAllowed: isTasksAllowed, invoke: (c, a) => c.tasks.status(String(a[0] ?? '')) },
+  'tasks.signal': {
+    mutating: true,
+    isAllowed: isTasksAllowed,
+    invoke: (c, a) => c.tasks.signal(String(a[0] ?? ''), String(a[1] ?? ''), a[2])
+  },
+  'tasks.cancel': {
+    mutating: true,
+    isAllowed: isTasksAllowed,
+    invoke: (c, a) => c.tasks.cancel(String(a[0] ?? ''))
+  },
+  'cloud.tasks.schedule': {
+    mutating: true,
+    isAllowed: isCloudTasksAllowed,
+    invoke: (c, a, ctx) =>
+      c.cloud.tasks.schedule(a[0] as never, {
+        userId: ctx.userId,
+        role: ctx.role,
+        callerScopes: ctx.scopes,
+        chainDepth: ctx.chainDepth + 1,
+        isDev: ctx.isDev
+      })
+  },
+  'cloud.tasks.status': { isAllowed: isCloudTasksAllowed, invoke: (c, a) => c.cloud.tasks.status(String(a[0] ?? '')) },
+  'cloud.tasks.list': { isAllowed: isCloudTasksAllowed, invoke: (c, a) => c.cloud.tasks.list((a[0] as never) ?? {}) },
+  'cloud.tasks.cancel': {
+    mutating: true,
+    isAllowed: isCloudTasksAllowed,
+    invoke: (c, a) => c.cloud.tasks.cancel(String(a[0] ?? ''))
+  },
+  'cloud.push.send': {
+    mutating: true,
+    isAllowed: isAdminSdkAllowed,
+    invoke: (c, a, ctx) => c.cloud.push.send(a[0] as never, { isDev: ctx.isDev, signal: ctx.signal })
+  },
+  'cloud.push.sendBatch': {
+    mutating: true,
+    isAllowed: isAdminSdkAllowed,
+    invoke: (c, a, ctx) => c.cloud.push.sendBatch(a[0] as never, { isDev: ctx.isDev, signal: ctx.signal })
+  },
+  'webhooks.emit': {
+    mutating: true,
+    isAllowed: isAdminSdkAllowed,
+    invoke: (c, a, ctx) =>
+      c.webhooks.emit(String(a[0] ?? ''), (a[1] as Record<string, unknown>) ?? {}, {
+        ...(a[2] as Record<string, unknown> | undefined),
+        isDev: ctx.isDev
+      })
+  },
+  'emails.send': { mutating: true, isAllowed: isAdminSdkAllowed, invoke: (c, a) => c.emails.send(a[0] as never) },
+  'emails.sendBatch': {
+    mutating: true,
+    isAllowed: isAdminSdkAllowed,
+    invoke: (c, a) => c.emails.sendBatch(a[0] as never)
+  },
+  'ai.generate': { isAllowed: isAdminSdkAllowed, invoke: (c, a) => c.ai.generate(a[0] as never, a[1] as never) },
+  'ai.decide': { isAllowed: isAdminSdkAllowed, invoke: (c, a) => c.ai.decide(a[0], a[1] as never) },
+  'ai.embed': { isAllowed: isAdminSdkAllowed, invoke: (c, a) => c.ai.embed(String(a[0] ?? '')) },
+  'payments.getSubscription': {
+    isAllowed: isAdminSdkAllowed,
+    invoke: (c, a) => c.payments.getSubscription(a[0] as never)
+  },
+  'payments.getUsage': { isAllowed: isAdminSdkAllowed, invoke: (c, a) => c.payments.getUsage(a[0] as never) },
+  'payments.checkQuota': {
+    isAllowed: isAdminSdkAllowed,
+    invoke: (c, a) => c.payments.checkQuota(a[0] as never, a[1] as never, a[2] as never, a[3] as never)
+  }
+}
 
 export class CodeModeService {
   readonly #corge: CorgeClient
@@ -54,7 +193,7 @@ export class CodeModeService {
   #allowedSdkNamespaces = (role: DbRole): string[] => {
     const cfg = CORGE_CONFIG.codeMode
     const ns: string[] = ['routes']
-    if (role === 'admin' || cfg.allowUserDb) ns.push('db')
+    if (cfg.allowDbAccess === true) ns.push('db')
     if (role === 'admin' || cfg.allowUserFiles) ns.push('files')
     if (role === 'admin' || cfg.allowUserTasks) ns.push('tasks')
     if (role === 'admin' || cfg.allowUserCloudTasks) ns.push('cloud.tasks')
@@ -75,12 +214,11 @@ export class CodeModeService {
     const resolver = routeRuntimeState.resolveCallerScopes
     if (!resolver) return []
     const sig = signal ?? new AbortController().signal
-    const CorgeCtor = this.#corge.constructor as new (state: CorgeRuntimeState) => CorgeClient
     return Promise.resolve(
       resolver({
         userId,
         role,
-        corge: new CorgeCtor({ env: this.#corge.env, userId, role }),
+        corge: this.#corge.withState({ env: this.#corge.env, userId, role }),
         signal: sig
       })
     )
@@ -115,36 +253,59 @@ export class CodeModeService {
       )
     }
 
+    await this.#corge.internals.resilience.acquireLimit('codeMode')
+    return this.#corge.internals.resilience.withConcurrencyLimit('codeMode', cfg.maxConcurrentExecutions, () =>
+      this.#runExecution<T>(input, opts)
+    )
+  }
+
+  #makeRpcDispatcher = (
+    scopedClient: CorgeClient,
+    ctx: {
+      userId: EntryId
+      role: DbRole
+      scopes: readonly string[]
+      isDev: boolean
+      dryRun: boolean
+      chainDepth: number
+      signal: AbortSignal
+    }
+  ) => (rpcPath: string, args: unknown[]): Promise<unknown> => {
+    if (rpcPath === 'call') {
+      const routeName = typeof args[0] === 'string' ? args[0] : ''
+      const routeArgs = (args[1] && typeof args[1] === 'object' ? args[1] : {}) as Record<string, unknown>
+      return this.#invokeRoute(routeName, routeArgs, ctx)
+    }
+    if (rpcPath.startsWith('routes.')) {
+      const routeName = rpcPath.slice('routes.'.length)
+      const routeArgs = (args[0] && typeof args[0] === 'object' ? args[0] : {}) as Record<string, unknown>
+      return this.#invokeRoute(routeName, routeArgs, ctx)
+    }
+    return this.#invokeSdkPrimitive(scopedClient, rpcPath, args, ctx)
+  }
+
+  #runExecution = async <T>(input: CodeExecuteInput, opts?: CodeExecuteOptions): Promise<CodeExecuteResult<T>> => {
+    const cfg = CORGE_CONFIG.codeMode
     const userId = opts?.userId ?? this.#corge.userId
     const role = opts?.role ?? this.#corge.role
     const isDev = opts?.isDev ?? Boolean(this.#corge.env.isDev)
     const dryRun = Boolean(opts?.dryRun ?? input.dryRun)
     const chainDepth = opts?.chainDepth ?? 0
-    const timeoutMs = Math.min(input.timeoutMs ?? opts?.timeoutMs ?? cfg.timeoutMs, 60_000)
-    const scopes = await this.resolveScopes(userId, role, opts?.callerScopes, opts?.signal)
-    const CorgeCtor = this.#corge.constructor as new (state: CorgeRuntimeState) => CorgeClient
-    const scopedClient = new CorgeCtor({ env: { ...this.#corge.env, isDev }, userId, role })
-
-    const dispatchRpc = async (rpcPath: string, args: unknown[]): Promise<unknown> => {
-      if (rpcPath === 'call') {
-        const routeName = typeof args[0] === 'string' ? args[0] : ''
-        const routeArgs = (args[1] && typeof args[1] === 'object' ? args[1] : {}) as Record<string, unknown>
-        return this.#invokeRoute(routeName, routeArgs, { userId, role, scopes, dryRun, signal: opts?.signal, isDev })
-      }
-      if (rpcPath.startsWith('routes.')) {
-        const routeName = rpcPath.slice('routes.'.length)
-        const routeArgs = (args[0] && typeof args[0] === 'object' ? args[0] : {}) as Record<string, unknown>
-        return this.#invokeRoute(routeName, routeArgs, { userId, role, scopes, dryRun, signal: opts?.signal, isDev })
-      }
-      return this.#invokeSdkPrimitive(scopedClient, rpcPath, args, {
-        userId,
-        role,
-        scopes,
-        isDev,
-        chainDepth,
-        signal: opts?.signal
-      })
-    }
+    const maxAllowed = Math.min(opts?.timeoutMs ?? cfg.timeoutMs, 60_000)
+    const timeoutMs = Math.min(input.timeoutMs ?? maxAllowed, maxAllowed)
+    const runAbort = new AbortController()
+    const effectiveSignal = opts?.signal ? AbortSignal.any([opts.signal, runAbort.signal]) : runAbort.signal
+    const scopes = await this.resolveScopes(userId, role, opts?.callerScopes, effectiveSignal)
+    const scopedClient = this.#corge.withState({ env: { ...this.#corge.env, isDev }, userId, role })
+    const dispatchRpc = this.#makeRpcDispatcher(scopedClient, {
+      userId,
+      role,
+      scopes,
+      isDev,
+      dryRun,
+      chainDepth,
+      signal: effectiveSignal
+    })
 
     try {
       const res = await this.#corge.internals.context.run({ env: { ...this.#corge.env, isDev }, userId, role }, () =>
@@ -167,7 +328,7 @@ export class CodeModeService {
           maxRpcCalls: cfg.maxRpcCalls,
           maxResultBytes: cfg.maxResultBytes,
           maxLogs: cfg.maxLogs,
-          signal: opts?.signal
+          signal: effectiveSignal
         })
       )
       return res as CodeExecuteResult<T>
@@ -181,6 +342,8 @@ export class CodeModeService {
         e?.code ?? 'CODE_EXECUTION_ERROR',
         e?.body ? { extra: e.body } : undefined
       )
+    } finally {
+      runAbort.abort()
     }
   }
 
@@ -207,7 +370,7 @@ export class CodeModeService {
         'FORBIDDEN'
       )
     }
-    const effectiveArgs = ctx.dryRun && !('dryRun' in args) ? { ...args, dryRun: true } : args
+    const effectiveArgs = ctx.dryRun ? { ...args, dryRun: true } : args
     const step = this.#corge.internals.workflows.createStepRunner('rest')
     return this.#corge.internals.context.run(
       { env: { ...this.#corge.env, isDev: ctx.isDev }, userId: ctx.userId, role: ctx.role, step },
@@ -223,101 +386,25 @@ export class CodeModeService {
     client: CorgeClient,
     rpcPath: string,
     args: unknown[],
-    ctx: {
-      userId: EntryId
-      role: DbRole
-      scopes: readonly string[]
-      isDev: boolean
-      chainDepth: number
-      signal?: AbortSignal
-    }
+    ctx: SdkPrimitiveCtx
   ): Promise<unknown> => {
     const cfg = CORGE_CONFIG.codeMode
-    const deny = () =>
-      this.#corge.errors.httpError(
+    const spec = Object.hasOwn(SDK_PRIMITIVES, rpcPath) ? SDK_PRIMITIVES[rpcPath] : undefined
+    if (!spec || !spec.isAllowed(ctx, cfg) || (spec.checkArgs && !spec.checkArgs(args, ctx))) {
+      return this.#corge.errors.httpError(
         403,
         `Capability "${rpcPath}" is not permitted in Code Mode for role "${ctx.role}"`,
         'CODE_CAPABILITY_DENIED'
       )
-
-    if (rpcPath.startsWith('db.')) {
-      const method = rpcPath.slice(3)
-      if (!USER_ALLOWED_DB_METHODS.has(method)) return deny()
-      if (ctx.role !== 'admin' && !cfg.allowUserDb) return deny()
-      const callCtx = { userId: ctx.userId, role: ctx.role, bypassRbac: false }
-      const col = String(args[0] ?? '') as never
-      if (method === 'read') return client.db.read(col, String(args[1] ?? ''), false, callCtx)
-      if (method === 'list') return client.db.list(col, (args[1] as never) ?? {}, callCtx)
-      if (method === 'listPage') return client.db.listPage(col, (args[1] as never) ?? {}, callCtx)
-      if (method === 'create') return client.db.create(col, (args[1] as never) ?? {}, callCtx)
-      if (method === 'update') return client.db.update(col, String(args[1] ?? ''), (args[2] as never) ?? {}, callCtx)
-      if (method === 'delete') return client.db.delete(col, String(args[1] ?? ''), callCtx)
     }
-
-    if (rpcPath.startsWith('files.')) {
-      const method = rpcPath.slice(6)
-      if (!USER_ALLOWED_FILES_METHODS.has(method)) return deny()
-      if (ctx.role !== 'admin' && !cfg.allowUserFiles) return deny()
-      if (method === 'list') return client.files.list((args[0] as never) ?? {})
-      if (method === 'get') return client.files.get(String(args[0] ?? ''))
-      if (method === 'getSignedDownloadUrl') {
-        return client.files.getSignedDownloadUrl(
-          String(args[0] ?? ''),
-          typeof args[1] === 'number' ? args[1] : undefined
-        )
-      }
+    if (spec.mutating && ctx.dryRun) {
+      return this.#corge.errors.httpError(
+        403,
+        `Mutating capability "${rpcPath}" is blocked during dryRun execution`,
+        'CODE_DRY_RUN_BLOCKED'
+      )
     }
-
-    if (rpcPath.startsWith('tasks.')) {
-      const method = rpcPath.slice(6)
-      if (!USER_ALLOWED_TASKS_METHODS.has(method)) return deny()
-      if (ctx.role !== 'admin' && !cfg.allowUserTasks) return deny()
-      if (method === 'status') return client.tasks.status(String(args[0] ?? ''))
-      if (method === 'signal') return client.tasks.signal(String(args[0] ?? ''), String(args[1] ?? ''), args[2])
-      if (method === 'cancel') return client.tasks.cancel(String(args[0] ?? ''))
-    }
-
-    if (rpcPath.startsWith('cloud.tasks.')) {
-      const method = rpcPath.slice('cloud.tasks.'.length)
-      if (!USER_ALLOWED_CLOUD_TASKS_METHODS.has(method)) return deny()
-      if (ctx.role !== 'admin' && !cfg.allowUserCloudTasks) return deny()
-      if (method === 'schedule') {
-        return client.cloud.tasks.schedule(args[0] as never, {
-          userId: ctx.userId,
-          role: ctx.role,
-          callerScopes: ctx.scopes,
-          chainDepth: ctx.chainDepth + 1,
-          isDev: ctx.isDev
-        })
-      }
-      if (method === 'status') return client.cloud.tasks.status(String(args[0] ?? ''))
-      if (method === 'list') return client.cloud.tasks.list((args[0] as never) ?? {})
-      if (method === 'cancel') return client.cloud.tasks.cancel(String(args[0] ?? ''))
-    }
-
-    if (ctx.role === 'admin' && cfg.allowAdminSdk) {
-      if (rpcPath === 'cloud.push.send') return client.cloud.push.send(args[0] as never, { isDev: ctx.isDev, signal: ctx.signal })
-      if (rpcPath === 'cloud.push.sendBatch') return client.cloud.push.sendBatch(args[0] as never, { isDev: ctx.isDev, signal: ctx.signal })
-      if (rpcPath === 'webhooks.emit') {
-        return client.webhooks.emit(
-          String(args[0] ?? ''),
-          (args[1] as Record<string, unknown>) ?? {},
-          { ...(args[2] as Record<string, unknown> | undefined), isDev: ctx.isDev }
-        )
-      }
-      if (rpcPath === 'emails.send') return client.emails.send(args[0] as never)
-      if (rpcPath === 'emails.sendBatch') return client.emails.sendBatch(args[0] as never)
-      if (rpcPath === 'ai.generate') return client.ai.generate(args[0] as never, args[1] as never)
-      if (rpcPath === 'ai.decide') return client.ai.decide(args[0], args[1] as never)
-      if (rpcPath === 'ai.embed') return client.ai.embed(String(args[0] ?? ''))
-      if (rpcPath === 'payments.getSubscription') return client.payments.getSubscription(args[0] as never)
-      if (rpcPath === 'payments.getUsage') return client.payments.getUsage(args[0] as never)
-      if (rpcPath === 'payments.checkQuota') {
-        return client.payments.checkQuota(args[0] as never, args[1] as never, args[2] as never, args[3] as never)
-      }
-    }
-
-    return deny()
+    return spec.invoke(client, args, ctx)
   }
 
   get internals() {
@@ -325,7 +412,10 @@ export class CodeModeService {
       registerRouteRuntime,
       getRegisteredRouteRuntime,
       listRegisteredRouteRuntimes,
-      getCallerScopesResolver
+      getCallerScopesResolver,
+      prepareSandboxSource,
+      runCodeInWasmSandbox,
+      buildCodeSearchResult
     }
   }
 }

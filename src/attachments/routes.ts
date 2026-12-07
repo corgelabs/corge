@@ -1,4 +1,4 @@
-import { corge } from '../index'
+import type { Corge } from '../index'
 import type { StepRunner } from '../tasks'
 import {
   processAttachmentsInput,
@@ -14,17 +14,18 @@ export const corgeAttachmentsRoutes = {
     mode: 'workflow' as const,
     input: scanAttachmentInput,
     output: scanAttachmentOutput,
-    shortCircuit: ({ input }: { input: ScanAttachmentInput }) => corge.internals.context.scanShortCircuit({ input }),
-    handler: ({ input, step }: { input: ScanAttachmentInput; step: StepRunner }) =>
+    shortCircuit: ({ corge, input }: { corge: Corge; input: ScanAttachmentInput }) =>
+      corge.internals.context.scanShortCircuit({ input }),
+    handler: ({ corge, input, step }: { corge: Corge; input: ScanAttachmentInput; step: StepRunner }) =>
       corge.attachments.scan(input, { step })
   },
   'attachments.process': {
     mode: 'workflow' as const,
     input: processAttachmentsInput,
     output: processAttachmentsOutput,
-    shortCircuit: ({ input }: { input: ProcessAttachmentsInput }) =>
+    shortCircuit: ({ corge, input }: { corge: Corge; input: ProcessAttachmentsInput }) =>
       corge.internals.context.processShortCircuit({ input }),
-    handler: ({ input, step }: { input: ProcessAttachmentsInput; step: StepRunner }) =>
+    handler: ({ corge, input, step }: { corge: Corge; input: ProcessAttachmentsInput; step: StepRunner }) =>
       corge.attachments.process(input, { step })
   }
 }

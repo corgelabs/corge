@@ -1,0 +1,315 @@
+import type { Context } from 'hono'
+import type { CloudDbConfig, CloudPushConfig, CloudTasksConfig } from './cloud'
+import type { CodeModeConfig } from './code'
+import type { Corge } from './index'
+
+export type DbRole = 'admin' | 'user' | 'anon'
+export type DbAction = 'read' | 'write' | 'create' | 'delete' | '*'
+export type DbAccessScope = 'own' | 'any'
+
+export type RbacRoleScopes = {
+  [Scope in DbAccessScope]?: readonly DbAction[]
+}
+
+export type RbacConfig = {
+  [Role in DbRole]?: RbacRoleScopes
+}
+
+export interface AppBindings {
+  SDK_API_KEY: string
+  GEMINI_API_KEY: string
+  ANTHROPIC_API_KEY: string
+  OPENAI_API_KEY: string
+  JINA_API_KEY: string
+  WEB_API_KEY: string
+  RESEND_API_KEY: string
+  RESEND_WEBHOOK_SECRET: string
+  POSTMARK_API_KEY: string
+  POSTMARK_SANDBOX_API_KEY?: string
+  POSTMARK_WEBHOOK_SECRET: string
+  MAILTRAP_API_KEY: string
+  MAILTRAP_SANDBOX_API_KEY?: string
+  MAILTRAP_WEBHOOK_SECRET: string
+  STRIPE_API_KEY: string
+  STRIPE_SANDBOX_API_KEY: string
+  STRIPE_WEBHOOK_SECRET: string
+  STRIPE_SANDBOX_WEBHOOK_SECRET: string
+  DODO_API_KEY: string
+  DODO_SANDBOX_API_KEY: string
+  DODO_WEBHOOK_SECRET: string
+  DODO_SANDBOX_WEBHOOK_SECRET: string
+  PADDLE_API_KEY: string
+  PADDLE_SANDBOX_API_KEY: string
+  PADDLE_WEBHOOK_SECRET: string
+  PADDLE_SANDBOX_WEBHOOK_SECRET: string
+  isDev: boolean
+  [key: string]: string | boolean | undefined
+}
+
+export interface AppEnv {
+  Bindings: AppBindings
+  Variables: { userId: string; userRole: DbRole }
+}
+
+export interface RateLimitSpec {
+  max: number
+  windowMs: number
+  keyBy?: 'user' | 'ip' | ((c: Context<AppEnv>) => string)
+}
+
+export type RateLimitConfig = RateLimitSpec | false
+
+export type AiProvider = 'vertex' | 'anthropic' | 'openai'
+export type AiModelTier = 'default' | 'expert'
+export type McpMode = 'code' | 'tools' | 'hybrid'
+
+export interface McpConfig {
+  mode: McpMode
+}
+
+export interface AiConfig {
+  provider: AiProvider
+  fallbackProviders?: readonly AiProvider[]
+  defaultAgentMaxSteps: number
+  vertex: {
+    location: string
+    defaultModel: string
+    expertModel: string
+    extractionModel: string
+    decisionsModel: string
+    embeddingModel: string
+    docAiLocation: string
+    docAiProcessorDisplayName: string
+    docAiProcessorId: string
+  }
+  anthropic: {
+    baseUrl: string
+    defaultModel: string
+    expertModel: string
+    ocrModel: string
+    decisionsModel: string
+  }
+  openai: {
+    baseUrl: string
+    defaultModel: string
+    expertModel: string
+    ocrModel: string
+    decisionsModel: string
+    embeddingModel: string
+  }
+  jina: {
+    baseUrl: string
+    embeddingModel: string
+  }
+}
+
+export type EmailProvider = 'resend' | 'postmark' | 'mailtrap'
+
+export type AuthTokenPurpose =
+  | 'verify_email'
+  | 'reset_password'
+  | 'verify_recovery_email'
+  | 'account_recovery'
+
+export type AuthEmailPurpose =
+  | AuthTokenPurpose
+  | 'welcome'
+  | 'security_alert'
+
+export interface TransactionalEmailPayload {
+  to: string
+  purpose: AuthEmailPurpose
+  code: string
+  token: string
+  expiresInMinutes: number
+  userId: string
+}
+
+export interface AuthEmailVariables {
+  appName: string
+  userId: string
+  email: string
+  purpose: AuthEmailPurpose
+  code: string
+  token: string
+  actionUrl: string
+  expiresInMinutes: number
+  [key: string]: unknown
+}
+
+export type AuthFlowEmailHook = (
+  payload: AuthEmailVariables,
+  context: { corge: Corge; env: AppBindings }
+) => Promise<boolean | Partial<AuthEmailVariables> | void>
+
+export interface AuthFlowConfigSpec {
+  subject?: string
+  actionPath?: string
+  onSend?: AuthFlowEmailHook
+}
+
+export interface EmailsConfig {
+  provider: EmailProvider
+  fallbackProviders?: readonly EmailProvider[]
+  fromEmail: string
+  fromName: string
+  replyTo?: string
+  actionBaseUrl: string
+  otpTtlMinutes: number
+  recoveryOtpTtlMinutes: number
+  maxVerifyAttempts: number
+  enforceSuppressionList: boolean
+  webhookToleranceSeconds: number
+  onAuthEmail?: AuthFlowEmailHook
+  authFlows: Record<AuthEmailPurpose, AuthFlowConfigSpec>
+  resend: {
+    baseUrl: string
+  }
+  postmark: {
+    baseUrl: string
+    messageStream: string
+  }
+  mailtrap: {
+    baseUrl: string
+    sandboxBaseUrl: string
+    sandboxInboxId?: string
+  }
+}
+
+export type PaymentProvider = 'stripe' | 'dodo' | 'paddle'
+
+export type EnvScopedString = string | { prod: string; dev: string }
+
+export interface PaymentsConfig {
+  enabled: boolean
+  provider: PaymentProvider
+  fallbackProviders?: readonly PaymentProvider[]
+  defaultCurrency: Lowercase<string>
+  defaultPlanId: string
+  autoTrackAiTokens: boolean
+  aiTokenMeterName: string
+  webhookToleranceSeconds: number
+  urls: {
+    successUrl: EnvScopedString
+    cancelUrl: EnvScopedString
+    returnUrl: EnvScopedString
+  }
+  dodo: {
+    liveBaseUrl: string
+    testBaseUrl: string
+  }
+  stripe: {
+    baseUrl: string
+    apiVersion: string
+  }
+  paddle: {
+    liveBaseUrl: string
+    testBaseUrl: string
+    taxCategory: 'saas' | 'digital-goods' | 'standard'
+    checkoutUrl?: EnvScopedString
+  }
+}
+
+export interface RateBucketConfig {
+  windowMs: number
+  max: number
+}
+
+export type DeepPartial<T> = {
+  [K in keyof T]?: T[K] extends readonly (infer U)[]
+    ? readonly U[]
+    : T[K] extends object
+      ? T[K] extends (...args: never[]) => unknown
+        ? T[K]
+        : DeepPartial<T[K]>
+      : T[K]
+}
+
+export interface CorgeConfig {
+  appName: string
+  gcpProject: string
+  region: string
+  secrets: readonly string[]
+  firestoreDbs: { prod: string; dev: string }
+  storageBuckets: { prod: string; dev: string }
+  db: {
+    rbac: RbacConfig
+  }
+  context: {
+    dir: string
+    maxSources: number
+    userContextTimeoutMs: number
+  }
+  serviceAccount: string
+  computeAccount: string
+  workerUris: { prod: string; dev: string }
+  queueBaseNames: { prod: string; dev: string }
+  cloudRun: {
+    memory: '1GiB' | '2GiB' | '4GiB' | '8GiB'
+    cpu: number
+    http: { timeoutSeconds: number; concurrency: number; maxInstances: number; invoker: 'public' | 'private' }
+    worker: { timeoutSeconds: number; concurrency: number; maxInstances: number }
+  }
+  tasks: {
+    useCloudTasks: boolean
+    defaultShardsCount: number
+    batchCreateSize: number
+    maxAttempts: number
+    hedgeAfterMs: number
+    heartbeatIntervalMs: number
+    heartbeatStaleMs: number
+    timeoutMs: number
+    ttlMs: number
+    scanDeadlineSeconds: number
+    defaultDeadlineSeconds: number
+    claimCheckThresholdBytes: number
+    yieldBudgetRatio: number
+  }
+  ai: AiConfig
+  limits: {
+    maxAttachments: number
+    maxChatAttachments: number
+    chatMessagesLimit: number
+    defaultListLimit: number
+    maxFileBytes: number
+    maxBodyBytes: number
+    maxWaitMs: number
+    trustedProxyHops: number
+    httpUser: RateLimitSpec
+    httpIp: RateLimitSpec
+    buckets: {
+      docai: RateBucketConfig
+      decisions: RateBucketConfig
+      ai: RateBucketConfig
+      workflows: RateBucketConfig
+      firestore: RateBucketConfig
+      storage: RateBucketConfig
+      emails: RateBucketConfig
+      payments: RateBucketConfig
+      webhooks: RateBucketConfig
+      cloudDb: RateBucketConfig
+      codeMode: RateBucketConfig
+    }
+  }
+  cloud: {
+    db: CloudDbConfig
+    tasks: CloudTasksConfig
+    push: CloudPushConfig
+  }
+  codeMode: CodeModeConfig
+  mcp: McpConfig
+  auth: {
+    sessionCookie: string
+    sessionExpiresInMs: number
+    tokenCacheTtlMs: number
+    tokenCacheMaxSize: number
+    adminUserId: string
+    allowedOrigins: (string | RegExp)[]
+    oauth?: {
+      googleClientIds?: string[]
+      appleClientIds?: string[]
+    }
+  }
+  emails: EmailsConfig
+  payments: PaymentsConfig
+}

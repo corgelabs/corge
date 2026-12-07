@@ -4,6 +4,7 @@ import { z } from 'zod'
 import type { ProcessedAttachment } from '../attachments'
 import type { EntryId } from '../db'
 import type { FileRef } from '../files'
+import { assertSafePublicUrl, isSafePublicUrl, normalizeDate } from '../utils'
 import type {
   ChatMessagePublic,
   ChatMessageRole,
@@ -55,22 +56,20 @@ export const formatAttachmentLine = (filename: string, item: ProcessedAttachment
     ? `[attached ${filename} (ref: ${item.ref}) (error: ${item.error})]\n`
     : `[attached ${filename} (ref: ${item.ref}) (type: ${item.scan.type}) (fields: ${JSON.stringify(item.scan.fields ?? {})}) (markdown: ${item.scan.markdown ?? ''})]\n`
 
-export const isSafePublicUrl = (raw?: string): boolean => {
-  if (!raw) return false
-  try {
-    const u = new URL(raw)
-    const host = u.hostname.toLowerCase()
-    return (
-      (u.protocol === 'https:' || u.protocol === 'http:') &&
-      !/^(\d+|0x[0-9a-f]+)$/i.test(host) &&
-      !/^(localhost|127\.|10\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|0\.|metadata\.|\[(::1?|fc|fd|fe80:|::ffff:))/i.test(
-        host
-      ) &&
-      !/(\.internal|\.local|\.nip\.io|\.sslip\.io)\.?$/i.test(host)
-    )
-  } catch {
-    return false
+export { assertSafePublicUrl, isSafePublicUrl }
+
+export const readTruncatedBody = async (res: Response, maxChars: number): Promise<string> => {
+  const reader = res.body?.getReader()
+  if (!reader) return ''
+  const decoder = new TextDecoder()
+  let text = ''
+  while (text.length < maxChars + 256) {
+    const { done, value } = await reader.read()
+    if (done) break
+    text += decoder.decode(value, { stream: true })
   }
+  await reader.cancel().catch(() => {})
+  return text.slice(0, maxChars).replace(/\s+\S*$/, '')
 }
 
 export const extractPart = (p: Record<string, unknown>): RawAttachmentPart | undefined => {
@@ -233,15 +232,7 @@ export const mapFirestoreMessageDoc = (
   id: string,
   raw: Record<string, unknown>
 ): ChatMessagePublic => {
-  const createdRaw = raw.createdAt
-  const createdAt =
-    createdRaw instanceof Timestamp
-      ? createdRaw.toDate()
-      : createdRaw instanceof Date
-        ? createdRaw
-        : typeof createdRaw === 'string' || typeof createdRaw === 'number'
-          ? new Date(createdRaw)
-          : new Date()
+  const createdAt = normalizeDate(raw.createdAt)
 
   const role: ChatMessageRole =
     raw.role === 'assistant' || raw.role === 'system' || raw.role === 'tool' ? raw.role : 'user'
