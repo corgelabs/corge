@@ -9,6 +9,16 @@ import { z } from 'zod'
 import { corgeAttachmentsRoutes, getRegisteredAttachmentTypes, registerAttachmentTypes } from '../attachments'
 import { corgeAuthRoutes } from '../auth'
 import { corgeChatRoutes, mcpRoute } from '../chat'
+import {
+  CLOUD_TASK_EXECUTE_WORKFLOW,
+  collectCloudDbSecrets,
+  collectCloudPushSecrets,
+  corgeCloudPushRoutes,
+  corgeCloudTaskRoutes,
+  registerCloudDbs,
+  registerCloudTasks
+} from '../cloud'
+import { corgeCodeRoutes, registerRouteRuntime } from '../code'
 import { CORGE_CONFIG, SECRET_NAMES, type AppBindings, type AppEnv, type DbRole } from '../config'
 import { registerCollections, type EntryId } from '../db'
 import { corgeEmailRoutes, registerEmailTemplates } from '../emails'
@@ -19,9 +29,13 @@ import {
   buildHealthRoute, buildRoutesListRoute, buildTaskCancelRoute, buildTaskSignalRoute, buildTaskStatusRoute,
   TaskWaitDetachedSignal, type RouteRegistryItem, type StepRunner, type WorkflowRuntimeEntry, type WorkflowTaskPayload
 } from '../tasks'
-import { isRespondAsyncPreferred, mergeCorgeAndDomainRoutes, RouterGuardEngine } from './guard'
+import { collectWebhookSecrets, getRegisteredWebhooks, registerWebhooks, WEBHOOK_DELIVER_WORKFLOW } from '../webhooks'
 import {
-  type CorgeAppInit, type CorgeRouteId, type RouteConfig, type RouteExecutionContext, type RouteMode, type WorkflowRegistryEntry
+  buildUnifiedToolSchema, isRespondAsyncPreferred, mergeCorgeAndDomainRoutes, RouterGuardEngine, splitUnifiedToolInput
+} from './guard'
+import {
+  type CallerAuthInfo, type CallerScopesResolver, type CorgeAppInit, type CorgeRouteId, type RouteConfig,
+  type RouteExecutionContext, type RouteMode, type WorkflowRegistryEntry
 } from './schema'
 
 export class RouterService {
@@ -80,36 +94,54 @@ export class RouterService {
             : [])
         ]
       : []
-    const secretNames = [
+    const baseSecrets = [
       ...new Set<string>([...SECRET_NAMES, ...aiSecrets, ...emailSecrets, ...paymentSecrets, ...CORGE_CONFIG.secrets])
     ]
-    const sharedOpts = {
+    const registeredWebhooks = getRegisteredWebhooks()
+    const prodSecrets = [
+      ...new Set<string>([
+        ...baseSecrets,
+        ...collectCloudDbSecrets(CORGE_CONFIG.cloud.db, false),
+        ...collectCloudPushSecrets(CORGE_CONFIG.cloud.push, false),
+        ...collectWebhookSecrets(registeredWebhooks, false)
+      ])
+    ]
+    const devSecrets = [
+      ...new Set<string>([
+        ...baseSecrets,
+        ...collectCloudDbSecrets(CORGE_CONFIG.cloud.db, true),
+        ...collectCloudPushSecrets(CORGE_CONFIG.cloud.push, true),
+        ...collectWebhookSecrets(registeredWebhooks, true)
+      ])
+    ]
+    const buildSharedOpts = (names: readonly string[]) => ({
       region: CORGE_CONFIG.region,
       memory: CORGE_CONFIG.cloudRun.memory,
       cpu: CORGE_CONFIG.cloudRun.cpu,
-      secrets: secretNames.map((name) => defineSecret(name))
-    }
-    const httpOpts = { ...sharedOpts, ...CORGE_CONFIG.cloudRun.http }
-    const workerOpts = { ...sharedOpts, ...CORGE_CONFIG.cloudRun.worker }
+      secrets: names.map((name) => defineSecret(name))
+    })
+    const prodHttpOpts = { ...buildSharedOpts(prodSecrets), ...CORGE_CONFIG.cloudRun.http }
+    const devHttpOpts = { ...buildSharedOpts(devSecrets), ...CORGE_CONFIG.cloudRun.http }
+    const prodWorkerOpts = { ...buildSharedOpts(prodSecrets), ...CORGE_CONFIG.cloudRun.worker }
+    const devWorkerOpts = { ...buildSharedOpts(devSecrets), ...CORGE_CONFIG.cloudRun.worker }
 
-    const httpHandler = onRequest(httpOpts, getRequestListener((req) => app.fetch(req)))
-    const devHttpHandler = onRequest(httpOpts, getRequestListener((req) => devApp.fetch(req)))
+    const httpHandler = onRequest(prodHttpOpts, getRequestListener((req) => app.fetch(req)))
+    const devHttpHandler = onRequest(devHttpOpts, getRequestListener((req) => devApp.fetch(req)))
 
-    const workerConfig = {
-      ...workerOpts,
+    const workerBase = {
       invoker: [CORGE_CONFIG.serviceAccount, ...(CORGE_CONFIG.computeAccount ? [CORGE_CONFIG.computeAccount] : [])],
       retryConfig: { maxAttempts: CORGE_CONFIG.tasks.maxAttempts, minBackoffSeconds: 2, maxBackoffSeconds: 20 },
       rateLimits: { maxConcurrentDispatches: 1000, maxDispatchesPerSecond: 500 }
     }
 
-    const tasksHandler = onTaskDispatched<WorkflowTaskPayload>(workerConfig, async (req) => {
+    const tasksHandler = onTaskDispatched<WorkflowTaskPayload>({ ...prodWorkerOpts, ...workerBase }, async (req) => {
       try {
         await this.#corge.internals.workflows.execute({ ...req.data, isDev: false }, workflowRegistry)
       } catch (err) {
         if (!this.#corge.errors.isStaleWorkerEpochError(err)) throw err
       }
     })
-    const devTasksHandler = onTaskDispatched<WorkflowTaskPayload>(workerConfig, async (req) => {
+    const devTasksHandler = onTaskDispatched<WorkflowTaskPayload>({ ...devWorkerOpts, ...workerBase }, async (req) => {
       try {
         await this.#corge.internals.workflows.execute({ ...req.data, isDev: true }, workflowRegistry)
       } catch (err) {
@@ -174,13 +206,21 @@ export class RouterService {
     c?: Context<AppEnv>,
     params?: P,
     query?: Q,
-    rawBody?: string
+    rawBody?: string,
+    signal?: AbortSignal,
+    callerAuth?: CallerAuthInfo
   ): RouteExecutionContext<I, P, Q> => ({
     corge: new Corge({ env, userId, role, step }),
     c: c as Context<AppEnv>,
     env,
     userId,
     role,
+    callerAuth: callerAuth ?? {
+      kind: role === 'admin' ? 'admin' : userId ? 'user' : 'anon',
+      userId,
+      role
+    },
+    signal: signal ?? c?.req.raw?.signal ?? this.#corge.internals.workflows.getContext().signal,
     mode,
     step,
     allWithRollback: this.#corge.internals.workflows.allWithRollback,
@@ -210,29 +250,38 @@ export class RouterService {
     userId: EntryId
     role: DbRole
     parsed: unknown
-    parsedParams: Record<string, string>
-    parsedQuery: Record<string, string>
+    parsedParams: Record<string, any>
+    parsedQuery: Record<string, any>
     rawBody?: string
+    signal?: AbortSignal
+    callerAuth: CallerAuthInfo
     c?: Context<AppEnv>
     wait: boolean
   }): Promise<unknown> => {
-    const { key, wfName, cfg, mode, runTask, parseOut, env, userId, role, parsed, parsedParams, parsedQuery, rawBody, c, wait } =
-      opts
+    const {
+      key, wfName, cfg, mode, runTask, parseOut, env, userId, role, parsed, parsedParams, parsedQuery,
+      rawBody, signal, callerAuth, c, wait
+    } = opts
     await this.#guard.enforceGuard(c, cfg, userId, parsed, role, rawBody)
-    const dedupeKey =
-      (cfg.idempotencyKey ? cfg.idempotencyKey(parsed, { userId }) : undefined) ??
-      (c?.req.header('idempotency-key')?.trim() || undefined)
+    const isDryRun = Boolean(parsed && typeof parsed === 'object' && (parsed as Record<string, unknown>).dryRun === true)
+    const dedupeKey = isDryRun
+      ? undefined
+      : (cfg.idempotencyKey
+          ? cfg.idempotencyKey(parsed, { userId, params: parsedParams, query: parsedQuery, callerAuth })
+          : undefined) ??
+        (c?.req.header('idempotency-key')?.trim() || undefined)
     const runWithStep = <T>(m: RouteMode, fn: (ctx: RouteExecutionContext) => Promise<T> | T): Promise<T> => {
       const step = this.#corge.internals.workflows.createStepRunner(m)
       return this.#corge.internals.context.run({ env, userId, role, step }, async () =>
-        fn(this.#makeCtx(env, userId, role, m, parsed, step, c, parsedParams, parsedQuery, rawBody))
+        fn(this.#makeCtx(env, userId, role, m, parsed, step, c, parsedParams, parsedQuery, rawBody, signal, callerAuth))
       )
     }
 
     if (mode === 'rest') {
       const executeRest = () => runWithStep('rest', cfg.handler)
+      const idemScope = callerAuth.kind === 'service' ? `svc:${callerAuth.provider ?? 'service'}` : userId
       const out = dedupeKey
-        ? await this.#guard.withHttpIdempotency(key, dedupeKey, userId, Boolean(env.isDev), executeRest)
+        ? await this.#guard.withHttpIdempotency(key, dedupeKey, idemScope, Boolean(env.isDev), executeRest)
         : await executeRest()
       return parseOut(out)
     }
@@ -311,7 +360,12 @@ export class RouterService {
         input: inputSchema,
         mcp: cfg.mcp === true,
         tool: cfg.tool !== false,
-        execute: (inp, u) => invoke(inp, u)
+        ...(cfg.scopes ? { scopes: cfg.scopes } : {}),
+        execute: (inp, u, toolOpts) =>
+          invoke(inp, u, undefined, toolOpts?.role, {
+            ...(toolOpts?.signal ? { signal: toolOpts.signal } : {}),
+            fromTool: true
+          })
       })
     }
   }
@@ -324,7 +378,7 @@ export class RouterService {
   ): WorkflowRegistryEntry['invoke'] => {
     const mode: RouteMode = cfg.mode ?? 'rest'
     const wfName = cfg.workflowName ?? key
-    const inputSchema = (cfg.input ?? z.object({})) as z.ZodType<any>
+    const { schema: toolSchema, paramKeys, queryKeys } = buildUnifiedToolSchema(cfg)
     const description = cfg.description ?? wfName
     const parseOut = (out: unknown) => (out instanceof Response ? out : cfg.output ? cfg.output.parse(out) : out)
 
@@ -334,34 +388,49 @@ export class RouterService {
       return cfg.handler(this.#makeCtx(current.env, uid, current.role, mode, taskInput, step))
     }
 
-    const invoke = async (
-      rawInput: unknown,
-      userId: EntryId,
-      c?: Context<AppEnv>,
-      explicitRole?: DbRole,
-      opts?: { wait?: boolean; rawBody?: string }
-    ) => {
+    const invoke: WorkflowRegistryEntry['invoke'] = async (rawInput, userId, c, explicitRole, opts) => {
       const env = c?.env ?? this.#corge.env
       const authLevel = cfg.auth ?? 'user'
       const role = this.#corge.internals.auth.resolveUserRole(userId, explicitRole ?? (c?.get('userRole') as DbRole | undefined))
-
-      if (authLevel !== 'public' && !userId) {
-        return this.#corge.errors.httpError(401, 'Unauthorized', 'UNAUTHORIZED')
-      }
-      if (authLevel === 'admin' && role !== 'admin' && userId !== CORGE_CONFIG.auth.adminUserId) {
-        return this.#corge.errors.httpError(403, 'Forbidden', 'FORBIDDEN')
+      const callerAuth: CallerAuthInfo = opts?.callerAuth ?? {
+        kind: role === 'admin' ? 'admin' : userId ? 'user' : 'anon',
+        userId,
+        role
       }
 
-      const parsedParams = cfg.params && c ? cfg.params.parse(c.req.param()) : c?.req.param() ?? {}
-      const parsedQuery = cfg.query && c ? cfg.query.parse(c.req.query()) : c?.req.query() ?? {}
-      const parsed = cfg.input ? cfg.input.parse(rawInput ?? {}) : rawInput
+      if (callerAuth.kind !== 'service') {
+        if (authLevel !== 'public' && !userId) {
+          return this.#corge.errors.httpError(401, 'Unauthorized', 'UNAUTHORIZED')
+        }
+        if (authLevel === 'admin' && role !== 'admin' && userId !== CORGE_CONFIG.auth.adminUserId) {
+          return this.#corge.errors.httpError(403, 'Forbidden', 'FORBIDDEN')
+        }
+      }
+
+      let parsedParams: Record<string, any>
+      let parsedQuery: Record<string, any>
+      let parsed: unknown
+
+      if (!c && opts?.fromTool) {
+        const split = splitUnifiedToolInput(rawInput, paramKeys, queryKeys)
+        parsedParams = cfg.params ? (cfg.params.parse(split.rawParams) as Record<string, any>) : split.rawParams
+        parsedQuery = cfg.query ? (cfg.query.parse(split.rawQuery) as Record<string, any>) : split.rawQuery
+        parsed = cfg.input ? cfg.input.parse(split.rawBody ?? {}) : split.rawBody
+      } else {
+        parsedParams = cfg.params && c ? (cfg.params.parse(c.req.param()) as Record<string, any>) : c?.req.param() ?? {}
+        parsedQuery = cfg.query && c ? (cfg.query.parse(c.req.query()) as Record<string, any>) : c?.req.query() ?? {}
+        parsed = cfg.input ? cfg.input.parse(rawInput ?? {}) : rawInput
+      }
 
       return this.#corge.internals.context.run({ env, userId, role }, () =>
-        this.#executeRoute({ key, wfName, cfg, mode, runTask, parseOut, env, userId, role, parsed, parsedParams, parsedQuery, rawBody: opts?.rawBody, c, wait: opts?.wait !== false })
+        this.#executeRoute({
+          key, wfName, cfg, mode, runTask, parseOut, env, userId, role, parsed, parsedParams, parsedQuery,
+          rawBody: opts?.rawBody, signal: opts?.signal, callerAuth, c, wait: opts?.wait !== false
+        })
       )
     }
 
-    this.#registerRouteSpecAndTools(key, wfName, mode, cfg, description, inputSchema, runTask, invoke, workflowRegistry, routeRegistryItems)
+    this.#registerRouteSpecAndTools(key, wfName, mode, cfg, description, toolSchema, runTask, invoke, workflowRegistry, routeRegistryItems)
     return invoke
   }
 
@@ -370,28 +439,52 @@ export class RouterService {
     const routePath = cfg.path ?? '/'
 
     app[method](routePath, async (c) => {
-      const userId = await this.authenticateRequest(c, cfg)
-      const role = this.#corge.internals.auth.resolveUserRole(userId, c.get('userRole') as DbRole | undefined)
       let rawInput: unknown
       let rawText: string | undefined
-      if (cfg.rawBody && method !== 'get') {
-        rawText = await c.req.text().catch(() => '')
-        if (cfg.input) {
+      const needsRawBody = Boolean(cfg.rawBody || cfg.authResolver)
+      if (needsRawBody) {
+        rawText = method === 'get' ? '' : await c.req.text().catch(() => '')
+        if (cfg.input && method !== 'get') {
           try {
             rawInput = rawText ? JSON.parse(rawText) : {}
           } catch {
             rawInput = {}
           }
-        } else {
+        } else if (cfg.rawBody && method !== 'get') {
           rawInput = rawText
         }
-      } else if (cfg.input && method !== 'get') {
+      }
+
+      let callerAuth: CallerAuthInfo | undefined
+      let userId: EntryId
+      let role: DbRole
+
+      if (cfg.authResolver) {
+        const resolved = await cfg.authResolver({ c, rawBody: rawText, corge: new Corge({ env: c.env, userId: '', role: 'anon' }) })
+        if (resolved) {
+          callerAuth = resolved
+          userId = resolved.userId
+          role = resolved.role
+          c.set('userId', userId)
+          c.set('userRole', role)
+          this.applyRateLimit(c, cfg, userId)
+        } else {
+          userId = await this.authenticateRequest(c, cfg)
+          role = this.#corge.internals.auth.resolveUserRole(userId, c.get('userRole') as DbRole | undefined)
+        }
+      } else {
+        userId = await this.authenticateRequest(c, cfg)
+        role = this.#corge.internals.auth.resolveUserRole(userId, c.get('userRole') as DbRole | undefined)
+      }
+
+      if (!needsRawBody && cfg.input && method !== 'get') {
         rawInput = await c.req.json().catch(() => ({}))
       }
       const wait = !(cfg.mode === 'workflow' && isRespondAsyncPreferred(c))
       const out = await invoke(rawInput, userId, c, role, {
         wait,
-        ...(rawText !== undefined ? { rawBody: rawText } : {})
+        ...(rawText !== undefined ? { rawBody: rawText } : {}),
+        ...(callerAuth ? { callerAuth } : {})
       })
       return out instanceof Response ? out : c.json(out)
     })
@@ -400,7 +493,8 @@ export class RouterService {
   #createHonoApp = (
     isDev: boolean,
     allRoutes: Record<string, RouteConfig>,
-    routeInvokers: Map<RouteConfig, WorkflowRegistryEntry['invoke']>
+    routeInvokers: Map<RouteConfig, WorkflowRegistryEntry['invoke']>,
+    resolveCallerScopes?: CallerScopesResolver
   ): Hono<AppEnv> => {
     const app = new Hono<AppEnv>().basePath('/api')
     app.use(
@@ -444,7 +538,27 @@ export class RouterService {
 
     app.all('/mcp', async (c) => {
       const userId = await this.authenticateRequest(c, { path: '/mcp', auth: 'user' })
-      return mcpRoute(c.req.raw, userId, this.#corge.internals.context.getMcpTools())
+      const role = this.#corge.internals.auth.resolveUserRole(userId, c.get('userRole') as DbRole | undefined)
+      const callerScopes = resolveCallerScopes
+        ? await this.#corge.internals.context.run({ env: c.env, userId, role }, () =>
+            Promise.resolve(
+              resolveCallerScopes({
+                userId,
+                role,
+                c,
+                corge: new Corge({ env: c.env, userId, role }),
+                signal: c.req.raw.signal
+              })
+            )
+          )
+        : role === 'admin'
+          ? ['*']
+          : undefined
+      return mcpRoute(c.req.raw, userId, this.#corge.internals.context.getMcpTools(), {
+        callerScopes,
+        signal: c.req.raw.signal,
+        role
+      })
     })
 
     return app
@@ -454,6 +568,9 @@ export class RouterService {
     if (init.emailTemplates) registerEmailTemplates(init.emailTemplates, true)
     if (init.plans) registerPlans(init.plans, true)
     if (init.products) registerProducts(init.products, true)
+    if (init.cloudDbs) registerCloudDbs(init.cloudDbs, true)
+    registerCloudTasks(init.cloudTasks ?? {}, true)
+    registerWebhooks(init.webhooks ?? {}, true)
 
     registerCollections(init.collections ?? {}, true)
     this.#corge.internals.registry.registerAgents(init.agents ?? {}, true)
@@ -477,6 +594,9 @@ export class RouterService {
       ...corgeAttachmentsRoutes,
       ...corgeEmailRoutes,
       ...corgePaymentRoutes,
+      ...corgeCloudTaskRoutes,
+      ...corgeCloudPushRoutes,
+      ...corgeCodeRoutes,
       'routes.list': buildRoutesListRoute(() => routeRegistryItems),
       'tasks.status': buildTaskStatusRoute(),
       'tasks.signal': buildTaskSignalRoute(),
@@ -493,11 +613,34 @@ export class RouterService {
     for (const [id, r] of Object.entries(allRoutes)) {
       routeInvokers.set(r, this.#buildRouteInvoker(id, r, workflowRegistry, routeRegistryItems))
     }
+    registerRouteRuntime(allRoutes, routeInvokers, init.resolveCallerScopes)
+
+    const webhookWf = this.#corge.internals.webhooks.buildWorkflowEntry()
+    workflowRegistry[WEBHOOK_DELIVER_WORKFLOW] = {
+      name: WEBHOOK_DELIVER_WORKFLOW,
+      description: 'Internal durable outbound webhook delivery task.',
+      input: z.record(z.string(), z.unknown()),
+      mode: 'workflow',
+      deadlineSeconds: webhookWf.deadlineSeconds,
+      runTask: webhookWf.runTask,
+      invoke: (params) => webhookWf.runTask(params, this.#corge.internals.workflows.createStepRunner('workflow'))
+    }
+
+    const cloudTaskWf = this.#corge.internals.cloud.tasks.buildWorkflowEntry()
+    workflowRegistry[CLOUD_TASK_EXECUTE_WORKFLOW] = {
+      name: CLOUD_TASK_EXECUTE_WORKFLOW,
+      description: 'Internal dedicated-queue scheduled cloud task executor.',
+      input: z.record(z.string(), z.unknown()),
+      mode: 'workflow',
+      deadlineSeconds: cloudTaskWf.deadlineSeconds,
+      runTask: cloudTaskWf.runTask,
+      invoke: (params) => cloudTaskWf.runTask(params, this.#corge.internals.workflows.createStepRunner('workflow'))
+    }
 
     this.#corge.internals.workflows.registerRuntime(workflowRegistry)
 
-    const app = this.#createHonoApp(false, allRoutes, routeInvokers)
-    const devApp = this.#createHonoApp(true, allRoutes, routeInvokers)
+    const app = this.#createHonoApp(false, allRoutes, routeInvokers, init.resolveCallerScopes)
+    const devApp = this.#createHonoApp(true, allRoutes, routeInvokers, init.resolveCallerScopes)
     const functions = this.#createCloudFunctions(app, devApp, workflowRegistry)
 
     return {

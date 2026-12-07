@@ -1,6 +1,6 @@
 # Corge (`@corgelabs/corge`) — Complete Architecture, Methods Map & Per-Function Specification (`SPEC.md`)
 
-> **Version**: 4.0 (Flat Domain Barrel & `<= 500 LOC` Class-Composed Architecture, Methods Map & Per-Function Specification)  
+> **Version**: 4.1 (Multi-Alias Cloud SQL `corge.cloud.db.<alias>`, Universal Webhooks Bus `corge.webhooks.*`, Scoped MCP, Multi-Auth `authResolver` & Structured `CorgeHttpException`)  
 > **Runtime Stack**: Node.js 24 LTS (`nodejs24` GA on Cloud Functions 2nd Gen) · Hono · Cloud Tasks · Cloud Firestore Enterprise · Firebase Storage · Vertex AI (`claude-haiku-5-5`, `claude-sonnet-5-5`, `gemini-3.5-flash-lite`, `text-embedding-005`) · Google Cloud Document AI (`OCR_PROCESSOR`) · Google Gemini Decisions API (`gemini-decision-1`) · Jina Reader (`r.jina.ai`)
 
 ---
@@ -31,6 +31,7 @@
 13. [Router, Security Guards & Cloud Functions Module (`src/router/*`) — Per-Function Spec](#13-router-security-guards--cloud-functions-module-srccorerouter--per-function-spec)
 14. [Resilience, Rate Limiting, Circuit Breaker & Error Utilities (`src/utils/*`) + End-to-End DX Examples](#14-resilience-rate-limiting-circuit-breaker--error-utilities-srccoreutils--end-to-end-dx-examples)
 15. [Transactional Emails & Payments Modules (`src/emails/*`, `src/payments/*`) — Per-Function Spec](#15-transactional-emails--payments-modules-srccoreemails-srccorepayments--per-function-spec)
+16. [Multi-Alias Cloud SQL, Universal Webhooks & Scoped MCP (`src/cloud/*`, `src/webhooks/*`, 4.1 Additions)](#16-multi-alias-cloud-sql-universal-webhooks--scoped-mcp-srccloud-srcwebhooks-41-additions)
 
 ---
 
@@ -100,7 +101,34 @@ src/
 │   ├── context.ts                # [Chat] ChatContextEngine (InfoBase Gemini Decisions selector, vector recall, sliding window, userContext)
 │   ├── stream.ts                 # [Chat] ChatStreamEngine (SSE turn execution, attachment staging, activeGenerations lock, cancel)
 │   ├── service.ts                # [Chat] ChatService facade (stream, ask, retrieveContext, getContext, saveChat, messages, cancel)
-│   └── routes.ts                 # [Chat] corgeChatRoutes + MCP JSON-RPC handler (mcpRoute) + OpenAI-compatible endpoints
+│   └── routes.ts                 # [Chat] corgeChatRoutes + Scoped MCP JSON-RPC handler (mcpRoute) + OpenAI-compatible endpoints
+├── cloud/
+│   ├── index.ts                  # [Cloud Barrel] Re-exports CloudService + ./db, ./tasks, ./push
+│   ├── service.ts                # [Cloud Facade] CloudService composing CloudDbService, CloudTasksService, CloudPushService
+│   ├── db/
+│   │   ├── index.ts              # [Cloud DB Barrel] Re-exports schema, utils, CloudDbService
+│   │   ├── schema.ts             # [Cloud DB] CloudDbRegistry, EnvScopedString, CloudDbConfig, CloudDbHandle, defineCloudDb(s)
+│   │   ├── utils.ts              # [Cloud DB] Prod/dev secret collection, fail-closed pool config, PEM loader, advisory lock key
+│   │   └── service.ts            # [Cloud DB] CloudDbService (zero-collision Proxy corge.cloud.db.<alias>, lazy pg.Pool + drizzle-orm, tx + advisoryLock)
+│   ├── tasks/
+│   │   ├── index.ts              # [Cloud Tasks Barrel] Re-exports schema, utils, CloudTasksService, corgeCloudTaskRoutes
+│   │   ├── schema.ts             # [Cloud Tasks] CloudTasksConfig, defineCloudTask(s), scheduleCloudTaskInput (route|handler|code|http)
+│   │   ├── utils.ts              # [Cloud Tasks] 28-day hop-chaining (≤5 yrs), dedicated <project>-scheduled[-dev] queue REST API
+│   │   ├── service.ts            # [Cloud Tasks] CloudTasksService (schedule, executeTask with fail-closed re-auth, status, list, cancel)
+│   │   └── routes.ts             # [Cloud Tasks] corgeCloudTaskRoutes (cloud.tasks.{schedule,list,status,cancel})
+│   └── push/
+│       ├── index.ts              # [Cloud Push Barrel] Re-exports schema, utils, CloudPushService, corgeCloudPushRoutes
+│       ├── schema.ts             # [Cloud Push] CloudPushConfig, sendPushInput, SendPushResult
+│       ├── utils.ts              # [Cloud Push] FCM HTTP v1 Android/APNs/WebPush payload builder & permanent token error detector
+│       ├── service.ts            # [Cloud Push] CloudPushService (send, sendBatch with circuit breaker)
+│       └── routes.ts             # [Cloud Push] corgeCloudPushRoutes (cloud.push.send)
+├── code/
+│   ├── index.ts                  # [Code Mode Barrel] Re-exports schema, dts, sandbox, CodeModeService, corgeCodeRoutes
+│   ├── schema.ts                 # [Code Mode] CodeModeConfig, codeSearchInput, codeExecuteInput, CodeExecuteResult
+│   ├── dts.ts                    # [Code Mode] Compact Zod-to-TypeScript .d.ts generator & scoped route search
+│   ├── sandbox.ts                # [Code Mode] WASM QuickJS asyncify isolate (16MiB RAM, CPU interrupt, virtual @corgelabs/corge RPC proxy)
+│   ├── service.ts                # [Code Mode] CodeModeService (search, execute, tiered host RPC capability policy)
+│   └── routes.ts                 # [Code Mode] corgeCodeRoutes (code.search, code.execute)
 ├── db/
 │   ├── index.ts                  # [DB Barrel] Re-exports schema, DbService
 │   ├── schema.ts                 # [DB] Pure Zod schemas, corgeCollections (9 collections), collectionRegistry, defineCollection(s)
@@ -142,7 +170,12 @@ src/
 └── utils/
     ├── index.ts                  # [Utils Barrel] Re-exports schema, ErrorsService, ResilienceService
     ├── schema.ts                 # [Utils] BreakerName, CircuitState, CircuitBreakerDoc, SingleflightScope, SingleflightOptions, errorBodySchema
-    └── service.ts                # [Utils] ErrorsService & ResilienceService (singleflight, #private RateLimiter reading CORGE_CONFIG.limits.buckets, circuitBreaker)
+    └── service.ts                # [Utils] ErrorsService (CorgeHttpException, HttpErrorOptions) & ResilienceService
+└── webhooks/
+    ├── index.ts                  # [Webhooks Barrel] Re-exports schema, utils, WebhooksService
+    ├── schema.ts                 # [Webhooks] WebhookTargetDefinition, WebhookHmacSpec, defineWebhooks, WEBHOOK_DELIVER_WORKFLOW
+    ├── utils.ts                  # [Webhooks] canonical-request & timestamp-body HMAC-SHA256 signing/verification, glob matching, secret collection
+    └── service.ts                # [Webhooks] WebhooksService (verifyHmac, signRequest, emit, durable _corge.webhook.deliver, listDeliveries)
 ```
 
 ---
@@ -1618,3 +1651,37 @@ export const { app, devApp, functions } = corge.createApp({
 - **`corge.payments.{subscribe, changeSubscriptionTier, cancelSubscription, getSubscription}`**: Manages full subscription lifecycles including free-tier activation, recurring checkouts, prorated upgrades/downgrades (`prorated_immediately`, `next_cycle`, `none`), and period-end or immediate cancellation, pinned to `cust.activeProvider` and synchronized with `payment_customer/{userId}`.
 - **`corge.payments.{getUsage, checkQuota, recordUsage}` & Automatic AI Token Metering (`corge.internals.payments.{enforceAiQuota, trackAiUsage}`)**: Tracks per-period AI token and custom metric consumption in `payment_usage/{userId}_{periodKey}` via Firestore transactions, automatically deducts one-time `bonusAiTokens` / `bonusMetrics` when base plan limits are reached, enforces `402 Payment Required` (`QUOTA_EXCEEDED`) when hard caps are exceeded, and reports overages to Stripe (`POST /v1/billing/meter_events`), Dodo (`POST /events/ingest`), and Paddle (`POST /subscriptions/{id}/charge` batched in `unitTokens` × `rateCents` blocks).
 - **`corge.internals.payments.verifyAndProcessWebhook(provider, rawBody, headers)`**: Verifies Stripe (`Stripe-Signature: t=...,v1=...`), Dodo Payments (`webhook-id`, `webhook-timestamp`, `webhook-signature` Standard Webhooks `whsec_<base64>`), and Paddle (`Paddle-Signature: ts=...;h1=...`) HMAC-SHA256 signatures using `node:crypto` `timingSafeEqual` and a 300-second replay window, deduplicates events in `payment_transaction/{txId}`, reconciles `payment_customer/{userId}`, and atomically grants `bonusAiTokens` / `credits` / `bonusMetrics`.
+
+---
+
+## 16. Multi-Alias Cloud SQL, Universal Webhooks & Scoped MCP (`src/cloud/*`, `src/webhooks/*`, 4.1 Additions)
+
+### 16.1 Multi-Alias Cloud SQL PostgreSQL Module (`src/cloud/`)
+
+- **`corge.define.config({ cloud: { db: { [alias]: CloudDbConfig } } })` + `corge.define.cloudDbs({ [alias]: { schema } })`**: Register 1..N named Cloud SQL / PostgreSQL aliases alongside Firestore (`corge.db`). Every env-key field accepts `EnvScopedString` (`string | { prod: string; dev: string }`) so prod and dev Cloud Functions strictly isolate database credentials and mount ONLY their own Secret Manager secrets via `collectCloudDbSecrets(map, isDev)`.
+- **`corge.cloud.db.<alias>` (Zero-Collision Proxy + `CloudDbRegistry` Module Augmentation)**:
+  - `corge.cloud.db.<alias>.drizzle(isDev?)`: Lazy-initialized typed `drizzle-orm/node-postgres` client bound to the alias schema (zero connection attempt until first query).
+  - `corge.cloud.db.<alias>.pool(isDev?)`: Underlying `pg.Pool` (max 5 connections, 10s idle timeout, 5s connect timeout, automatic file/inline/`\n`-escaped mTLS PEM support, fail-closed `503 CLOUD_DB_NOT_CONFIGURED` if unconfigured).
+  - `corge.cloud.db.<alias>.transaction(fn, { isDev?, advisoryLock?: { namespace, key }, isolationLevel? })`: Wraps Drizzle transactions with optional `pg_advisory_xact_lock` (deterministic 64-bit SHA-256 key) and per-alias `cloud-db-${alias}` circuit breaker.
+  - `corge.cloud.db.<alias>.query(sql, params?, isDev?)`, `.health(isDev?)`, `.isConfigured(isDev?)`, `.close(isDev?)`.
+- **`corge.cloud.{listDbs, closeAllDbs, pg, ops}`** and top-level barrel re-exports `pgCore` (`drizzle-orm/pg-core`), `sqlOps` (`drizzle-orm`), and `type CloudDbRegistry` preserve the single `@corgelabs/corge` import contract.
+- **`corge.internals.cloud.{setTestDb, clearTestDbs}`**: Deterministic prod/dev test injection without a live PostgreSQL server.
+
+### 16.2 Universal HMAC & Durable Outbound Webhook Bus (`src/webhooks/`)
+
+- **`corge.define.webhooks({ [target]: WebhookTargetDefinition })`**: Declares outbound targets with `url` or env-scoped `urlEnv` (`EnvScopedString`), optional `path`, glob `events` (`'fts.*'`, `'*'`, exact names), `hmac` signing spec (`canonical-request` `${ts}\n${METHOD}\n${pathname}${search}\n${rawBody}` or `timestamp-body` `${ts}.${rawBody}`), dynamic `headers({ env, isDev, eventType, eventId })`, `timeoutMs`, and `breakerKey`. `collectWebhookSecrets(targets, isDev)` mounts only env-scoped secrets per prod/dev Cloud Function.
+- **`corge.webhooks.verifyHmac(c, rawBody, spec, opts?)` & `corge.webhooks.signRequest(url, method, rawBody, spec, opts?)`**: Constant-time `timingSafeEqual` HMAC-SHA256 signing & verification with configurable replay window (`toleranceSeconds`, default `300s`).
+- **`corge.webhooks.emit(eventType, payload, opts?)`**: Matches registered targets by glob pattern, persists deduplicated delivery records in core Firestore collection `webhook_delivery`, and dispatches via Cloud Tasks workflow `_corge.webhook.deliver` (or inline when `inline: true` or test transport is active).
+
+### 16.3 Structured `CorgeHttpException`, Multi-Auth `authResolver`, Unified Route-to-MCP & Scoped `/api/mcp`
+
+- **`CorgeHttpException` (`corge.errors.httpError(status, message, code?, opts?)`)**: Supports `HttpErrorOptions` (`retryAfterMs`, `details`, `extra`), mirrors `message` alongside `error` on `ErrorBody`, and preserves custom fields (e.g., `currentOffer` on `409 Conflict`) end-to-end across HTTP JSON responses and MCP `tools/call` error payloads (`extractHttpErrorBody`).
+- **`RouteConfig.authResolver` + `callerAuth` + `signal`**: Runs custom S2S/HMAC authentication before standard Firebase Auth (reading `rawBody` prior to `authResolver` when configured) and falls back cleanly to Firebase Auth when returning `null`.
+- **Unified Route-to-MCP (`buildUnifiedToolSchema` / `splitUnifiedToolInput` + `mcpStripFields`)**: Automatically merges `params`, `query`, and `input` Zod schemas into a single flat AI/MCP tool schema while stripping transport-only fields (`mcpStripFields`, e.g., `['actor']`), and skips `_idempotency` caching when `input.dryRun === true`.
+- **Scoped `/api/mcp` (`CorgeAppInit.resolveCallerScopes` + `RouteConfig.scopes` + `mcp.mode`)**: Resolves caller scopes dynamically on every `/api/mcp` request (`tools/list` filters out unpermitted tools; `tools/call` fails closed if a caller lacks a matching scope or `'*'`). Supports config-controlled `mcp.mode: 'code' | 'tools' | 'hybrid'` so AI bots can use pure 2-tool Code Mode (`corge_search` + `corge_execute`) or classic per-route MCP tools.
+
+### 16.4 Dedicated-Queue Cloud Tasks Scheduler (`src/cloud/tasks/`), Generic FCM Push (`src/cloud/push/`) & WASM Code Mode (`src/code/`)
+
+- **`corge.cloud.tasks.{schedule, list, status, cancel}` + `corge.define.cloudTasks(...)`**: Schedules future executions up to **5 years (1825 days)** via automatic **28-day hop-chaining** on a dedicated `<project>-scheduled[-dev]` Cloud Tasks queue (zero impact on the 20 workflow shards; dispatches via OIDC to `<project>-tasks[-dev]` `_corge.cloud.task.execute`). Supports 4 target kinds (`route`, `handler`, `code`, `http`), deterministic `dedupeTaskId`, `DELETE` cancellation, `maxChainDepth`, and **fail-closed re-auth** (re-checking caller account status and scopes at wake-up time).
+- **`corge.cloud.push.{send, sendBatch}`**: Domain-agnostic FCM HTTP v1 delivery (`Android`, `APNs`, `WebPush`) with `isUsableDeviceToken` filtering and structured `permanentTokenError` detection (`UNREGISTERED`, `NOT_FOUND`, `SENDER_ID_MISMATCH`, invalid token).
+- **`corge.code.{search, execute}` + Agent `codeMode: true`**: Runs JS snippets (supporting both global `corge`/`ctx` and virtual `import { corge } from '@corgelabs/corge'`) inside a **WASM QuickJS isolate** (`16 MiB` memory limit, CPU interrupt deadline, max RPC call budget, zero access to `process.env`/`fs`/`fetch`/`corge.internals`/raw SQL). Host RPC bridge enforces tiered capabilities (`corge.routes.*`, RBAC `corge.{db,files,tasks}`, `corge.cloud.tasks.*` for users; plus `corge.{ai,emails,payments,webhooks,cloud.push}` for admins).

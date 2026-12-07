@@ -330,6 +330,54 @@ export const corgeCollections = defineCollections({
       user: { own: ['read'] },
       anon: {}
     }
+  },
+  webhook_delivery: {
+    schema: z.object({
+      eventId: z.string().min(1),
+      eventType: z.string().min(1),
+      target: z.string().min(1),
+      status: z.enum(['queued', 'delivered', 'failed']).default('queued'),
+      attempts: z.number().int().nonnegative().default(0),
+      httpStatus: z.number().int().optional(),
+      lastError: z.string().optional(),
+      deliveredAt: z.string().datetime().optional()
+    }),
+    userRelation: { type: 'global' },
+    sortByUpdated: true,
+    rbac: {
+      admin: { any: ['*'] },
+      user: {},
+      anon: {}
+    }
+  },
+  cloud_task: {
+    schema: z.object({
+      taskId: z.string().min(1),
+      userId: z.string(),
+      userRole: z.enum(['admin', 'user', 'anon']),
+      kind: z.enum(['route', 'handler', 'code', 'http']),
+      target: z.string().min(1),
+      status: z.enum(['scheduled', 'hopping', 'running', 'completed', 'failed', 'cancelled']),
+      executeAt: z.string(),
+      scheduledFor: z.string(),
+      hopsRemaining: z.number().int().nonnegative().default(0),
+      chainDepth: z.number().int().nonnegative().default(0),
+      queue: z.string(),
+      cloudTaskName: z.string().optional(),
+      dedupeKey: z.string().optional(),
+      payload: z.record(z.string(), z.unknown()),
+      result: z.unknown().optional(),
+      error: z.string().optional(),
+      errorCode: z.string().optional(),
+      executedAt: z.string().optional()
+    }),
+    userRelation: { type: '1:N', userField: 'userId' },
+    sortByUpdated: true,
+    rbac: {
+      admin: { any: ['*'] },
+      user: { own: ['read', 'create', 'write', 'delete'] },
+      anon: {}
+    }
   }
 })
 
@@ -342,7 +390,9 @@ const CORGE_COLLECTION_NAMES = [
   'email_suppression',
   'payment_customer',
   'payment_usage',
-  'payment_transaction'
+  'payment_transaction',
+  'webhook_delivery',
+  'cloud_task'
 ] as const
 
 export const collectionRegistry = new Map<string, CollectionDefinition<any>>(

@@ -1,4 +1,6 @@
 import type { Context } from 'hono'
+import type { CloudDbConfig, CloudPushConfig, CloudTasksConfig } from './cloud'
+import type { CodeModeConfig } from './code'
 import type { Corge } from './index'
 
 try {
@@ -98,6 +100,11 @@ export type RateLimitConfig = RateLimitSpec | false
 
 export type AiProvider = 'vertex' | 'anthropic' | 'openai'
 export type AiModelTier = 'default' | 'expert'
+export type McpMode = 'code' | 'tools' | 'hybrid'
+
+export interface McpConfig {
+  mode: McpMode
+}
 
 export interface AiConfig {
   provider: AiProvider
@@ -312,8 +319,17 @@ export interface CorgeConfig {
       storage: { windowMs: number; max: number }
       emails: { windowMs: number; max: number }
       payments: { windowMs: number; max: number }
+      webhooks: { windowMs: number; max: number }
+      cloudDb: { windowMs: number; max: number }
     }
   }
+  cloud: {
+    db: CloudDbConfig
+    tasks: CloudTasksConfig
+    push: CloudPushConfig
+  }
+  codeMode: CodeModeConfig
+  mcp: McpConfig
   auth: {
     sessionCookie: string
     sessionExpiresInMs: number
@@ -450,8 +466,43 @@ export const CORGE_CONFIG: CorgeConfig = {
       firestore: { windowMs: 1_000, max: 500 },
       storage: { windowMs: 1_000, max: 1000 },
       emails: { windowMs: 1_000, max: 50 },
-      payments: { windowMs: 1_000, max: 100 }
+      payments: { windowMs: 1_000, max: 100 },
+      webhooks: { windowMs: 1_000, max: 200 },
+      cloudDb: { windowMs: 1_000, max: 500 }
     }
+  },
+  cloud: {
+    db: {},
+    tasks: {
+      enabled: true,
+      defaultDelaySeconds: 0,
+      maxHorizonDays: 1825,
+      maxChainDepth: 5,
+      maxAttempts: 5,
+      maxDispatchesPerSecond: 100,
+      maxConcurrentDispatches: 200
+    },
+    push: {
+      enabled: true,
+      timeoutMs: 10_000
+    }
+  },
+  codeMode: {
+    enabled: true,
+    memoryLimitBytes: 16 * 1024 * 1024,
+    timeoutMs: 10_000,
+    maxRpcCalls: 25,
+    maxCodeBytes: 32_768,
+    maxResultBytes: 256_000,
+    maxLogs: 50,
+    allowUserDb: true,
+    allowUserFiles: true,
+    allowUserTasks: true,
+    allowUserCloudTasks: true,
+    allowAdminSdk: true
+  },
+  mcp: {
+    mode: 'hybrid'
   },
   auth: {
     sessionCookie: 'session',

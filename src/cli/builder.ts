@@ -90,7 +90,7 @@ export const corgeAliasPlugin = (cwd = process.cwd()): Plugin => {
           try {
             const resolved = corgeReq.resolve(args.path)
             return {
-              path: b.initialOptions.format === 'esm' ? pathToFileURL(resolved).href : resolved,
+              path: b.initialOptions.format === 'esm' ? pathToFileURL(resolved).href : args.path,
               external: true
             }
           } catch {

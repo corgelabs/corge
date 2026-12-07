@@ -8,6 +8,15 @@ import {
   verifyEmailBody, verifyRecoveryEmailBody
 } from '../auth'
 import { openaiCompletionsBody, saveChatBody, streamChatBody, type AgentConfig, type ContextItemSpec } from '../chat'
+import {
+  cloudTaskIdParams,
+  listCloudTasksQuery,
+  scheduleCloudTaskInput,
+  sendPushInput,
+  type CloudDbsMap,
+  type CloudTasksMap
+} from '../cloud'
+import { codeExecuteInput, codeSearchInput } from '../code'
 import type { AppBindings, AppEnv, DbRole, RateLimitConfig } from '../config'
 import { fileScan, type CollectionDefinition, type CollectionName, type EntryId } from '../db'
 import {
@@ -25,10 +34,34 @@ import {
 } from '../payments'
 import type { RollbackLeg, StepRunner } from '../tasks'
 import type { Duration } from '../utils'
+import type { WebhookTargetsMap } from '../webhooks'
 
 export type AuthLevel = 'public' | 'user' | 'strict' | 'admin'
 
 export type RouteMode = 'rest' | 'workflow'
+
+export interface CallerAuthInfo {
+  kind: 'user' | 'admin' | 'anon' | 'service'
+  userId: EntryId
+  role: DbRole
+  provider?: string
+  scopes?: readonly string[]
+  metadata?: Record<string, unknown>
+}
+
+export type CallerAuthResolver = (ctx: {
+  c: Context<AppEnv>
+  rawBody?: string
+  corge: Corge
+}) => Promise<CallerAuthInfo | null | undefined> | CallerAuthInfo | null | undefined
+
+export type CallerScopesResolver = (ctx: {
+  userId: EntryId
+  role: DbRole
+  c?: Context<AppEnv>
+  corge: Corge
+  signal: AbortSignal
+}) => Promise<readonly string[]> | readonly string[]
 
 export interface ResourceGuardConfig<I = any> {
   checkFileRef?: boolean | ((input: I, c?: Context<AppEnv>) => string | string[] | undefined)
@@ -54,6 +87,8 @@ export interface RouteExecutionContext<
   env: AppBindings
   userId: EntryId
   role: DbRole
+  callerAuth: CallerAuthInfo
+  signal: AbortSignal
   mode: RouteMode
   step: StepRunner
   allWithRollback: <T extends readonly unknown[]>(legs: { [K in keyof T]: RollbackLeg<T[K]> }) => Promise<T>
@@ -71,6 +106,9 @@ export interface BaseRouteConfig<I = any, O = any, P = any, Q = any> {
   workflowName?: string
   description?: string
   auth?: AuthLevel
+  authResolver?: CallerAuthResolver
+  scopes?: readonly string[]
+  mcpStripFields?: readonly string[]
   rateLimit?: RateLimitConfig
   guard?: ResourceGuardConfig<I>
   params?: z.ZodType<P>
@@ -80,9 +118,10 @@ export interface BaseRouteConfig<I = any, O = any, P = any, Q = any> {
   rawBody?: boolean
   mcp?: boolean
   tool?: boolean
+  codeMode?: boolean
   timeout?: Duration
   hedgeable?: boolean
-  idempotencyKey?: (input: I, ctx: { userId: EntryId }) => string | undefined
+  idempotencyKey?: (input: I, ctx: { userId: EntryId; params: P; query: Q; callerAuth: CallerAuthInfo }) => string | undefined
 }
 
 export interface RouteConfig<I = any, O = any, P = any, Q = any> extends BaseRouteConfig<I, O, P, Q> {
@@ -142,6 +181,13 @@ export type CorgeRouteId =
   | 'payments.cancelSubscription'
   | 'payments.status'
   | 'payments.webhook'
+  | 'cloud.tasks.schedule'
+  | 'cloud.tasks.list'
+  | 'cloud.tasks.status'
+  | 'cloud.tasks.cancel'
+  | 'cloud.push.send'
+  | 'code.search'
+  | 'code.execute'
 
 export type CorgeRouteOverride = Partial<
   Pick<RouteConfig, 'auth' | 'rateLimit' | 'guard' | 'mcp' | 'tool' | 'timeout' | 'hedgeable' | 'description'>
@@ -164,7 +210,13 @@ export interface WorkflowRegistryEntry {
     userId: EntryId,
     c?: Context<AppEnv>,
     role?: DbRole,
-    opts?: { wait?: boolean }
+    opts?: {
+      wait?: boolean
+      rawBody?: string
+      signal?: AbortSignal
+      callerAuth?: CallerAuthInfo
+      fromTool?: boolean
+    }
   ) => Promise<unknown>
 }
 
@@ -178,6 +230,10 @@ export interface CorgeAppInit {
   routes?: Record<string, RouteConfig<any, any, any, any>>
   collections?: Record<string, CollectionDefinition<any>>
   context?: readonly ContextItemSpec[]
+  cloudDbs?: CloudDbsMap
+  cloudTasks?: CloudTasksMap
+  webhooks?: WebhookTargetsMap
+  resolveCallerScopes?: CallerScopesResolver
 }
 
 export const defineRoute = <C extends RouteConfig<any, any, any, any>>(config: C): C => ({ mcp: false, ...config })
@@ -457,5 +513,85 @@ export const CORGE_ROUTE_DEFAULTS: Record<CorgeRouteId, BaseRouteConfig> = {
     rateLimit: { max: 600, windowMs: 60_000, keyBy: 'ip' },
     description: 'Receive and verify HMAC-SHA256 webhooks from Stripe or Dodo Payments with idempotent state reconciliation.',
     params: paymentWebhookParamsSchema
+  },
+  'cloud.tasks.schedule': {
+    mode: 'rest',
+    method: 'POST',
+    path: '/cloud/tasks/schedule',
+    auth: 'user',
+    mcp: true,
+    tool: true,
+    rateLimit: { max: 120, windowMs: 60_000, keyBy: 'user' },
+    description:
+      'Schedule a delayed execution (up to 5 years via 28-day Cloud Tasks hop-chaining) targeting a Corge route, registered cloud task handler, sandboxed Code Mode script, or signed HTTP endpoint.',
+    input: scheduleCloudTaskInput
+  },
+  'cloud.tasks.list': {
+    mode: 'rest',
+    method: 'GET',
+    path: '/cloud/tasks',
+    auth: 'user',
+    mcp: true,
+    tool: true,
+    rateLimit: { max: 120, windowMs: 60_000, keyBy: 'user' },
+    description: 'List scheduled cloud tasks owned by the caller (or all tasks for admins).',
+    query: listCloudTasksQuery
+  },
+  'cloud.tasks.status': {
+    mode: 'rest',
+    method: 'GET',
+    path: '/cloud/tasks/:taskId',
+    auth: 'user',
+    mcp: true,
+    tool: true,
+    rateLimit: { max: 120, windowMs: 60_000, keyBy: 'user' },
+    description: 'Get status, schedule time, remaining hops, and result/error of a scheduled cloud task.',
+    params: cloudTaskIdParams
+  },
+  'cloud.tasks.cancel': {
+    mode: 'rest',
+    method: 'DELETE',
+    path: '/cloud/tasks/:taskId',
+    auth: 'user',
+    mcp: true,
+    tool: true,
+    rateLimit: { max: 120, windowMs: 60_000, keyBy: 'user' },
+    description: 'Cancel a pending or hopping scheduled cloud task before it executes.',
+    params: cloudTaskIdParams
+  },
+  'cloud.push.send': {
+    mode: 'rest',
+    method: 'POST',
+    path: '/cloud/push/send',
+    auth: 'admin',
+    mcp: false,
+    tool: false,
+    rateLimit: { max: 300, windowMs: 60_000, keyBy: 'user' },
+    description: 'Send a push notification directly via Firebase Cloud Messaging HTTP v1 (Android, APNs, WebPush).',
+    input: sendPushInput
+  },
+  'code.search': {
+    mode: 'rest',
+    method: 'POST',
+    path: '/code/search',
+    auth: 'user',
+    mcp: false,
+    tool: false,
+    codeMode: false,
+    rateLimit: { max: 120, windowMs: 60_000, keyBy: 'user' },
+    description: 'Discover permitted Corge routes and SDK primitives with compact TypeScript (.d.ts) signatures for Code Mode.',
+    input: codeSearchInput
+  },
+  'code.execute': {
+    mode: 'rest',
+    method: 'POST',
+    path: '/code/execute',
+    auth: 'user',
+    mcp: false,
+    tool: false,
+    codeMode: false,
+    rateLimit: { max: 60, windowMs: 60_000, keyBy: 'user' },
+    description: 'Execute a JavaScript snippet inside a WASM QuickJS sandbox against the caller-scoped Corge RPC bridge.',
+    input: codeExecuteInput
   }
 }

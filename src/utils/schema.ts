@@ -3,14 +3,24 @@ import { CORGE_CONFIG } from '../config'
 
 export type Duration = number | `${number}${'ms' | 's' | 'm' | 'h' | 'd'}`
 
-export const errorBodySchema = z.object({
-  error: z.string(),
-  code: z.string().optional(),
-  status: z.number().int().optional(),
-  retryAfterMs: z.number().int().optional()
-})
+export const errorBodySchema = z
+  .object({
+    error: z.string(),
+    message: z.string().optional(),
+    code: z.string().optional(),
+    status: z.number().int().optional(),
+    retryAfterMs: z.number().int().optional(),
+    details: z.unknown().optional()
+  })
+  .catchall(z.unknown())
 
 export type ErrorBody = z.infer<typeof errorBodySchema>
+
+export interface HttpErrorOptions {
+  retryAfterMs?: number
+  details?: unknown
+  extra?: Record<string, unknown>
+}
 
 export class NonRetryableError extends Error {
   readonly nonRetryable = true as const

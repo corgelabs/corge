@@ -65,6 +65,8 @@
     "check": "tsc --noEmit",
     "test": "node dist/bin/corge.js test",
     "test:providers": "esbuild tests/providers.test.ts --bundle --platform=node --target=node24 --format=esm --packages=external --outfile=.corge/providers.test.js && node --test .corge/providers.test.js && rm -rf .corge",
+    "test:v41": "esbuild tests/cloud-webhooks-mcp.test.ts --bundle --platform=node --target=node24 --format=esm --packages=external --outfile=.corge/cloud-webhooks-mcp.test.js && node --test .corge/cloud-webhooks-mcp.test.js && rm -rf .corge",
+    "test:code-tasks": "esbuild tests/code-tasks-push.test.ts --bundle --platform=node --target=node24 --format=esm --packages=external --outfile=.corge/code-tasks-push.test.js && node --test .corge/code-tasks-push.test.js && rm -rf .corge",
     "prepublishOnly": "npm run check && npm run build"
   },
   "dependencies": {
@@ -72,16 +74,21 @@
     "@ai-sdk/google-vertex": "^5.0.121",
     "@ai-sdk/openai": "^4.0.121",
     "@hono/node-server": "^1.19.17",
+    "@jitl/quickjs-wasmfile-release-asyncify": "^0.32.0",
     "@modelcontextprotocol/server": "^2.3.1",
     "ai": "^7.0.150",
+    "drizzle-orm": "^0.44.5",
     "esbuild": "^0.25.0",
     "firebase-admin": "^14.5.0",
     "firebase-functions": "^7.0.0",
     "hono": "^4.13.13",
+    "pg": "^8.16.3",
+    "quickjs-emscripten-core": "^0.32.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
+    "@types/pg": "^8.15.6",
     "typescript": "7.0.2"
   },
   "overrides": {

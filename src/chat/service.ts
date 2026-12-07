@@ -7,6 +7,7 @@ import {
   type ToolSet
 } from 'ai'
 import { registerAttachmentTypes } from '../attachments'
+import { codeExecuteInput, codeSearchInput } from '../code'
 import { CORGE_CONFIG } from '../config'
 import type { EntryId } from '../db'
 import { Corge } from '../index'
@@ -152,7 +153,46 @@ export class ChatService {
       }
     })
 
-  #buildAgentToolsForTurn = (toolKeys: string[] = [], ctx: VerifiedAgentToolContext): ToolSet => {
+  #createCodeSearchTool = (ctx: VerifiedAgentToolContext) =>
+    aiTool({
+      description:
+        'Search permitted Corge routes and SDK primitives available to the current user and return compact TypeScript signatures (.d.ts) for use inside corge_execute.',
+      inputSchema: codeSearchInput,
+      execute: (rawInput) =>
+        this.#corge.internals.context.run(
+          { env: ctx.corge.env, userId: ctx.corge.userId, role: ctx.corge.role, step: ctx.corge.step },
+          () =>
+            ctx.corge.code.search(rawInput, {
+              userId: ctx.corge.userId,
+              role: ctx.corge.role,
+              signal: ctx.abortSignal
+            })
+        )
+    })
+
+  #createCodeExecuteTool = (ctx: VerifiedAgentToolContext) =>
+    aiTool({
+      description:
+        'Execute a JavaScript snippet inside a secure WASM sandbox with the caller-scoped `corge` SDK (`corge.routes.*`, `corge.call(...)`, `corge.db.*`, `corge.cloud.tasks.schedule(...)`) and `ctx`. Supports `import { corge } from "@corgelabs/corge"`, top-level `await`, and `return`. Pass dryRun: true to preview mutations safely.',
+      inputSchema: codeExecuteInput,
+      execute: (rawInput) =>
+        this.#corge.internals.context.run(
+          { env: ctx.corge.env, userId: ctx.corge.userId, role: ctx.corge.role, step: ctx.corge.step },
+          () =>
+            ctx.corge.code.execute(rawInput, {
+              userId: ctx.corge.userId,
+              role: ctx.corge.role,
+              isDev: Boolean(ctx.corge.env.isDev),
+              signal: ctx.abortSignal
+            })
+        )
+    })
+
+  #buildAgentToolsForTurn = (
+    toolKeys: string[] = [],
+    ctx: VerifiedAgentToolContext,
+    enableCodeMode = false
+  ): ToolSet => {
     const tools: ToolSet = {}
     const { corge: turnCore, abortSignal } = ctx
     const coreState = {
@@ -161,12 +201,20 @@ export class ChatService {
       role: turnCore.role,
       step: turnCore.step
     }
+    const effectiveKeys =
+      enableCodeMode && CORGE_CONFIG.codeMode.enabled
+        ? [...new Set([...toolKeys, 'corge_search', 'corge_execute'])]
+        : toolKeys
 
-    for (const name of toolKeys) {
+    for (const name of effectiveKeys) {
       if (name === 'web_search') {
         tools[name] = this.#webSearchTool(abortSignal)
       } else if (name === 'consult_reasoning_expert') {
         tools[name] = this.#createReasoningExpertTool(ctx)
+      } else if (name === 'corge_search') {
+        if (CORGE_CONFIG.codeMode.enabled) tools[name] = this.#createCodeSearchTool(ctx)
+      } else if (name === 'corge_execute') {
+        if (CORGE_CONFIG.codeMode.enabled) tools[name] = this.#createCodeExecuteTool(ctx)
       } else {
         const wf = toolRegistry.get(name)
         if (wf && wf.tool !== false) {
@@ -183,7 +231,10 @@ export class ChatService {
                         )
                       )
                     : rawInput
-                return wf.execute(safeInput, turnCore.userId)
+                return wf.execute(safeInput, turnCore.userId, {
+                  ...(abortSignal ? { signal: abortSignal } : {}),
+                  role: turnCore.role
+                })
               })
           })
         }
@@ -225,11 +276,15 @@ export class ChatService {
 
     const role = opts?.corge?.role ?? this.#corge.internals.auth.resolveUserRole(userId, this.#corge.role)
     const verifiedCore = opts?.corge ?? new Corge({ env: this.#corge.env, userId, role })
-    const tools = this.#buildAgentToolsForTurn(agent.tools ?? [], {
-      corge: verifiedCore,
-      chatId: opts?.chatId,
-      abortSignal: opts?.abortSignal
-    })
+    const tools = this.#buildAgentToolsForTurn(
+      agent.tools ?? [],
+      {
+        corge: verifiedCore,
+        chatId: opts?.chatId,
+        abortSignal: opts?.abortSignal
+      },
+      Boolean(agent.codeMode)
+    )
     const allToolNames = Object.keys(tools)
 
     const dynamicBlock = buildDynamicContextBlock({

@@ -2,6 +2,7 @@ import { createHash, timingSafeEqual } from 'node:crypto'
 import { Timestamp } from 'firebase-admin/firestore'
 import type { Context } from 'hono'
 import { getCookie } from 'hono/cookie'
+import { z } from 'zod'
 import { CORGE_CONFIG, type AppEnv, type DbRole, type RateLimitConfig } from '../config'
 import type { EntryId } from '../db'
 import type { Corge } from '../index'
@@ -43,6 +44,7 @@ export const isRespondAsyncPreferred = (c: Context<AppEnv>): boolean =>
 
 export class RouterGuardEngine {
   readonly #corge: Corge
+  readonly #httpIdemCache = new Map<string, { response: unknown; expiresAtMs: number }>()
 
   constructor(corgeClient: Corge) {
     this.#corge = corgeClient
@@ -235,24 +237,31 @@ export class RouterGuardEngine {
       .update(`${routeKey}:${userId}:${dedupeKey}`)
       .digest('hex')
       .slice(0, 40)
+    const cacheKey = `${isDev ? 'dev' : 'prod'}:${keyHash}`
     return this.#corge.internals.resilience.singleflight(
-      `http_idem:${isDev ? 'dev' : 'prod'}:${keyHash}`,
+      `http_idem:${cacheKey}`,
       async () => {
+        const now = Date.now()
+        const memHit = this.#httpIdemCache.get(cacheKey)
+        if (memHit && memHit.expiresAtMs > now) {
+          return memHit.response as T
+        }
         const docRef = this.#corge.db.firestore(isDev).collection('_idempotency').doc(keyHash)
         const snap = await docRef.get().catch(() => null)
         const data = snap?.exists ? (snap.data() as Record<string, unknown> | undefined) : undefined
-        const now = Date.now()
         if (
           data?.status === 'completed' &&
           typeof data.expiresAtMs === 'number' &&
           data.expiresAtMs > now &&
           'response' in data
         ) {
+          this.#rememberHttpIdem(cacheKey, data.response, data.expiresAtMs)
           return data.response as T
         }
         const out = await fn()
         if (!(out instanceof Response)) {
           const expiresAtMs = Date.now() + HTTP_IDEMPOTENCY_TTL_MS
+          this.#rememberHttpIdem(cacheKey, out ?? null, expiresAtMs)
           await docRef
             .set({
               id: keyHash,
@@ -270,6 +279,14 @@ export class RouterGuardEngine {
       },
       { scope: 'global' }
     )
+  }
+
+  #rememberHttpIdem = (cacheKey: string, response: unknown, expiresAtMs: number): void => {
+    if (this.#httpIdemCache.size >= 1_000) {
+      const oldest = this.#httpIdemCache.keys().next().value
+      if (oldest) this.#httpIdemCache.delete(oldest)
+    }
+    this.#httpIdemCache.set(cacheKey, { response, expiresAtMs })
   }
 }
 
@@ -318,4 +335,58 @@ export const mergeCorgeAndDomainRoutes = (
   }
 
   return { ...corgeRoutes, ...domainRoutes }
+}
+
+export interface UnifiedToolSchemaResult {
+  schema: z.ZodType<any>
+  paramKeys: Set<string>
+  queryKeys: Set<string>
+}
+
+/** Merges route `params`, `query`, and `input` Zod object shapes into a single flat tool schema, omitting `mcpStripFields`. */
+export const buildUnifiedToolSchema = (cfg: RouteConfig): UnifiedToolSchemaResult => {
+  const paramKeys = new Set<string>()
+  const queryKeys = new Set<string>()
+  const stripSet = new Set(cfg.mcpStripFields ?? [])
+  const mergedShape: Record<string, z.ZodType<any>> = {}
+
+  const addShape = (schema: z.ZodType<any> | undefined, targetSet?: Set<string>) => {
+    if (!(schema instanceof z.ZodObject)) return false
+    const shape = schema.shape as Record<string, z.ZodType<any>>
+    for (const [k, v] of Object.entries(shape)) {
+      if (stripSet.has(k)) continue
+      mergedShape[k] = v
+      targetSet?.add(k)
+    }
+    return true
+  }
+
+  const hasParams = addShape(cfg.params, paramKeys)
+  const hasQuery = addShape(cfg.query, queryKeys)
+  const hasObjInput = addShape(cfg.input)
+
+  if (!hasParams && !hasQuery && cfg.input && !hasObjInput) {
+    return { schema: cfg.input, paramKeys, queryKeys }
+  }
+  return { schema: z.object(mergedShape), paramKeys, queryKeys }
+}
+
+/** Splits a flat MCP/Agent tool argument object back into HTTP-equivalent `params`, `query`, and `input` bags. */
+export const splitUnifiedToolInput = (
+  raw: unknown,
+  paramKeys: Set<string>,
+  queryKeys: Set<string>
+): { rawParams: Record<string, unknown>; rawQuery: Record<string, unknown>; rawBody: unknown } => {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { rawParams: {}, rawQuery: {}, rawBody: raw }
+  }
+  const rawParams: Record<string, unknown> = {}
+  const rawQuery: Record<string, unknown> = {}
+  const rawBody: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (paramKeys.has(k)) rawParams[k] = v
+    else if (queryKeys.has(k)) rawQuery[k] = v
+    else rawBody[k] = v
+  }
+  return { rawParams, rawQuery, rawBody }
 }

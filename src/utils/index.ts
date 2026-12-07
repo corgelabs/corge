@@ -1,2 +1,2 @@
 export * from './schema'
-export { ErrorsService, ResilienceService } from './service'
+export { CorgeHttpException, ErrorsService, ResilienceService } from './service'

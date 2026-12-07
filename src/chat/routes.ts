@@ -2,7 +2,8 @@ import { createMcpHandler, McpServer } from '@modelcontextprotocol/server'
 import type { ModelMessage, streamText } from 'ai'
 import type { Context } from 'hono'
 import type { z } from 'zod'
-import { CORGE_CONFIG, type AppEnv } from '../config'
+import { codeExecuteInput, codeSearchInput } from '../code'
+import { CORGE_CONFIG, type AppEnv, type McpMode } from '../config'
 import type { EntryId } from '../db'
 import { corge } from '../index'
 import {
@@ -156,43 +157,125 @@ const openaiCompletionsService = async ({
   return createOpenaiSseResponse(turn, id, created, model, Boolean(body.stream_options?.include_usage))
 }
 
+export const isScopeAllowed = (
+  requiredScopes: readonly string[] | undefined,
+  callerScopes: readonly string[] | undefined
+): boolean => {
+  if (!requiredScopes || requiredScopes.length === 0) return true
+  if (!callerScopes || callerScopes.length === 0) return false
+  if (callerScopes.includes('*')) return true
+  return requiredScopes.some((req) => callerScopes.includes(req))
+}
+
+export interface McpRouteOptions {
+  callerScopes?: readonly string[]
+  signal?: AbortSignal
+  role?: import('../config').DbRole
+  mode?: McpMode
+}
+
+const wrapMcpToolError = (err: unknown) => {
+  const structured = corge.errors.extractHttpErrorBody(err)
+  if (structured) {
+    return { content: [{ type: 'text' as const, text: JSON.stringify(structured) }], isError: true }
+  }
+  const httpErr = corge.errors.toHttpError(err)
+  const body =
+    corge.errors.extractHttpErrorBody(httpErr) ??
+    corge.errors.buildErrorBody(err instanceof Error ? err.message : String(err), 500, 'INTERNAL_SERVER_ERROR')
+  return { content: [{ type: 'text' as const, text: JSON.stringify(body) }], isError: true }
+}
+
 export const mcpRoute = async (
   request: Request,
   userId: EntryId,
-  mcpTools: Map<string, WorkflowToolSpec>
+  mcpTools: Map<string, WorkflowToolSpec>,
+  opts?: McpRouteOptions
 ): Promise<Response> => {
-  const role = corge.internals.auth.resolveUserRole(userId)
-  const server = new McpServer({ name: CORGE_CONFIG.appName, version: '1.0.0' })
-  for (const [name, toolSpec] of mcpTools) {
-    if (toolSpec.mcp !== true) continue
+  const role = opts?.role ?? corge.internals.auth.resolveUserRole(userId)
+  const effectiveScopes = opts?.callerScopes ?? (role === 'admin' ? ['*'] : undefined)
+  const mode: McpMode = opts?.mode ?? CORGE_CONFIG.mcp.mode
+  const server = new McpServer({ name: CORGE_CONFIG.appName || 'corge', version: '1.0.0' })
+
+  if (mode !== 'code') {
+    for (const [name, toolSpec] of mcpTools) {
+      if (toolSpec.mcp !== true) continue
+      if (!isScopeAllowed(toolSpec.scopes, effectiveScopes)) continue
+      server.registerTool(
+        name,
+        {
+          description: (toolSpec.description || name).slice(0, 1024),
+          inputSchema: sanitizeToolInputSchema(toolSpec.input)
+        },
+        async (input) => {
+          try {
+            if (!isScopeAllowed(toolSpec.scopes, effectiveScopes)) {
+              corge.errors.httpError(403, `Forbidden: missing required scope for ${name}`, 'FORBIDDEN')
+            }
+            const step = corge.internals.workflows.createStepRunner('rest')
+            const result = await corge.internals.context.run({ env: corge.env, userId, role, step }, () =>
+              toolSpec.execute(input, userId, { ...(opts?.signal ? { signal: opts.signal } : {}), role })
+            )
+            return { content: [{ type: 'text' as const, text: JSON.stringify(result) }] }
+          } catch (err) {
+            return wrapMcpToolError(err)
+          }
+        }
+      )
+    }
+  }
+
+  if ((mode === 'code' || mode === 'hybrid') && CORGE_CONFIG.codeMode.enabled) {
     server.registerTool(
-      name,
+      'corge_search',
       {
-        description: (toolSpec.description || name).slice(0, 1024),
-        inputSchema: sanitizeToolInputSchema(toolSpec.input)
+        description:
+          'Discover permitted Corge routes and SDK capabilities for the authenticated caller and return compact TypeScript (.d.ts) signatures for corge_execute.',
+        inputSchema: sanitizeToolInputSchema(codeSearchInput)
       },
       async (input) => {
         try {
-          const step = corge.internals.workflows.createStepRunner('workflow')
-          const result = await corge.internals.context.run({ env: corge.env, userId, role, step }, () =>
-            toolSpec.execute(input, userId)
+          const result = await corge.internals.context.run({ env: corge.env, userId, role }, () =>
+            corge.code.search(input as z.infer<typeof codeSearchInput>, {
+              userId,
+              role,
+              callerScopes: effectiveScopes,
+              signal: opts?.signal
+            })
           )
           return { content: [{ type: 'text' as const, text: JSON.stringify(result) }] }
         } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err)
-          return {
-            content: [
-              {
-                type: 'text' as const,
-                text: JSON.stringify(corge.errors.buildErrorBody(msg, 502, 'WORKFLOW_ERROR'))
-              }
-            ],
-            isError: true
-          }
+          return wrapMcpToolError(err)
+        }
+      }
+    )
+
+    server.registerTool(
+      'corge_execute',
+      {
+        description:
+          'Execute a JavaScript snippet inside a WASM QuickJS sandbox with the caller-scoped `corge` SDK (`corge.routes.*`, `corge.call(...)`, `corge.db.*`, `corge.cloud.tasks.schedule(...)`) and `ctx`. Supports `import { corge } from "@corgelabs/corge"`, top-level `await`, and `return`.',
+        inputSchema: sanitizeToolInputSchema(codeExecuteInput)
+      },
+      async (input) => {
+        try {
+          const result = await corge.internals.context.run({ env: corge.env, userId, role }, () =>
+            corge.code.execute(input as z.infer<typeof codeExecuteInput>, {
+              userId,
+              role,
+              callerScopes: effectiveScopes,
+              isDev: Boolean(corge.env.isDev),
+              signal: opts?.signal
+            })
+          )
+          return { content: [{ type: 'text' as const, text: JSON.stringify(result) }] }
+        } catch (err) {
+          return wrapMcpToolError(err)
         }
       }
     )
   }
+
   return createMcpHandler(() => server).fetch(request)
 }
 

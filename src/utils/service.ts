@@ -14,8 +14,24 @@ import {
   type CircuitBreakerStateName,
   type Duration,
   type ErrorBody,
+  type HttpErrorOptions,
   type SingleflightOptions
 } from './schema'
+
+export class CorgeHttpException extends HTTPException {
+  readonly code?: string
+  readonly body: ErrorBody
+
+  constructor(status: ContentfulStatusCode, body: ErrorBody, headers: Record<string, string>) {
+    super(status, {
+      message: body.message ?? body.error,
+      res: new Response(JSON.stringify(body), { status, headers })
+    })
+    this.name = 'CorgeHttpException'
+    this.code = body.code
+    this.body = body
+  }
+}
 
 const DURATION_UNITS: Record<string, number> = {
   ms: 1,
@@ -29,6 +45,7 @@ export class ErrorsService {
   readonly NonRetryableError = NonRetryableError
   readonly StaleWorkerEpochError = StaleWorkerEpochError
   readonly CircuitBreakerOpenError = CircuitBreakerOpenError
+  readonly CorgeHttpException = CorgeHttpException
 
   parseDuration = (d?: Duration, fallbackMs = 0): number => {
     if (d === undefined || d === null) return fallbackMs
@@ -38,13 +55,36 @@ export class ErrorsService {
     return Math.round(Number(m[1]) * (DURATION_UNITS[m[2]!] ?? 1))
   }
 
-  buildErrorBody = (error: string, status?: number, code?: string, retryAfterMs?: number): ErrorBody =>
-    errorBodySchema.parse({
+  buildErrorBody = (
+    error: string,
+    status?: number,
+    code?: string,
+    retryAfterOrOpts?: number | HttpErrorOptions
+  ): ErrorBody => {
+    const opts: HttpErrorOptions =
+      typeof retryAfterOrOpts === 'number' ? { retryAfterMs: retryAfterOrOpts } : (retryAfterOrOpts ?? {})
+    return errorBodySchema.parse({
+      ...(opts.extra ?? {}),
       error,
+      message: error,
       ...(code ? { code } : {}),
       ...(status ? { status } : {}),
-      ...(retryAfterMs !== undefined ? { retryAfterMs: Math.ceil(retryAfterMs) } : {})
+      ...(opts.retryAfterMs !== undefined ? { retryAfterMs: Math.ceil(opts.retryAfterMs) } : {}),
+      ...(opts.details !== undefined ? { details: opts.details } : {})
     })
+  }
+
+  isCorgeHttpException = (err: unknown): err is CorgeHttpException =>
+    err instanceof CorgeHttpException ||
+    Boolean(err && typeof err === 'object' && (err as { name?: unknown }).name === 'CorgeHttpException' && 'body' in err)
+
+  extractHttpErrorBody = (err: unknown): ErrorBody | undefined => {
+    if (this.isCorgeHttpException(err)) return err.body
+    if (err instanceof HTTPException) {
+      return this.buildErrorBody(err.message || `HTTP ${err.status}`, err.status)
+    }
+    return undefined
+  }
 
   isStaleWorkerEpochError = (err: unknown): err is StaleWorkerEpochError =>
     err instanceof StaleWorkerEpochError ||
@@ -59,19 +99,28 @@ export class ErrorsService {
     throw new NonRetryableError(message, code)
   }
 
-  #jsonErr = (status: ContentfulStatusCode, error: string, code?: string, retryAfterMs?: number): HTTPException => {
+  #jsonErr = (
+    status: ContentfulStatusCode,
+    error: string,
+    code?: string,
+    retryAfterOrOpts?: number | HttpErrorOptions
+  ): CorgeHttpException => {
+    const opts: HttpErrorOptions =
+      typeof retryAfterOrOpts === 'number' ? { retryAfterMs: retryAfterOrOpts } : (retryAfterOrOpts ?? {})
     const headers: Record<string, string> = { 'content-type': 'application/json' }
-    if (retryAfterMs !== undefined && retryAfterMs > 0) {
-      headers['retry-after'] = String(Math.max(1, Math.ceil(retryAfterMs / 1000)))
+    if (opts.retryAfterMs !== undefined && opts.retryAfterMs > 0) {
+      headers['retry-after'] = String(Math.max(1, Math.ceil(opts.retryAfterMs / 1000)))
     }
-    return new HTTPException(status, {
-      message: error,
-      res: new Response(JSON.stringify(this.buildErrorBody(error, status, code, retryAfterMs)), { status, headers })
-    })
+    return new CorgeHttpException(status, this.buildErrorBody(error, status, code, opts), headers)
   }
 
-  httpError = (status: ContentfulStatusCode, message: string, code?: string, retryAfterMs?: number): never => {
-    throw this.#jsonErr(status, message, code, retryAfterMs)
+  httpError = (
+    status: ContentfulStatusCode,
+    message: string,
+    code?: string,
+    retryAfterOrOpts?: number | HttpErrorOptions
+  ): never => {
+    throw this.#jsonErr(status, message, code, retryAfterOrOpts)
   }
 
   isNonRetryableError = (err: unknown): boolean => {
@@ -99,7 +148,8 @@ export class ErrorsService {
       return this.#jsonErr(
         400,
         err.issues.map((i) => `${i.path.join('.') || 'input'}: ${i.message}`).join('; '),
-        'VALIDATION_ERROR'
+        'VALIDATION_ERROR',
+        { details: err.issues }
       )
     }
     if (err instanceof NonRetryableError) {

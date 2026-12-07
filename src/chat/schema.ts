@@ -47,6 +47,8 @@ export interface AgentConfig {
   auth?: AuthLevel
   rateLimit?: RateLimitConfig
   mcp?: boolean
+  /** Enables WASM sandboxed Code Mode tools (`corge_search` + `corge_execute`) for this agent. */
+  codeMode?: boolean
 }
 
 export const defineAgent = <C extends AgentConfig>(config: C): C => config
@@ -165,7 +167,8 @@ export interface WorkflowToolSpec {
   input: z.ZodType<any>
   mcp?: boolean
   tool?: boolean
-  execute: (input: any, userId: EntryId) => Promise<unknown>
+  scopes?: readonly string[]
+  execute: (input: any, userId: EntryId, opts?: { signal?: AbortSignal; role?: DbRole }) => Promise<unknown>
 }
 
 export interface VerifiedAgentToolContext {

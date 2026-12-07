@@ -1,5 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { EventEmitter } from 'node:events'
+import * as sqlOps from 'drizzle-orm'
+import * as pgCore from 'drizzle-orm/pg-core'
 import { AiService } from './ai'
 import {
   AttachmentsService,
@@ -22,6 +24,21 @@ import {
   saveChatBody,
   streamChatBody
 } from './chat'
+import {
+  CloudService,
+  cloudTaskIdParams,
+  cloudTaskRecordSchema,
+  cloudTaskStatusSchema,
+  defineCloudDb,
+  defineCloudDbs,
+  defineCloudTask,
+  defineCloudTasks,
+  listCloudTasksQuery,
+  scheduleCloudTaskInput,
+  sendPushInput,
+  type CloudDbRegistry
+} from './cloud'
+import { CodeModeService, codeExecuteInput, codeSearchInput } from './code'
 import {
   CORGE_CONFIG,
   defineConfig,
@@ -70,6 +87,10 @@ import {
 } from './router'
 import { TasksService, type StepRunner } from './tasks'
 import { ErrorsService, ResilienceService, errorBodySchema } from './utils'
+import { WebhooksService, defineWebhooks } from './webhooks'
+
+export { pgCore, sqlOps }
+export type { CloudDbRegistry }
 
 export interface CorgeRuntimeState {
   env: AppBindings
@@ -128,6 +149,9 @@ export class Corge {
   readonly #tasks: TasksService
   readonly #emails: EmailsService
   readonly #payments: PaymentsService
+  readonly #cloud: CloudService
+  readonly #code: CodeModeService
+  readonly #webhooks: WebhooksService
 
   readonly errors: ErrorsService
   readonly db: Omit<DbService, 'internals'>
@@ -139,6 +163,9 @@ export class Corge {
   readonly tasks: Omit<TasksService, 'internals'>
   readonly emails: Omit<EmailsService, 'internals'>
   readonly payments: Omit<PaymentsService, 'internals'>
+  readonly cloud: Omit<CloudService, 'internals'>
+  readonly code: Omit<CodeModeService, 'internals'>
+  readonly webhooks: Omit<WebhooksService, 'internals'>
 
   constructor(state?: CorgeRuntimeState) {
     this.#explicitState = state
@@ -160,6 +187,12 @@ export class Corge {
     this.emails = this.#emails
     this.#payments = new PaymentsService(this)
     this.payments = this.#payments
+    this.#cloud = new CloudService(this)
+    this.cloud = this.#cloud
+    this.#code = new CodeModeService(this)
+    this.code = this.#code
+    this.#webhooks = new WebhooksService(this)
+    this.webhooks = this.#webhooks
     this.#router = new RouterService(this)
   }
 
@@ -213,7 +246,12 @@ export class Corge {
     attachmentTypes: defineAttachmentTypes,
     emailTemplates: defineEmailTemplates,
     plans: definePlans,
-    products: defineProducts
+    products: defineProducts,
+    cloudDb: defineCloudDb,
+    cloudDbs: defineCloudDbs,
+    cloudTask: defineCloudTask,
+    cloudTasks: defineCloudTasks,
+    webhooks: defineWebhooks
   }
 
   readonly schemas = {
@@ -258,7 +296,15 @@ export class Corge {
     subscriptionRecordSchema,
     customerBillingSummarySchema,
     usageStatusResultSchema,
-    quotaCheckResultSchema
+    quotaCheckResultSchema,
+    scheduleCloudTaskInput,
+    cloudTaskStatusSchema,
+    cloudTaskRecordSchema,
+    cloudTaskIdParams,
+    listCloudTasksQuery,
+    sendPushInput,
+    codeSearchInput,
+    codeExecuteInput
   }
 
   get internals() {
@@ -308,7 +354,10 @@ export class Corge {
       workflows: this.#tasks.internals,
       auth: this.#auth.internals,
       emails: this.#emails.internals,
-      payments: this.#payments.internals
+      payments: this.#payments.internals,
+      cloud: this.#cloud.internals,
+      code: this.#code.internals,
+      webhooks: this.#webhooks.internals
     }
   }
 }
@@ -332,6 +381,52 @@ export namespace corge {
     export type RouteExecutionContext<I = unknown, P = Record<string, string>, Q = Record<string, string>> =
       import('./router').RouteExecutionContext<I, P, Q>
     export type RouteMode = import('./router').RouteMode
+    export type CallerAuthInfo = import('./router').CallerAuthInfo
+    export type CallerAuthResolver = import('./router').CallerAuthResolver
+    export type CallerScopesResolver = import('./router').CallerScopesResolver
+    export type CloudDbProvider = import('./cloud').CloudDbProvider
+    export type CloudDbSslMode = import('./cloud').CloudDbSslMode
+    export type CloudDbEnvKeys = import('./cloud').CloudDbEnvKeys
+    export type CloudDbPoolConfig = import('./cloud').CloudDbPoolConfig
+    export type CloudDbAliasConfig = import('./cloud').CloudDbAliasConfig
+    export type CloudDbConfig = import('./cloud').CloudDbConfig
+    export type CloudDbDefinition<TSchema extends Record<string, unknown> = Record<string, unknown>> =
+      import('./cloud').CloudDbDefinition<TSchema>
+    export type CloudDbsMap = import('./cloud').CloudDbsMap
+    export type CloudDbHandle<TSchema extends Record<string, unknown> = Record<string, unknown>> =
+      import('./cloud').CloudDbHandle<TSchema>
+    export type CloudDbTx<TSchema extends Record<string, unknown> = Record<string, unknown>> =
+      import('./cloud').CloudDbTx<TSchema>
+    export type CloudDbHealthResult = import('./cloud').CloudDbHealthResult
+    export type CloudTasksConfig = import('./cloud').CloudTasksConfig
+    export type CloudTaskHandlerContext<I = unknown> = import('./cloud').CloudTaskHandlerContext<I>
+    export type CloudTaskHandlerDefinition<I = any, O = any> = import('./cloud').CloudTaskHandlerDefinition<I, O>
+    export type CloudTasksMap = import('./cloud').CloudTasksMap
+    export type ScheduleCloudTaskInput = import('./cloud').ScheduleCloudTaskInput
+    export type ScheduleCloudTaskOptions = import('./cloud').ScheduleCloudTaskOptions
+    export type ScheduleCloudTaskResult = import('./cloud').ScheduleCloudTaskResult
+    export type CloudTaskRecord = import('./cloud').CloudTaskRecord
+    export type CloudTaskStatus = import('./cloud').CloudTaskStatus
+    export type CloudPushConfig = import('./cloud').CloudPushConfig
+    export type SendPushInput = import('./cloud').SendPushInput
+    export type SendPushResult = import('./cloud').SendPushResult
+    export type SendBatchPushResult = import('./cloud').SendBatchPushResult
+    export type CodeModeConfig = import('./code').CodeModeConfig
+    export type CodeSearchInput = import('./code').CodeSearchInput
+    export type CodeSearchResult = import('./code').CodeSearchResult
+    export type CodeExecuteInput = import('./code').CodeExecuteInput
+    export type CodeExecuteOptions = import('./code').CodeExecuteOptions
+    export type CodeExecuteResult<T = unknown> = import('./code').CodeExecuteResult<T>
+    export type McpMode = import('./config').McpMode
+    export type McpConfig = import('./config').McpConfig
+    export type HmacSigningPreset = import('./webhooks').HmacSigningPreset
+    export type WebhookHmacSpec = import('./webhooks').WebhookHmacSpec
+    export type WebhookTargetDefinition = import('./webhooks').WebhookTargetDefinition
+    export type WebhookTargetsMap = import('./webhooks').WebhookTargetsMap
+    export type EmitWebhookOptions = import('./webhooks').EmitWebhookOptions
+    export type EmitWebhookResult = import('./webhooks').EmitWebhookResult
+    export type HmacVerifyResult = import('./webhooks').HmacVerifyResult
+    export type HttpErrorOptions = import('./utils').HttpErrorOptions
     export type RoutesIntrospectionResponse = import('./tasks').RoutesIntrospectionResponse
     export type CollectionDefinition<S extends import('zod').ZodObject<any> = import('zod').ZodObject<any>> =
       import('./db').CollectionDefinition<S>
