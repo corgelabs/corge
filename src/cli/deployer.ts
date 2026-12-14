@@ -182,7 +182,8 @@ export const mergeFirestoreRules = (baseRules: string, customRules: string): str
   for (const b of allBounds) collectNormalizedMatchPaths(maskedCustom, b.bodyStart, b.bodyEnd, '', existing)
   const missingHelpers = helpers.filter((h) => !new RegExp(`\\bfunction\\s+${h.header}\\b`).test(maskedCustom))
   const missingMatches = matches.filter((m) => !isMatchCovered(normalizeMatchPath(m.header), existing))
-  if (missingHelpers.length === 0 && missingMatches.length === 0) return customRules
+  const referencesCorgeHelper = missingHelpers.some((h) => new RegExp(`\\b${h.header}\\s*\\(`).test(maskedCustom))
+  if (missingMatches.length === 0 && !referencesCorgeHelper) return customRules
   const markerIdx = customRules.indexOf(BASE_RULES_MARKER)
   const targetBound = (markerIdx >= 0 ? allBounds.find((b) => markerIdx >= b.bodyStart && markerIdx <= b.bodyEnd) : undefined) ?? allBounds[0]
   const dbVar = targetBound?.varName
@@ -301,10 +302,18 @@ const prepareFirebaseWorkspace = (
 
   const builtBundlePath = join(cwd, 'dist/index.cjs')
   const bundleUsesSql = existsSync(builtBundlePath) && /require\(["']drizzle-orm(?:\/[^"']*)?["']\)/.test(readFileSync(builtBundlePath, 'utf8'))
-  const corgePkg = JSON.parse(readFileSync(join(corgeRoot, 'package.json'), 'utf8')) as { dependencies?: Record<string, string> }
-  const consumerPkg = JSON.parse(readFileSync(pkgJsonPath, 'utf8')) as { dependencies?: Record<string, string>; [k: string]: unknown }
+  const corgePkg = JSON.parse(readFileSync(join(corgeRoot, 'package.json'), 'utf8')) as {
+    dependencies?: Record<string, string>
+    overrides?: Record<string, unknown>
+  }
+  const consumerPkg = JSON.parse(readFileSync(pkgJsonPath, 'utf8')) as {
+    dependencies?: Record<string, string>
+    overrides?: Record<string, unknown>
+    [k: string]: unknown
+  }
   consumerPkg.main = 'dist/index.cjs'
   consumerPkg.dependencies = expandRuntimeDependencies(corgePkg.dependencies ?? {}, consumerPkg.dependencies ?? {}, resolvedConfig, bundleUsesSql)
+  if (corgePkg.overrides) consumerPkg.overrides = { ...corgePkg.overrides, ...(consumerPkg.overrides ?? {}) }
   writeFileSync(pkgJsonPath, JSON.stringify(consumerPkg, null, 2) + '\n', 'utf8')
   const lockPath = join(cwd, 'package-lock.json')
   if (existsSync(lockPath)) unlinkSync(lockPath)

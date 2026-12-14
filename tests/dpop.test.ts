@@ -319,6 +319,24 @@ describe('RFC 9449 DPoP, Rotating Refresh Families, RFC 9470 Step-Up & OIDC Hard
     assert.equal(okRes.status, 200)
     assert.deepEqual(await okRes.json(), { ok: true, jkt: kp.jkt })
 
+    // Cloud Run TLS termination: X-Forwarded-Proto: https without X-Forwarded-Host upgrades same host http -> https
+    const crMetaRes = await devApp.request('http://svc-xyz.a.run.app/api/.well-known/oauth-protected-resource', {
+      headers: { 'x-forwarded-proto': 'https' }
+    })
+    assert.equal(crMetaRes.status, 200)
+    const crMeta = (await crMetaRes.json()) as { resource: string; dpop_nonce_endpoint: string }
+    assert.equal(crMeta.resource, 'https://svc-xyz.a.run.app/api')
+    assert.equal(crMeta.dpop_nonce_endpoint, 'https://svc-xyz.a.run.app/api/auth/dpop/nonce')
+    const crNonceRes = await devApp.request('http://svc-xyz.a.run.app/api/auth/dpop/nonce', {
+      headers: { 'x-forwarded-proto': 'https' }
+    })
+    const crNonce = crNonceRes.headers.get('DPoP-Nonce')!
+    const crProof = await clientCreateDpopProof({ keyPair: kp, method: 'GET', url: 'https://svc-xyz.a.run.app/api/ping', accessToken: pair.accessToken, nonce: crNonce })
+    const crOkRes = await devApp.request('http://svc-xyz.a.run.app/api/ping', {
+      headers: { 'x-forwarded-proto': 'https', authorization: `DPoP ${pair.accessToken}`, dpop: crProof }
+    })
+    assert.equal(crOkRes.status, 200, 'Cloud Run X-Forwarded-Proto: https without X-Forwarded-Host must accept https:// htu proof')
+
     // Replaying exact same proof (same jti) fails via memory LRU
     const replayRes = await devApp.request('https://app.example.com/api/ping', {
       headers: { authorization: `DPoP ${pair.accessToken}`, dpop: validProof }

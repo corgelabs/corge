@@ -1365,6 +1365,18 @@ describe('Corge v5.5 — Hardening Regression Suite (P0 & P1 Waves)', () => {
       assert.equal(mergedFs.includes('match /file/{fileId}'), true, 'Missing base rules must still be merged into custom {db} root')
       assert.ok(mergedFs.indexOf('auto-merged') > mergedFs.indexOf('match /databases/{db}/documents {'), 'Must inject into live root, not comment')
 
+      const completeCustomFs = [
+        "rules_version = '2';",
+        'service cloud.firestore {',
+        '  match /databases/{database}/documents {',
+        '    match /chat/{chatId} { allow read, write: if false; }',
+        '    match /chat/{chatId}/messages/{messageId} { allow read, write: if false; }',
+        '    match /file/{fileId} { allow read, write: if false; }',
+        '  }',
+        '}'
+      ].join('\n')
+      assert.equal(mergeFirestoreRules(baseFs, completeCustomFs), completeCustomFs, 'Must NOT inject unused _corge* helpers when no base match blocks are missing')
+
       // 3. mergeStorageRules distinguishes {allPaths=**} from single-segment {file}
       const baseSt = readFileSync(resolve(process.cwd(), 'infra/storage.base.rules'), 'utf8')
       const customSt = [

@@ -156,12 +156,16 @@ export const resolveTrustedRequestHtu = (c: Context<AppEnv>): { htu: string; ori
   const isDev = Boolean(c.env?.isDev)
   const fwdProto = readRequestHeader(c, 'x-forwarded-proto')?.split(',')[0]?.trim().toLowerCase()
   const fwdHost = readRequestHeader(c, 'x-forwarded-host')?.split(',')[0]?.trim().toLowerCase()
-  let effectiveOrigin = rawOrigin
+  const sameHostHttps =
+    fwdProto === 'https' && rawUrl.protocol === 'http:' && !LOCALHOST_ORIGIN_RE.test(rawOrigin)
+      ? new URL(`https://${rawUrl.host}`).origin
+      : undefined
+  let effectiveOrigin = sameHostHttps ?? rawOrigin
   if (fwdHost && /^[a-z0-9.-]+(?::\d{1,5})?$/i.test(fwdHost)) {
     const scheme = fwdProto === 'http' || fwdProto === 'https' ? `${fwdProto}:` : rawUrl.protocol
     try {
       const candidate = new URL(`${scheme}//${fwdHost}`).origin
-      if (isOriginTrustedForHtu(candidate, rawOrigin, isDev)) effectiveOrigin = candidate
+      if (isOriginTrustedForHtu(candidate, rawOrigin, isDev) || candidate === sameHostHttps) effectiveOrigin = candidate
     } catch {}
   }
   const htu = normalizeHtu(`${effectiveOrigin}${rawUrl.pathname}`, CORGE_CONFIG.auth.dpop.htuPathPrefix)
