@@ -13,21 +13,19 @@ import {
   buildMailtrapPayload,
   buildPostmarkPayload,
   buildResendPayload,
-  interpolateEmailTemplate,
-  parseAndVerifyEmailWebhook,
+  getEmailProviderApiKey,
   postMailtrapBatch,
   postMailtrapEmail,
   postPostmarkBatch,
   postPostmarkEmail,
   postResendEmail
-} from '../src/emails/utils'
+} from '../src/emails/providers'
+import { interpolateEmailTemplate } from '../src/emails/utils'
+import { parseAndVerifyEmailWebhook } from '../src/emails/webhooks'
 import { Corge, corge } from '../src/index'
-import {
-  buildPaddleItem,
-  computeUsageDelta,
-  normalizePaymentWebhook,
-  requestPaddleApi
-} from '../src/payments/utils'
+import { buildPaddleItem, requestPaddleApi } from '../src/payments/providers'
+import { computeUsageDelta } from '../src/payments/usage'
+import { normalizePaymentWebhook } from '../src/payments/webhooks'
 
 interface RecordedRequest {
   method: string
@@ -81,10 +79,10 @@ describe('3x3 Multi-Provider Contracts, Webhooks & Runtime Failover (AI · Email
           arr.map((_, i) => ({ MessageID: `pm_batch_${i + 1}`, ErrorCode: 0 }))
         )
       }
-      if (url === '/mailtrap/api/send') {
+      if (url.startsWith('/mailtrap/api/send')) {
         return json(200, { success: true, message_ids: ['mt_msg_001'] })
       }
-      if (url === '/mailtrap/api/batch') {
+      if (url.startsWith('/mailtrap/api/batch')) {
         const parsed = JSON.parse(body) as { requests: unknown[] }
         return json(200, {
           success: true,
@@ -265,6 +263,28 @@ describe('3x3 Multi-Provider Contracts, Webhooks & Runtime Failover (AI · Email
       return next
     }
     ;(client.db as Record<string, any>).list = async () => []
+    const makeDocRef = (col: string, id: string) => ({
+      id,
+      _key: `${col}:${id}`
+    })
+    ;(client.db as Record<string, any>).firestore = () => ({
+      collection: (col: string) => ({
+        doc: (id: string) => makeDocRef(col, id)
+      }),
+      runTransaction: async <T>(fn: (tx: any) => Promise<T>): Promise<T> => {
+        const tx = {
+          get: async (ref: { _key: string }) => {
+            const val = mem.get(ref._key)
+            return { exists: val !== undefined, data: () => (val ? { ...val } : undefined) }
+          },
+          set: (ref: { _key: string }, data: Record<string, any>, opts?: { merge?: boolean }) => {
+            const prev = opts?.merge ? (mem.get(ref._key) ?? {}) : {}
+            mem.set(ref._key, { ...prev, ...data })
+          }
+        }
+        return fn(tx)
+      }
+    })
     return client
   }
 
@@ -308,9 +328,10 @@ describe('3x3 Multi-Provider Contracts, Webhooks & Runtime Failover (AI · Email
     )
 
     // Postmark webhook verification (Basic Auth + soft-bounce ignore vs HardBounce capture)
+    const nowIso = new Date().toISOString()
     const pmBody = JSON.stringify([
-      { RecordType: 'Bounce', Type: 'Transient', Email: 'soft@example.com', MessageID: 'pm_soft' },
-      { RecordType: 'Bounce', Type: 'HardBounce', Email: 'hard@example.com', MessageID: 'pm_hard' }
+      { RecordType: 'Bounce', Type: 'Transient', Email: 'soft@example.com', MessageID: 'pm_soft', BouncedAt: nowIso },
+      { RecordType: 'Bounce', Type: 'HardBounce', Email: 'hard@example.com', MessageID: 'pm_hard', BouncedAt: nowIso }
     ])
     const basicHeader = `Basic ${Buffer.from('postmark:pm_wh_sec', 'utf8').toString('base64')}`
     const pmWh = parseAndVerifyEmailWebhook('postmark', pmBody, { authorization: basicHeader }, 'pm_wh_sec', 300)
@@ -336,7 +357,7 @@ describe('3x3 Multi-Provider Contracts, Webhooks & Runtime Failover (AI · Email
         enforceSuppressionList: false,
         resend: { baseUrl: `${mockUrl}/resend` },
         postmark: { baseUrl: `${mockUrl}/postmark`, messageStream: 'outbound' },
-        mailtrap: { baseUrl: `${mockUrl}/mailtrap`, sandboxBaseUrl: `${mockUrl}/mailtrap` }
+        mailtrap: { baseUrl: `${mockUrl}/mailtrap`, sandboxBaseUrl: `${mockUrl}/mailtrap`, sandboxInboxId: 'sb_inbox_1' }
       }
     })
     corge.internals.registry.registerEmailTemplates(
@@ -350,10 +371,36 @@ describe('3x3 Multi-Provider Contracts, Webhooks & Runtime Failover (AI · Email
       true
     )
     const emailClient = createInMemoryDbCorge({
-      RESEND_API_KEY: 're_live',
-      POSTMARK_API_KEY: 'pm_live',
-      MAILTRAP_API_KEY: 'mt_live'
+      RESEND_SANDBOX_API_KEY: 're_sandbox',
+      POSTMARK_SANDBOX_API_KEY: 'pm_sandbox',
+      MAILTRAP_SANDBOX_API_KEY: 'mt_sandbox'
     })
+
+    // Dev mode MUST NOT fall back to production Resend/Postmark/Mailtrap keys when sandbox keys are unset
+    const isolatedDevClient = createInMemoryDbCorge({
+      RESEND_API_KEY: 're_live_must_not_leak',
+      RESEND_SANDBOX_API_KEY: '',
+      POSTMARK_API_KEY: 'pm_live_must_not_leak',
+      POSTMARK_SANDBOX_API_KEY: '',
+      MAILTRAP_API_KEY: 'mt_live_must_not_leak',
+      MAILTRAP_SANDBOX_API_KEY: ''
+    })
+    assert.equal(getEmailProviderApiKey(isolatedDevClient, 'resend'), '')
+    assert.equal(getEmailProviderApiKey(isolatedDevClient, 'postmark'), '')
+    assert.equal(getEmailProviderApiKey(isolatedDevClient, 'mailtrap'), '')
+    const prodClient = new Corge({
+      env: { ...corge.env, isDev: false, POSTMARK_API_KEY: 'pm_prod_only', MAILTRAP_API_KEY: 'mt_prod_only' },
+      userId: 'usr_test_1',
+      role: 'user'
+    })
+    assert.equal(getEmailProviderApiKey(prodClient, 'postmark'), 'pm_prod_only')
+    assert.equal(getEmailProviderApiKey(prodClient, 'mailtrap'), 'mt_prod_only')
+    const reqsBefore = requests.length
+    await isolatedDevClient.emails.send(
+      { to: 'dev@example.com', subject: 'Isolated', text: 'No prod fallback' },
+      { provider: 'postmark' }
+    )
+    assert.equal(requests.length, reqsBefore)
 
     resendStatus = 503
     postmarkStatus = 503

@@ -1,6 +1,6 @@
 import { getRequestListener } from '@hono/node-server'
 import { defineSecret } from 'firebase-functions/params'
-import { onRequest } from 'firebase-functions/v2/https'
+import { HttpsError, onRequest } from 'firebase-functions/v2/https'
 import { onTaskDispatched } from 'firebase-functions/v2/tasks'
 import type { Hono } from 'hono'
 import { collectCloudDbSecrets, collectCloudPushSecrets } from '../cloud'
@@ -22,10 +22,19 @@ const AI_PROVIDER_SECRETS: Record<AiProvider, readonly string[]> = {
   openai: ['OPENAI_API_KEY']
 }
 
-const EMAIL_PROVIDER_SECRETS: Record<EmailProvider, readonly string[]> = {
-  resend: ['RESEND_API_KEY', 'RESEND_WEBHOOK_SECRET'],
-  postmark: ['POSTMARK_API_KEY', 'POSTMARK_WEBHOOK_SECRET'],
-  mailtrap: ['MAILTRAP_API_KEY', 'MAILTRAP_WEBHOOK_SECRET']
+const EMAIL_PROVIDER_SECRETS: Record<EmailProvider, { prod: readonly string[]; dev: readonly string[] }> = {
+  resend: {
+    prod: ['RESEND_API_KEY', 'RESEND_WEBHOOK_SECRET'],
+    dev: ['RESEND_SANDBOX_API_KEY', 'RESEND_SANDBOX_WEBHOOK_SECRET']
+  },
+  postmark: {
+    prod: ['POSTMARK_API_KEY', 'POSTMARK_WEBHOOK_SECRET'],
+    dev: ['POSTMARK_SANDBOX_API_KEY', 'POSTMARK_SANDBOX_WEBHOOK_SECRET']
+  },
+  mailtrap: {
+    prod: ['MAILTRAP_API_KEY', 'MAILTRAP_WEBHOOK_SECRET'],
+    dev: ['MAILTRAP_SANDBOX_API_KEY', 'MAILTRAP_SANDBOX_WEBHOOK_SECRET']
+  }
 }
 
 const PAYMENT_PROVIDER_SECRETS: Record<PaymentProvider, { prod: readonly string[]; dev: readonly string[] }> = {
@@ -54,7 +63,7 @@ export const collectCloudFunctionSecrets = (isDev: boolean): string[] => {
   const emailSecrets = collectUniqueProviders(
     CORGE_CONFIG.emails.provider,
     CORGE_CONFIG.emails.fallbackProviders
-  ).flatMap((p) => EMAIL_PROVIDER_SECRETS[p])
+  ).flatMap((p) => EMAIL_PROVIDER_SECRETS[p][isDev ? 'dev' : 'prod'])
   const paymentSecrets = CORGE_CONFIG.payments.enabled
     ? collectUniqueProviders(CORGE_CONFIG.payments.provider, CORGE_CONFIG.payments.fallbackProviders).flatMap(
         (p) => PAYMENT_PROVIDER_SECRETS[p][isDev ? 'dev' : 'prod']
@@ -119,11 +128,17 @@ export const createCloudFunctions = (
   })
   const workerBase = {
     invoker: [CORGE_CONFIG.serviceAccount, ...(CORGE_CONFIG.computeAccount ? [CORGE_CONFIG.computeAccount] : [])],
-    retryConfig: { maxAttempts: CORGE_CONFIG.tasks.maxAttempts, minBackoffSeconds: 2, maxBackoffSeconds: 20 },
+    retryConfig: { maxAttempts: Math.max(CORGE_CONFIG.tasks.maxAttempts, 5), minBackoffSeconds: 5, maxBackoffSeconds: 30 },
     rateLimits: { maxConcurrentDispatches: 1000, maxDispatchesPerSecond: 500 }
   }
+  const allowedInvokers = new Set(workerBase.invoker.filter(Boolean))
   const makeWorker = (isDev: boolean) =>
     onTaskDispatched<WorkflowTaskPayload>({ ...buildSharedOpts(isDev), ...CORGE_CONFIG.cloudRun.worker, ...workerBase }, async (req) => {
+      const tokenEmail = (req as { auth?: { token?: { email?: string } } }).auth?.token?.email
+      const isEmulator = process.env.FUNCTIONS_EMULATOR === 'true'
+      if (!isEmulator && allowedInvokers.size > 0 && (!tokenEmail || !allowedInvokers.has(tokenEmail))) {
+        throw new HttpsError('permission-denied', 'Unauthorized Cloud Tasks invoker')
+      }
       try {
         await corge.internals.workflows.execute({ ...req.data, isDev }, workflowRegistry)
       } catch (err) {

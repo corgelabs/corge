@@ -65,24 +65,28 @@ export const registerPlans = (plans?: PlansMap, reset = false): void => {
   if (reset) {
     for (const k of Object.keys(registeredPlans)) delete registeredPlans[k]
   }
-  if (!plans) return
-  const entries = Object.entries(plans)
+  const entries = plans ? Object.entries(plans) : []
   for (const [k, def] of entries) {
     registeredPlans[k] = { ...def, id: def.id ?? k, quota: def.quota ?? {} }
   }
-  if (entries.length > 0) CORGE_CONFIG.payments.enabled = true
+  if (reset || entries.length > 0) {
+    CORGE_CONFIG.payments.enabled =
+      Object.keys(registeredPlans).length > 0 || Object.keys(registeredProducts).length > 0
+  }
 }
 
 export const registerProducts = (products?: ProductsMap, reset = false): void => {
   if (reset) {
     for (const k of Object.keys(registeredProducts)) delete registeredProducts[k]
   }
-  if (!products) return
-  const entries = Object.entries(products)
+  const entries = products ? Object.entries(products) : []
   for (const [k, def] of entries) {
     registeredProducts[k] = { ...def, id: def.id ?? k }
   }
-  if (entries.length > 0) CORGE_CONFIG.payments.enabled = true
+  if (reset || entries.length > 0) {
+    CORGE_CONFIG.payments.enabled =
+      Object.keys(registeredPlans).length > 0 || Object.keys(registeredProducts).length > 0
+  }
 }
 
 export const clearPaymentDefinitions = (): void => {
@@ -234,7 +238,8 @@ export const subscribeResultSchema = z.object({
   planId: z.string(),
   status: z.enum(['active', 'trialing', 'requires_action']),
   provider: paymentProviderSchema,
-  checkoutUrl: z.string().url().optional()
+  checkoutUrl: z.string().url().optional(),
+  clientSecret: z.string().optional()
 })
 export type SubscribeResult = z.infer<typeof subscribeResultSchema>
 
@@ -366,6 +371,7 @@ export interface NormalizedPaymentWebhook {
   subscriptionStatus?: SubscriptionStatus
   planId?: string
   productId?: string
+  quantity?: number
   amount?: number
   currency?: string
   currentPeriodStart?: string

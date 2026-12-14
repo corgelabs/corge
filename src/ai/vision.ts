@@ -1,6 +1,18 @@
 import { generateText, jsonSchema, Output } from 'ai'
 import type { Corge } from '../index'
+import { assertSafePublicUrl, parseBoundedDataUrl } from '../utils'
 import type { AiProvidersEngine } from './providers'
+
+const ALLOWED_VISION_MEDIA_TYPES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+  'image/bmp',
+  'image/tiff',
+  'image/avif',
+  'application/pdf'
+])
 import {
   DEFAULT_EXTRACTION_PROMPT,
   type AiProvider,
@@ -98,9 +110,10 @@ export class AiVisionEngine {
     const modelId = this.#corge.config.ai.vertex.extractionModel
     const { $schema: _$schema, ...cleanSchema } = rawSchema
     const res = await generateText({
-      model: this.#providers.languageModel(modelId, 'vertex'),
+      model: this.#providers.languageModel(modelId, 'vertex', true),
       system: prompt ?? DEFAULT_EXTRACTION_PROMPT,
       prompt: markdown.slice(0, 120_000),
+      maxRetries: 0,
       output: Output.object({ schema: jsonSchema(cleanSchema) }),
       abortSignal: withSignalTimeout(25_000, signal)
     })
@@ -131,8 +144,9 @@ export class AiVisionEngine {
       additionalProperties: false
     }
     const res = await generateText({
-      model: this.#providers.languageModel(modelId, provider),
+      model: this.#providers.languageModel(modelId, provider, true),
       system: opts.prompt ?? DEFAULT_EXTRACTION_PROMPT,
+      maxRetries: 0,
       messages: [
         {
           role: 'user',
@@ -177,7 +191,8 @@ export class AiVisionEngine {
     }
 
     const res = await generateText({
-      model: this.#providers.languageModel(modelId, provider),
+      model: this.#providers.languageModel(modelId, provider, true),
+      maxRetries: 0,
       abortSignal: withSignalTimeout(30_000, opts?.signal),
       messages: [
         {
@@ -199,21 +214,78 @@ export class AiVisionEngine {
     return { markdown: trimmed, annotation: {}, usage }
   }
 
+  #fetchSafeImageBytes = async (
+    rawUrl: string,
+    signal?: AbortSignal
+  ): Promise<{ data: Uint8Array; mediaType: string }> => {
+    const safeUrl = await assertSafePublicUrl(rawUrl)
+    const maxBytes = this.#corge.config.limits.maxFileBytes
+    const res = await fetch(safeUrl.href, {
+      redirect: 'error',
+      signal: withSignalTimeout(15_000, signal)
+    })
+    if (!res.ok) throw httpStatusError(`Image fetch failed (HTTP ${res.status})`, res.status)
+    const mediaType = (res.headers.get('content-type') ?? '').split(';')[0]!.trim().toLowerCase()
+    if (!ALLOWED_VISION_MEDIA_TYPES.has(mediaType)) {
+      await res.body?.cancel().catch(() => {})
+      throw httpStatusError(`Unsupported remote media type: ${mediaType || 'unknown'}`, 415)
+    }
+    const contentLength = Number(res.headers.get('content-length') ?? 0)
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+      await res.body?.cancel().catch(() => {})
+      throw httpStatusError(`Remote image exceeds maxFileBytes (${maxBytes})`, 413)
+    }
+    const reader = res.body?.getReader()
+    const chunks: Uint8Array[] = []
+    let total = 0
+    if (reader) {
+      try {
+        while (true) {
+          const { done, value } = await reader.read()
+          if (done) break
+          total += value.byteLength
+          if (total > maxBytes) throw httpStatusError(`Remote image exceeds maxFileBytes (${maxBytes})`, 413)
+          chunks.push(value)
+        }
+      } finally {
+        await reader.cancel().catch(() => {})
+      }
+    }
+    if (total === 0) throw httpStatusError('Remote image response body is empty', 400)
+    const data = new Uint8Array(total)
+    let offset = 0
+    for (const chunk of chunks) {
+      data.set(chunk, offset)
+      offset += chunk.byteLength
+    }
+    return { data, mediaType }
+  }
+
   describeImage = async (documentUrl: string, signal?: AbortSignal): Promise<string> => {
     await this.#corge.internals.payments.enforceAiQuota()
     await this.#corge.internals.resilience.acquireLimit('ai')
-    const match = /^data:([^;,]+);base64,(.+)$/.exec(documentUrl)
-    const mediaType = match?.[1] ?? 'image/jpeg'
-    const base64 = match?.[2] ?? documentUrl
-    const model = this.#providers.languageModel('default')
+    let mediaType: string
+    let fileData: string | Uint8Array
+    if (documentUrl.startsWith('data:')) {
+      const parsed = parseBoundedDataUrl(documentUrl, this.#corge.config.limits.maxFileBytes)
+      if (!parsed) throw httpStatusError('Invalid base64 data URL format', 400)
+      mediaType = parsed.mediaType
+      fileData = parsed.base64
+    } else {
+      const fetched = await this.#fetchSafeImageBytes(documentUrl, signal)
+      mediaType = fetched.mediaType
+      fileData = fetched.data
+    }
+    const model = this.#providers.languageModel('default', undefined, true)
     const res = await generateText({
       model,
+      maxRetries: 0,
       abortSignal: withSignalTimeout(25_000, signal),
       messages: [
         {
           role: 'user',
           content: [
-            { type: 'file', data: base64, mediaType },
+            { type: 'file', data: fileData, mediaType },
             { type: 'text', text: 'Describe or transcribe what is shown in this document/image concisely in markdown.' }
           ]
         }
@@ -226,6 +298,40 @@ export class AiVisionEngine {
     return trimmed
   }
 
+  #callDocAiProcess = async (
+    mimeType: string,
+    base64: string,
+    signal?: AbortSignal
+  ): Promise<{ markdown: string; pagesProcessed: number }> => {
+    await this.#corge.internals.resilience.acquireLimit('docai')
+    const [processorUrl, token] = await Promise.all([
+      this.#resolveDocAiProcessorUrl(),
+      this.#corge.internals.registry.getGcpAccessToken()
+    ])
+    const res = await fetch(`${processorUrl}:process`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+        'x-goog-user-project': this.#corge.config.gcpProject
+      },
+      body: JSON.stringify({
+        skipHumanReview: true,
+        imagelessMode: true,
+        rawDocument: { mimeType, content: base64 },
+        ...(mimeType === 'application/pdf' ? { processOptions: { fromStart: 30 } } : {})
+      }),
+      signal: withSignalTimeout(25_000, signal)
+    })
+    if (!res.ok) {
+      throw httpStatusError(`Document AI OCR HTTP ${res.status}: ${(await res.text()).slice(0, 400)}`, res.status)
+    }
+    const docRes = (await res.json()) as DocAiProcessResponse
+    const pagesProcessed = docRes.document?.pages?.length || 1
+    if (pagesProcessed > 1) await this.#corge.internals.resilience.chargeLimit('docai', pagesProcessed - 1)
+    return { markdown: formatDocAiPages(docRes), pagesProcessed }
+  }
+
   #vertexDocAiVision = async (
     mimeType: string,
     base64: string,
@@ -234,75 +340,51 @@ export class AiVisionEngine {
   ): Promise<VisionResult> => {
     const hasSchema = Boolean(opts?.schema)
     const allowFallback = opts?.fallbackVision !== false
+    let docAiResult: { markdown: string; pagesProcessed: number } | undefined
+    let fellBackToMultimodal: VisionResult | undefined
 
-    return this.#corge.internals.resilience.circuitBreaker(
+    await this.#corge.internals.resilience.circuitBreaker(
       'docai',
       async () => {
-        await this.#corge.internals.resilience.acquireLimit('docai')
-        const [processorUrl, token] = await Promise.all([
-          this.#resolveDocAiProcessorUrl(),
-          this.#corge.internals.registry.getGcpAccessToken()
-        ])
-        const res = await fetch(`${processorUrl}:process`, {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${token}`,
-            'Content-Type': 'application/json',
-            'x-goog-user-project': this.#corge.config.gcpProject
-          },
-          body: JSON.stringify({
-            skipHumanReview: true,
-            imagelessMode: true,
-            rawDocument: { mimeType, content: base64 },
-            ...(mimeType === 'application/pdf' ? { processOptions: { fromStart: 30 } } : {})
-          }),
-          signal: withSignalTimeout(25_000, opts?.signal)
-        })
-        if (!res.ok) {
-          throw httpStatusError(`Document AI OCR HTTP ${res.status}: ${(await res.text()).slice(0, 400)}`, res.status)
-        }
-        const docRes = (await res.json()) as DocAiProcessResponse
-        const pagesProcessed = docRes.document?.pages?.length || 1
-        if (pagesProcessed > 1) {
-          await this.#corge.internals.resilience.chargeLimit('docai', pagesProcessed - 1)
-        }
-
-        let markdown = formatDocAiPages(docRes)
-        if (!markdown && (opts?.fallbackVision ?? !hasSchema)) {
-          markdown = await this.describeImage(documentUrl, opts?.signal)
-        }
-
-        let annotation: Record<string, unknown> = {}
-        const ocrUsage = normalizeUsage('documentai-ocr', null, pagesProcessed)
-        await this.#providers.trackUsage(ocrUsage, 'vision')
-
-        let combinedUsage: AiUsageSummary = ocrUsage
-        if (opts?.schema && markdown) {
-          const ext = await this.#extractAnnotationFromMarkdown(markdown, opts.schema, opts.prompt, opts?.signal)
-          annotation = ext.annotation
-          combinedUsage = {
-            model: ocrUsage.model,
-            inputTokens: ocrUsage.inputTokens + ext.usage.inputTokens,
-            outputTokens: ocrUsage.outputTokens + ext.usage.outputTokens,
-            totalTokens: ocrUsage.totalTokens + ext.usage.totalTokens,
-            ...(ocrUsage.pages !== undefined ? { pages: ocrUsage.pages } : {})
-          }
-        }
-
-        return { markdown, annotation, usage: combinedUsage }
+        docAiResult = await this.#callDocAiProcess(mimeType, base64, opts?.signal)
       },
-      allowFallback ? () => this.#multimodalVisionPass('vertex', mimeType, base64, opts) : undefined,
+      allowFallback
+        ? async () => {
+            fellBackToMultimodal = await this.#multimodalVisionPass('vertex', mimeType, base64, opts)
+          }
+        : undefined,
       { isDev: this.#corge.env.isDev }
     )
+    if (fellBackToMultimodal) return fellBackToMultimodal
+
+    let markdown = docAiResult?.markdown ?? ''
+    const pagesProcessed = docAiResult?.pagesProcessed ?? 1
+    if (!markdown && (opts?.fallbackVision ?? !hasSchema)) {
+      markdown = await this.describeImage(documentUrl, opts?.signal)
+    }
+    const ocrUsage = normalizeUsage('documentai-ocr', null, pagesProcessed)
+    await this.#providers.trackUsage(ocrUsage, 'vision')
+
+    let annotation: Record<string, unknown> = {}
+    let combinedUsage: AiUsageSummary = ocrUsage
+    if (opts?.schema && markdown) {
+      const ext = await this.#extractAnnotationFromMarkdown(markdown, opts.schema, opts.prompt, opts?.signal)
+      annotation = ext.annotation
+      combinedUsage = {
+        model: ocrUsage.model,
+        inputTokens: ocrUsage.inputTokens + ext.usage.inputTokens,
+        outputTokens: ocrUsage.outputTokens + ext.usage.outputTokens,
+        totalTokens: ocrUsage.totalTokens + ext.usage.totalTokens,
+        ...(ocrUsage.pages !== undefined ? { pages: ocrUsage.pages } : {})
+      }
+    }
+    return { markdown, annotation, usage: combinedUsage }
   }
 
   vision = async (documentUrl: string, opts?: VisionOptions): Promise<VisionResult> => {
-    const match = /^data:([^;,]+);base64,(.+)$/.exec(documentUrl)
-    if (!match?.[1] || !match[2]) {
-      throw httpStatusError('Invalid base64 data URL format for vision OCR', 400)
-    }
-    const mimeType = match[1]
-    const base64 = match[2]
+    const parsed = parseBoundedDataUrl(documentUrl, this.#corge.config.limits.maxFileBytes)
+    if (!parsed) throw httpStatusError('Invalid base64 data URL format for vision OCR', 400)
+    const { mediaType: mimeType, base64 } = parsed
     await this.#corge.internals.payments.enforceAiQuota()
 
     return this.#providers.runWithFailover(opts?.provider, (provider) =>

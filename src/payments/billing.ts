@@ -1,11 +1,12 @@
 import type { EntryId, SelectModel } from '../db'
 import type { Corge } from '../index'
+import { resolveEnvScopedKey } from '../utils'
 import {
   buildDodoCartOrCustom,
   buildPaddleItem,
   buildStripeLineItem,
   idempotencyPaymentKey,
-  resolveEnvScopedValue,
+  isPaymentFailoverEligible,
   type PaymentProviderClient
 } from './providers'
 import {
@@ -26,7 +27,7 @@ import {
   type ResolvedPurchaseItem
 } from './schema'
 import type { PaymentsSubscriptionsEngine } from './subscriptions'
-import { resolveAllowedPaymentUrl, resolvePurchaseItem } from './utils'
+import { appendQueryParam, resolveAllowedPaymentUrl, resolvePurchaseItem } from './utils'
 
 export class PaymentsBillingEngine {
   readonly #corge: Corge
@@ -57,13 +58,13 @@ export class PaymentsBillingEngine {
     const cfgUrls = this.#corge.config.payments.urls
     const successUrl = resolveAllowedPaymentUrl(this.#corge, parsed.successUrl, cfgUrls.successUrl, 'https://localhost/success')
     const cancelUrl = resolveAllowedPaymentUrl(this.#corge, parsed.cancelUrl, cfgUrls.cancelUrl, 'https://localhost/cancel')
-    const idemKey = idempotencyPaymentKey('chk', parsed.idempotencyKey)
+    const idemKey = idempotencyPaymentKey('chk', parsed.idempotencyKey, userId)
 
     return this.#providers.runWithFailover(opts?.provider, async (provider) => {
       const { providerCustomerId } = await this.#subs.ensureCustomer(userId, provider)
       if (this.#providers.getCreds(provider).isSyntheticDev) {
         const checkoutId = `chk_dev_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`
-        return { checkoutId, url: `${successUrl}?session_id=${checkoutId}`, provider }
+        return { checkoutId, url: appendQueryParam(successUrl, 'session_id', checkoutId), provider }
       }
       if (provider === 'stripe') {
         const res = await this.#providers.stripeCall(
@@ -75,13 +76,16 @@ export class PaymentsBillingEngine {
             success_url: successUrl,
             cancel_url: cancelUrl,
             line_items: [buildStripeLineItem(item)],
-            metadata: item.metadata
+            metadata: item.metadata,
+            ...(item.kind === 'plan'
+              ? { subscription_data: { metadata: item.metadata } }
+              : { payment_intent_data: { metadata: item.metadata } })
           },
           idemKey
         )
         return {
           checkoutId: String(res.id ?? `cs_${Date.now()}`),
-          url: String(res.url ?? `${successUrl}?session_id=${res.id}`),
+          url: String(res.url ?? appendQueryParam(successUrl, 'session_id', String(res.id ?? ''))),
           provider: 'stripe',
           ...(typeof res.expires_at === 'number' ? { expiresAt: new Date(res.expires_at * 1000).toISOString() } : {})
         }
@@ -96,13 +100,71 @@ export class PaymentsBillingEngine {
         const checkoutId = String(res.checkout_id ?? res.session_id ?? res.id ?? `chk_${Date.now()}`)
         return {
           checkoutId,
-          url: String(res.checkout_url ?? res.payment_link ?? res.url ?? `${successUrl}?session_id=${checkoutId}`),
+          url: String(res.checkout_url ?? res.payment_link ?? res.url ?? appendQueryParam(successUrl, 'session_id', checkoutId)),
           provider: 'dodo'
         }
       }
       const { txnId, url } = await this.#providers.createPaddleCheckoutTransaction(providerCustomerId, item, successUrl, idemKey)
       return { checkoutId: txnId, url, provider: 'paddle' }
     })
+  }
+
+  #createProviderPaymentLink = async (
+    provider: PaymentProvider,
+    providerCustomerId: string,
+    item: ResolvedPurchaseItem,
+    returnUrl: string,
+    idemKey?: string
+  ): Promise<PaymentLinkResult> => {
+    if (this.#providers.getCreds(provider).isSyntheticDev) {
+      const paymentLinkId = `pl_dev_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`
+      return { paymentLinkId, url: appendQueryParam(returnUrl, 'payment_link', paymentLinkId), provider }
+    }
+    if (provider === 'stripe') {
+      if (!item.stripePriceId) {
+        return this.#corge.errors.httpError(
+          400, 'Stripe payment links require a configured providers.stripe.priceId on the catalog item', 'STRIPE_PRICE_REQUIRED'
+        )
+      }
+      const { userId: _creatorUid, ...reusableMeta } = item.metadata
+      const res = await this.#providers.stripeCall(
+        'POST', '/payment_links',
+        {
+          line_items: [{ price: item.stripePriceId, quantity: item.quantity }],
+          after_completion: { type: 'redirect', redirect: { url: returnUrl } },
+          metadata: reusableMeta,
+          ...(item.kind === 'plan' ? { subscription_data: { metadata: reusableMeta } } : { payment_intent_data: { metadata: reusableMeta } })
+        },
+        idemKey
+      )
+      return {
+        paymentLinkId: String(res.id ?? `plink_${Date.now()}`),
+        url: String(res.url ?? appendQueryParam(returnUrl, 'payment_link', String(res.id ?? ''))),
+        provider: 'stripe'
+      }
+    }
+    if (provider === 'dodo') {
+      const res =
+        item.kind === 'plan'
+          ? await this.#providers.dodoCall(
+              'POST', '/subscriptions',
+              { payment_link: true, customer: { customer_id: providerCustomerId }, product_id: item.dodoProductId ?? item.id, quantity: item.quantity, return_url: returnUrl, metadata: item.metadata },
+              idemKey
+            )
+          : await this.#providers.dodoCall(
+              'POST', '/payments',
+              { payment_link: true, customer: { customer_id: providerCustomerId }, return_url: returnUrl, ...buildDodoCartOrCustom(item), metadata: item.metadata },
+              idemKey
+            )
+      const paymentLinkId = String(res.subscription_id ?? res.payment_id ?? res.id ?? `plink_${Date.now()}`)
+      return {
+        paymentLinkId,
+        url: String(res.payment_link ?? res.url ?? appendQueryParam(returnUrl, 'payment_link', paymentLinkId)),
+        provider: 'dodo'
+      }
+    }
+    const { txnId, url } = await this.#providers.createPaddleCheckoutTransaction(providerCustomerId, item, returnUrl, idemKey)
+    return { paymentLinkId: txnId, url, provider: 'paddle' }
   }
 
   createPaymentLink = async (rawInput: CreatePaymentLinkInput, opts?: PaymentCallOptions): Promise<PaymentLinkResult> => {
@@ -112,53 +174,10 @@ export class PaymentsBillingEngine {
     const returnUrl = resolveAllowedPaymentUrl(
       this.#corge, parsed.returnUrl, this.#corge.config.payments.urls.returnUrl, 'https://localhost/billing'
     )
-    const idemKey = idempotencyPaymentKey('pl', parsed.idempotencyKey)
-
+    const idemKey = idempotencyPaymentKey('pl', parsed.idempotencyKey, userId)
     return this.#providers.runWithFailover(opts?.provider, async (provider) => {
       const { providerCustomerId } = await this.#subs.ensureCustomer(userId, provider)
-      if (this.#providers.getCreds(provider).isSyntheticDev) {
-        const paymentLinkId = `pl_dev_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`
-        return { paymentLinkId, url: `${returnUrl}?payment_link=${paymentLinkId}`, provider }
-      }
-      if (provider === 'stripe') {
-        const res = await this.#providers.stripeCall(
-          'POST',
-          '/payment_links',
-          {
-            line_items: [buildStripeLineItem(item)],
-            after_completion: { type: 'redirect', redirect: { url: returnUrl } },
-            metadata: item.metadata
-          },
-          idemKey
-        )
-        return {
-          paymentLinkId: String(res.id ?? `plink_${Date.now()}`),
-          url: String(res.url ?? `${returnUrl}?payment_link=${res.id}`),
-          provider: 'stripe'
-        }
-      }
-      if (provider === 'dodo') {
-        const res = await this.#providers.dodoCall(
-          'POST',
-          '/payments',
-          {
-            payment_link: true,
-            customer: { customer_id: providerCustomerId },
-            return_url: returnUrl,
-            ...buildDodoCartOrCustom(item),
-            metadata: item.metadata
-          },
-          idemKey
-        )
-        const paymentLinkId = String(res.payment_id ?? res.id ?? `plink_${Date.now()}`)
-        return {
-          paymentLinkId,
-          url: String(res.payment_link ?? res.url ?? `${returnUrl}?payment_link=${paymentLinkId}`),
-          provider: 'dodo'
-        }
-      }
-      const { txnId, url } = await this.#providers.createPaddleCheckoutTransaction(providerCustomerId, item, returnUrl, idemKey)
-      return { paymentLinkId: txnId, url, provider: 'paddle' }
+      return this.#createProviderPaymentLink(provider, providerCustomerId, item, returnUrl, idemKey)
     })
   }
 
@@ -171,8 +190,8 @@ export class PaymentsBillingEngine {
     idemKey?: string
   ): Promise<InvoiceResult> => {
     const pCfg = this.#corge.config.payments.paddle
-    const configuredCheckoutUrl = resolveEnvScopedValue(pCfg.checkoutUrl, Boolean(this.#corge.env.isDev))
-    const created = await this.#providers.paddleCall(
+    const configuredCheckoutUrl = resolveEnvScopedKey(pCfg.checkoutUrl, Boolean(this.#corge.env.isDev))
+    const created = await this.#providers.paddleCall<{ id?: string; checkout?: { url?: string } }>(
       'POST',
       '/transactions',
       {
@@ -200,94 +219,102 @@ export class PaymentsBillingEngine {
     }
   }
 
+  #createStripeInvoice = async (
+    providerCustomerId: string, item: ResolvedPurchaseItem, totalAmount: number, daysUntilDue: number, idemKey?: string
+  ): Promise<InvoiceResult> => {
+    let draftInvoiceId: string | undefined
+    try {
+      const draft = await this.#providers.stripeCall(
+        'POST', '/invoices',
+        {
+          customer: providerCustomerId, collection_method: 'send_invoice', days_until_due: daysUntilDue,
+          pending_invoice_items_behavior: 'exclude', metadata: item.metadata
+        },
+        idemKey
+      )
+      const invId = String(draft.id ?? `in_${Date.now()}`)
+      if (typeof draft.id === 'string') draftInvoiceId = draft.id
+      await this.#providers.stripeCall(
+        'POST', '/invoiceitems',
+        { customer: providerCustomerId, invoice: invId, amount: totalAmount, currency: item.currency, description: item.name },
+        idemKey ? `${idemKey}:item` : undefined
+      )
+      const finalized = await this.#providers.stripeCall(
+        'POST', `/invoices/${invId}/finalize`, undefined, idemKey ? `${idemKey}:finalize` : undefined
+      )
+      return {
+        invoiceId: invId, status: 'open', amount: totalAmount, currency: item.currency,
+        hostedInvoiceUrl: String(finalized.hosted_invoice_url ?? `https://invoice.stripe.com/i/${invId}`),
+        ...(finalized.invoice_pdf ? { pdfUrl: String(finalized.invoice_pdf) } : {}), provider: 'stripe'
+      }
+    } catch (err) {
+      if (draftInvoiceId && !isPaymentFailoverEligible(err)) {
+        await this.#providers.stripeCall('DELETE', `/invoices/${draftInvoiceId}`).catch(() =>
+          this.#providers.stripeCall('POST', `/invoices/${draftInvoiceId}/void`).catch(() => {})
+        )
+      }
+      throw err
+    }
+  }
+
   createInvoice = async (rawInput: CreateInvoiceInput, opts?: PaymentCallOptions): Promise<InvoiceResult> => {
     const parsed = createInvoiceInput.parse(rawInput)
     const userId = opts?.userId ?? this.#corge.userId
     const item = this.#resolveItem(parsed, userId)
     const totalAmount = item.amount * item.quantity
-    const idemKey = idempotencyPaymentKey('inv', parsed.idempotencyKey)
+    const idemKey = idempotencyPaymentKey('inv', parsed.idempotencyKey, userId)
     const returnUrl = resolveAllowedPaymentUrl(
       this.#corge, undefined, this.#corge.config.payments.urls.returnUrl, 'https://localhost/billing'
     )
 
-    return this.#providers.runWithFailover(opts?.provider, async (provider) => {
-      const { providerCustomerId } = await this.#subs.ensureCustomer(userId, provider)
-      if (this.#providers.getCreds(provider).isSyntheticDev) {
-        const invoiceId = `inv_dev_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`
-        return {
-          invoiceId, status: 'open', amount: totalAmount, currency: item.currency,
-          hostedInvoiceUrl: `https://localhost/invoices/${invoiceId}`,
-          pdfUrl: `https://localhost/invoices/${invoiceId}.pdf`, provider
+    return this.#providers.runWithFailover(
+      opts?.provider,
+      async (provider) => {
+        const { providerCustomerId } = await this.#subs.ensureCustomer(userId, provider)
+        if (this.#providers.getCreds(provider).isSyntheticDev) {
+          const invoiceId = `inv_dev_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`
+          return {
+            invoiceId, status: 'open', amount: totalAmount, currency: item.currency,
+            hostedInvoiceUrl: `https://localhost/invoices/${invoiceId}`,
+            pdfUrl: `https://localhost/invoices/${invoiceId}.pdf`, provider
+          }
         }
-      }
-      if (provider === 'stripe') {
-        await this.#providers.stripeCall('POST', '/invoiceitems', {
-          customer: providerCustomerId, amount: totalAmount, currency: item.currency, description: item.name
-        })
-        const draft = await this.#providers.stripeCall(
-          'POST',
-          '/invoices',
-          { customer: providerCustomerId, collection_method: 'send_invoice', days_until_due: parsed.daysUntilDue, metadata: item.metadata },
-          idemKey
-        )
-        const invId = String(draft.id ?? `in_${Date.now()}`)
-        const finalized = await this.#providers.stripeCall('POST', `/invoices/${invId}/finalize`)
-        return {
-          invoiceId: invId, status: 'open', amount: totalAmount, currency: item.currency,
-          hostedInvoiceUrl: String(finalized.hosted_invoice_url ?? `https://invoice.stripe.com/i/${invId}`),
-          ...(finalized.invoice_pdf ? { pdfUrl: String(finalized.invoice_pdf) } : {}), provider: 'stripe'
+        if (provider === 'stripe') {
+          return this.#createStripeInvoice(providerCustomerId, item, totalAmount, parsed.daysUntilDue, idemKey)
         }
-      }
-      if (provider === 'dodo') {
-        const { baseUrl } = this.#providers.getCreds('dodo')
-        const res = await this.#providers.dodoCall(
-          'POST',
-          '/payments',
-          {
-            payment_link: true, generate_invoice: true, customer: { customer_id: providerCustomerId },
-            billing: { amount: totalAmount, currency: item.currency, name: item.name, ...(item.description ? { description: item.description } : {}) },
-            metadata: item.metadata
-          },
-          idemKey
-        )
-        const invoiceId = String(res.payment_id ?? res.invoice_id ?? res.id ?? `inv_${Date.now()}`)
-        return {
-          invoiceId, status: 'open', amount: totalAmount, currency: item.currency,
-          hostedInvoiceUrl: String(res.payment_link ?? res.hosted_invoice_url ?? `${baseUrl}/invoices/${invoiceId}`),
-          pdfUrl: String(res.pdf_url ?? `${baseUrl.replace(/\/+$/, '')}/invoices/payments/${invoiceId}`),
-          provider: 'dodo'
+        if (provider === 'dodo') {
+          const { baseUrl } = this.#providers.getCreds('dodo')
+          const res = await this.#providers.dodoCall(
+            'POST',
+            '/payments',
+            {
+              payment_link: true, generate_invoice: true, customer: { customer_id: providerCustomerId },
+              ...buildDodoCartOrCustom(item),
+              metadata: item.metadata
+            },
+            idemKey
+          )
+          const invoiceId = String(res.payment_id ?? res.invoice_id ?? res.id ?? `inv_${Date.now()}`)
+          return {
+            invoiceId, status: 'open', amount: totalAmount, currency: item.currency,
+            hostedInvoiceUrl: String(res.payment_link ?? res.hosted_invoice_url ?? `${baseUrl}/invoices/${invoiceId}`),
+            pdfUrl: String(res.pdf_url ?? `${baseUrl.replace(/\/+$/, '')}/invoices/payments/${invoiceId}`),
+            provider: 'dodo'
+          }
         }
-      }
-      return this.#createPaddleInvoice(providerCustomerId, item, totalAmount, parsed.daysUntilDue, returnUrl, idemKey)
-    })
+        return this.#createPaddleInvoice(providerCustomerId, item, totalAmount, parsed.daysUntilDue, returnUrl, idemKey)
+      },
+      { allowAmbiguousTimeout: false }
+    )
   }
 
   #chargePaddle = async (
-    userId: EntryId,
-    custDoc: SelectModel<'payment_customer'>,
     providerCustomerId: string,
     item: ResolvedPurchaseItem,
     totalAmount: number,
     returnUrl: string,
     idemKey?: string
   ): Promise<ChargeResult> => {
-    const pCfg = this.#corge.config.payments.paddle
-    if (
-      custDoc.activeProvider === 'paddle' &&
-      custDoc.subscriptionId &&
-      !custDoc.subscriptionId.startsWith('sub_dev_') &&
-      (custDoc.subscriptionStatus === 'active' || custDoc.subscriptionStatus === 'trialing')
-    ) {
-      const charged = await this.#providers.paddleCall(
-        'POST',
-        `/subscriptions/${custDoc.subscriptionId}/charge`,
-        { effective_from: 'immediately', items: [buildPaddleItem({ ...item, kind: 'product' }, pCfg.taxCategory)] },
-        idemKey
-      )
-      const chargeId = String(charged.id ?? `chg_${Date.now()}`)
-      if (item.kind === 'product') await this.#subs.applyProductGrants(userId, item.id, chargeId)
-      return { chargeId, status: 'succeeded', amount: totalAmount, currency: item.currency, provider: 'paddle' }
-    }
     const { txnId, url } = await this.#providers.createPaddleCheckoutTransaction(providerCustomerId, item, returnUrl, idemKey)
     return { chargeId: txnId, status: 'requires_action', amount: totalAmount, currency: item.currency, provider: 'paddle', checkoutUrl: url }
   }
@@ -297,7 +324,7 @@ export class PaymentsBillingEngine {
     const userId = opts?.userId ?? this.#corge.userId
     const item = this.#resolveItem(parsed, userId)
     const totalAmount = item.amount * item.quantity
-    const idemKey = idempotencyPaymentKey('chg', parsed.idempotencyKey)
+    const idemKey = idempotencyPaymentKey('chg', parsed.idempotencyKey, userId)
     const returnUrl = resolveAllowedPaymentUrl(
       this.#corge, undefined, this.#corge.config.payments.urls.returnUrl, 'https://localhost/billing'
     )
@@ -306,55 +333,59 @@ export class PaymentsBillingEngine {
     const pinnedOverride: PaymentProvider | undefined =
       opts?.provider ?? (parsed.paymentMethodId && existingCust?.activeProvider ? existingCust.activeProvider : undefined)
 
-    return this.#providers.runWithFailover(pinnedOverride, async (provider) => {
-      const { doc: custDoc, providerCustomerId } = await this.#subs.ensureCustomer(userId, provider)
-      if (this.#providers.getCreds(provider).isSyntheticDev) {
-        const chargeId = idemKey ? `chg_dev_${idemKey.slice(4, 20)}` : `chg_dev_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`
-        if (item.kind === 'product') await this.#subs.applyProductGrants(userId, item.id, chargeId)
-        return { chargeId, status: 'succeeded', amount: totalAmount, currency: item.currency, provider }
-      }
-      if (provider === 'stripe') {
-        const res = await this.#providers.stripeCall(
-          'POST',
-          '/payment_intents',
-          {
-            customer: providerCustomerId, amount: totalAmount, currency: item.currency, description: item.name,
-            ...(parsed.paymentMethodId ? { payment_method: parsed.paymentMethodId, confirm: true, off_session: true } : {}),
-            metadata: item.metadata
-          },
-          idemKey
-        )
-        const chargeId = String(res.id ?? `pi_${Date.now()}`)
-        const status = res.status === 'succeeded' ? 'succeeded' : res.status === 'canceled' ? 'failed' : 'requires_action'
-        if (status === 'succeeded' && item.kind === 'product') await this.#subs.applyProductGrants(userId, item.id, chargeId)
-        return {
-          chargeId, status, amount: totalAmount, currency: item.currency, provider: 'stripe',
-          ...(res.next_action?.redirect_to_url?.url ? { checkoutUrl: String(res.next_action.redirect_to_url.url) } : {}),
-          ...(res.client_secret ? { clientSecret: String(res.client_secret) } : {})
+    return this.#providers.runWithFailover(
+      pinnedOverride,
+      async (provider) => {
+        const { providerCustomerId } = await this.#subs.ensureCustomer(userId, provider)
+        if (this.#providers.getCreds(provider).isSyntheticDev) {
+          const chargeId = idemKey ? `chg_dev_${idemKey.slice(4, 20)}` : `chg_dev_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`
+          if (item.kind === 'product') await this.#subs.applyProductGrants(userId, item.id, chargeId, item.quantity)
+          return { chargeId, status: 'succeeded', amount: totalAmount, currency: item.currency, provider }
         }
-      }
-      if (provider === 'dodo') {
-        const res = await this.#providers.dodoCall(
-          'POST',
-          '/payments',
-          {
-            customer: { customer_id: providerCustomerId },
-            payment_link: !parsed.paymentMethodId,
-            ...(parsed.paymentMethodId ? { payment_method_id: parsed.paymentMethodId } : {}),
-            ...buildDodoCartOrCustom(item),
-            metadata: item.metadata
-          },
-          idemKey
-        )
-        const chargeId = String(res.payment_id ?? res.id ?? `pay_${Date.now()}`)
-        const status = res.status === 'succeeded' ? 'succeeded' : res.status === 'failed' ? 'failed' : 'requires_action'
-        if (status === 'succeeded' && item.kind === 'product') await this.#subs.applyProductGrants(userId, item.id, chargeId)
-        return {
-          chargeId, status, amount: totalAmount, currency: item.currency, provider: 'dodo',
-          ...(res.payment_link ? { checkoutUrl: String(res.payment_link) } : {})
+        if (provider === 'stripe') {
+          const res = await this.#providers.stripeCall<{
+            id?: string; status?: string; next_action?: { redirect_to_url?: { url?: string } }; client_secret?: string
+          }>(
+            'POST', '/payment_intents',
+            {
+              customer: providerCustomerId, amount: totalAmount, currency: item.currency, description: item.name,
+              ...(parsed.paymentMethodId ? { payment_method: parsed.paymentMethodId, confirm: true, off_session: true } : {}),
+              metadata: item.metadata
+            },
+            idemKey
+          )
+          const chargeId = String(res.id ?? `pi_${Date.now()}`)
+          const status = res.status === 'succeeded' ? 'succeeded' : res.status === 'canceled' ? 'failed' : 'requires_action'
+          if (status === 'succeeded' && item.kind === 'product') await this.#subs.applyProductGrants(userId, item.id, chargeId, item.quantity)
+          return {
+            chargeId, status, amount: totalAmount, currency: item.currency, provider: 'stripe',
+            ...(res.next_action?.redirect_to_url?.url ? { checkoutUrl: String(res.next_action.redirect_to_url.url) } : {}),
+            ...(res.client_secret ? { clientSecret: String(res.client_secret) } : {})
+          }
         }
-      }
-      return this.#chargePaddle(userId, custDoc, providerCustomerId, item, totalAmount, returnUrl, idemKey)
-    })
+        if (provider === 'dodo') {
+          const res = await this.#providers.dodoCall(
+            'POST', '/payments',
+            {
+              customer: { customer_id: providerCustomerId },
+              payment_link: !parsed.paymentMethodId,
+              ...(parsed.paymentMethodId ? { payment_method_id: parsed.paymentMethodId } : {}),
+              ...buildDodoCartOrCustom(item),
+              metadata: item.metadata
+            },
+            idemKey
+          )
+          const chargeId = String(res.payment_id ?? res.id ?? `pay_${Date.now()}`)
+          const status = res.status === 'succeeded' ? 'succeeded' : res.status === 'failed' ? 'failed' : 'requires_action'
+          if (status === 'succeeded' && item.kind === 'product') await this.#subs.applyProductGrants(userId, item.id, chargeId, item.quantity)
+          return {
+            chargeId, status, amount: totalAmount, currency: item.currency, provider: 'dodo',
+            ...(res.payment_link ? { checkoutUrl: String(res.payment_link) } : {})
+          }
+        }
+        return this.#chargePaddle(providerCustomerId, item, totalAmount, returnUrl, idemKey)
+      },
+      { allowAmbiguousTimeout: false }
+    )
   }
 }

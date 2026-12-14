@@ -337,3 +337,28 @@ export const normalizeUsage = (
     ...(pages !== undefined ? { pages } : {})
   }
 }
+
+export const estimatePromptTokens = (prompt: unknown): number => {
+  if (typeof prompt === 'string') return prompt.length > 0 ? Math.max(1, Math.ceil(prompt.length / 4)) : 0
+  if (!Array.isArray(prompt)) return 0
+  let chars = 0
+  for (const msg of prompt) {
+    if (!msg || typeof msg !== 'object') continue
+    const content = (msg as { content?: unknown }).content
+    if (typeof content === 'string') {
+      chars += content.length
+    } else if (Array.isArray(content)) {
+      for (const part of content) {
+        if (!part || typeof part !== 'object') continue
+        const rec = part as Record<string, unknown>
+        if (typeof rec.text === 'string') chars += rec.text.length
+        else if (typeof rec.value === 'string') chars += rec.value.length
+        else if (rec.type === 'file' || rec.type === 'image') chars += 1_024
+        else if (rec.input !== undefined || rec.output !== undefined || rec.result !== undefined) {
+          try { chars += JSON.stringify(rec.input ?? rec.output ?? rec.result).length } catch {}
+        }
+      }
+    }
+  }
+  return chars > 0 ? Math.max(1, Math.ceil(chars / 4)) : 0
+}

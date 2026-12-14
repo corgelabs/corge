@@ -84,7 +84,9 @@ export const defineCollection = <S extends z.ZodObject<any>>(def: CollectionDefi
     ...def,
     userRelation: {
       type: relType,
-      userField: relType === '1:1' ? 'id' : 'userId',
+      ...(relType === '1:1' || relType === '1:N' || relType === 'N:1'
+        ? { userField: relType === '1:1' ? 'id' : 'userId' }
+        : {}),
       ...def.userRelation
     },
     schema: mergedSchema
@@ -244,8 +246,8 @@ export const corgeCollections = defineCollections({
       subscriptionStatus: z
         .enum(['none', 'active', 'trialing', 'past_due', 'on_hold', 'cancelled', 'expired'])
         .default('none'),
-      currentPeriodStart: z.string().datetime().optional(),
-      currentPeriodEnd: z.string().datetime().optional(),
+      currentPeriodStart: z.string().datetime().nullable().optional(),
+      currentPeriodEnd: z.string().datetime().nullable().optional(),
       cancelAtPeriodEnd: z.boolean().default(false),
       bonusAiTokens: z.number().int().nonnegative().default(0),
       credits: z.number().nonnegative().default(0),
@@ -317,6 +319,8 @@ export const corgeCollections = defineCollections({
       target: z.string().min(1),
       status: z.enum(['queued', 'delivered', 'failed']).default('queued'),
       attempts: z.number().int().nonnegative().default(0),
+      leaseUntilMs: z.number().optional(),
+      leaseId: z.string().optional(),
       httpStatus: z.number().int().optional(),
       lastError: z.string().optional(),
       deliveredAt: z.string().datetime().optional()
@@ -344,6 +348,7 @@ export const corgeCollections = defineCollections({
       queue: z.string(),
       cloudTaskName: z.string().optional(),
       dedupeKey: z.string().optional(),
+      leaseUntilMs: z.number().optional(),
       payload: z.record(z.string(), z.unknown()),
       result: z.unknown().optional(),
       error: z.string().optional(),

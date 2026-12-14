@@ -1,13 +1,15 @@
+import { createHash } from 'node:crypto'
 import type { EntryId, SelectModel } from '../db'
 import type { Corge } from '../index'
 import type { WorkflowRuntimeEntry } from '../tasks'
 import {
-  currentPeriodKey,
   defaultFallbackPlan,
+  paymentIdemDocId,
   paymentUsageDocId,
   resolveEffectivePlan,
   type PaymentProviderClient
 } from './providers'
+import { resolveActivePeriodKey } from './utils'
 import {
   getPlanDefinition,
   recordUsageInput,
@@ -146,29 +148,39 @@ export class PaymentsUsageEngine {
     }
   }
 
-  getUsage = async (userId: EntryId = this.#corge.userId): Promise<UsageStatusResult> => {
+  #getUsageWithCarry = async (
+    userId: EntryId
+  ): Promise<{ usage: UsageStatusResult; overageCarryTokens: number }> => {
     const cfg = this.#corge.config.payments
     const cust = await this.#corge.db.read('payment_customer', userId, false, { bypassRbac: true })
     const { planId, plan } = resolveEffectivePlan(cust, cfg.defaultPlanId, cfg.defaultCurrency)
-    const periodKey = currentPeriodKey(cust?.currentPeriodStart)
-    const usage = await this.#corge.db.read('payment_usage', paymentUsageDocId(userId, periodKey), false, {
+    const periodKey = resolveActivePeriodKey(cust)
+    const doc = await this.#corge.db.read('payment_usage', paymentUsageDocId(userId, periodKey), false, {
       bypassRbac: true
     })
     return {
-      userId,
-      periodKey,
-      planId,
-      aiTokensUsed: usage?.aiTokensUsed ?? 0,
-      aiTokensLimit: plan.quota.aiTokens ?? null,
-      bonusAiTokens: cust?.bonusAiTokens ?? 0,
-      overageTokensReported: usage?.overageTokensReported ?? 0,
-      overageEnabled: Boolean(plan.quota.overage?.enabled),
-      ...(plan.quota.overage?.maxOverageTokens !== undefined ? { maxOverageTokens: plan.quota.overage.maxOverageTokens } : {}),
-      metricsUsed: usage?.metricsUsed ?? {},
-      metricsLimits: plan.quota.metrics ?? {},
-      bonusMetrics: cust?.bonusMetrics ?? {}
+      overageCarryTokens: doc?.overageCarryTokens ?? 0,
+      usage: {
+        userId,
+        periodKey,
+        planId,
+        aiTokensUsed: doc?.aiTokensUsed ?? 0,
+        aiTokensLimit: plan.quota.aiTokens ?? null,
+        bonusAiTokens: cust?.bonusAiTokens ?? 0,
+        overageTokensReported: doc?.overageTokensReported ?? 0,
+        overageEnabled: Boolean(plan.quota.overage?.enabled),
+        ...(plan.quota.overage?.maxOverageTokens !== undefined
+          ? { maxOverageTokens: plan.quota.overage.maxOverageTokens }
+          : {}),
+        metricsUsed: doc?.metricsUsed ?? {},
+        metricsLimits: plan.quota.metrics ?? {},
+        bonusMetrics: cust?.bonusMetrics ?? {}
+      }
     }
   }
+
+  getUsage = async (userId: EntryId = this.#corge.userId): Promise<UsageStatusResult> =>
+    (await this.#getUsageWithCarry(userId)).usage
 
   checkQuota = async (
     metric = 'ai_tokens',
@@ -176,7 +188,7 @@ export class PaymentsUsageEngine {
     userId: EntryId = this.#corge.userId,
     throwOnExceeded = true
   ): Promise<QuotaCheckResult> => {
-    const usage = await this.getUsage(userId)
+    const { usage, overageCarryTokens } = await this.#getUsageWithCarry(userId)
     const isAi = metric === 'ai_tokens'
     const used = isAi ? usage.aiTokensUsed : (usage.metricsUsed[metric] ?? 0)
     const limit = isAi ? usage.aiTokensLimit : (usage.metricsLimits[metric] ?? null)
@@ -187,14 +199,15 @@ export class PaymentsUsageEngine {
     if (limit === null) {
       return { allowed: true, metric, used, limit: null, bonusRemaining, overageEnabled, remaining: null }
     }
-    const baseAndBonusCap = limit + bonusRemaining
-    const hardCap = overageEnabled
+    const baseRemaining = Math.max(0, limit - used)
+    const baseAndBonusRemaining = baseRemaining + bonusRemaining
+    const hardRemaining = overageEnabled
       ? maxOverage !== undefined
-        ? baseAndBonusCap + maxOverage
+        ? baseAndBonusRemaining + Math.max(0, maxOverage - (usage.overageTokensReported + overageCarryTokens))
         : Number.POSITIVE_INFINITY
-      : baseAndBonusCap
-    const allowed = used + requiredAmount <= hardCap
-    const remaining = Number.isFinite(hardCap) ? Math.max(0, hardCap - used) : null
+      : baseAndBonusRemaining
+    const allowed = requiredAmount <= hardRemaining
+    const remaining = Number.isFinite(hardRemaining) ? Math.max(0, hardRemaining) : null
 
     if (!allowed && throwOnExceeded) {
       return this.#corge.errors.httpError(
@@ -245,14 +258,21 @@ export class PaymentsUsageEngine {
   }): Promise<boolean> => {
     const { userId, usageId, provider, plan, custData, overageDelta, overageUnits, parsed } = params
     const cfg = this.#corge.config.payments
-    const { providerCustomerId } = await this.#ensureCustomer(userId, provider)
+    let providerCustomerId: string
+    try {
+      providerCustomerId = (await this.#ensureCustomer(userId, provider)).providerCustomerId
+    } catch {
+      await this.#compensateFailedMeterReport(usageId, overageDelta)
+      return true
+    }
     const meterName =
       (provider === 'stripe'
         ? plan.providers?.stripe?.meterEventName
         : provider === 'dodo'
           ? plan.providers?.dodo?.meterEventName
           : undefined) ?? cfg.aiTokenMeterName
-    const idemKey = parsed.idempotencyKey ?? `mtr_${userId}_${Date.now()}_${crypto.randomUUID().replace(/-/g, '').slice(0, 8)}`
+    const rawMeterKey = parsed.idempotencyKey ?? `${Date.now()}_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`
+    const idemKey = `mtr_${createHash('sha256').update(`${userId}\0${rawMeterKey}`).digest('hex').slice(0, 48)}`
     const subscriptionId = typeof custData.subscriptionId === 'string' ? custData.subscriptionId : undefined
     const job: PaymentMeterRetryJob = {
       userId,
@@ -286,24 +306,25 @@ export class PaymentsUsageEngine {
     }
   }
 
-  recordUsage = async (rawInput: RecordUsageInput, opts?: PaymentCallOptions): Promise<UsageStatusResult> => {
-    const parsed = recordUsageInput.parse(rawInput)
-    const userId = opts?.userId ?? this.#corge.userId
+  #commitUsageTransaction = async (
+    userId: EntryId,
+    parsed: ReturnType<typeof recordUsageInput.parse>,
+    providerOverride?: PaymentProvider
+  ) => {
     const cfg = this.#corge.config.payments
     const db = this.#corge.db.firestore()
     const custRef = db.collection('payment_customer').doc(userId)
-
     await this.#corge.internals.resilience.acquireLimit('firestore')
-    const txOut = await db.runTransaction(async (tx) => {
+    return db.runTransaction(async (tx) => {
       const idemRef = parsed.idempotencyKey
-        ? db.collection('_idempotency').doc(`pay_usage_${userId}_${parsed.idempotencyKey.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 96)}`)
+        ? db.collection('_idempotency').doc(paymentIdemDocId('pay_usage', userId, parsed.idempotencyKey))
         : undefined
       const custSnap = await tx.get(custRef)
       const custData = custSnap.data() ?? {}
       const { planId, plan } = resolveEffectivePlan(custData, cfg.defaultPlanId, cfg.defaultCurrency)
-      const activeProv = this.#providers.resolveProvider(opts?.provider ?? (custData.activeProvider as PaymentProvider | undefined))
+      const activeProv = this.#providers.resolveProvider(providerOverride ?? (custData.activeProvider as PaymentProvider | undefined))
       const stepTokens = activeProv === 'paddle' ? (plan.quota.overage?.unitTokens ?? 1_000_000) : 1
-      const periodKey = currentPeriodKey(custData.currentPeriodStart as string | undefined)
+      const periodKey = resolveActivePeriodKey(custData)
       const usageId = paymentUsageDocId(userId, periodKey)
       const usageRef = db.collection('payment_usage').doc(usageId)
       const [usageSnap, idemSnap] = await Promise.all([tx.get(usageRef), idemRef ? tx.get(idemRef) : Promise.resolve(undefined)])
@@ -324,7 +345,12 @@ export class PaymentsUsageEngine {
           },
           { merge: true }
         )
-        if (custSnap.exists || delta.bonusAiTokens !== Number(custData.bonusAiTokens ?? 0)) {
+        const prevBonusMetrics = (custData.bonusMetrics as Record<string, number> | undefined) ?? {}
+        const bonusMetricsChanged =
+          parsed.metric !== 'ai_tokens' &&
+          (delta.bonusMetrics[parsed.metric] ?? 0) !== (prevBonusMetrics[parsed.metric] ?? 0)
+        const bonusAiChanged = delta.bonusAiTokens !== Number(custData.bonusAiTokens ?? 0)
+        if (bonusAiChanged || bonusMetricsChanged) {
           tx.set(
             custRef,
             {
@@ -349,7 +375,12 @@ export class PaymentsUsageEngine {
         } satisfies UsageStatusResult
       }
     })
+  }
 
+  recordUsage = async (rawInput: RecordUsageInput, opts?: PaymentCallOptions): Promise<UsageStatusResult> => {
+    const parsed = recordUsageInput.parse(rawInput)
+    const userId = opts?.userId ?? this.#corge.userId
+    const txOut = await this.#commitUsageTransaction(userId, parsed, opts?.provider)
     if (txOut.overageDelta > 0 && txOut.plan.quota.overage?.enabled) {
       const rolledBack = await this.#reportOverageWithDurableRetry({
         userId, usageId: txOut.usageId, provider: txOut.activeProv, plan: txOut.plan,

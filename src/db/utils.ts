@@ -4,6 +4,7 @@ import { FieldPath, getFirestore, Timestamp, type Firestore } from 'firebase-adm
 import { getStorage } from 'firebase-admin/storage'
 import { CORGE_CONFIG, type DbAction, type DbRole } from '../config'
 import type { Corge } from '../index'
+import { NonRetryableError } from '../utils'
 import {
   collectionRegistry,
   getCollectionDef,
@@ -52,12 +53,37 @@ export const getBucketInstance = (isDev: boolean): StorageBucket => {
   return buckets[idx]!
 }
 
+export const isSafeFirestoreDocId = (id: string): boolean => {
+  if (!id || id.length > 256) return false
+  if (id === '.' || id === '..' || id.includes('/') || id.includes('\0')) return false
+  if (id.startsWith('__') && id.endsWith('__')) return false
+  return true
+}
+
 export const isFirestoreAlreadyExistsError = (err: unknown): boolean => {
   const code = err && typeof err === 'object' ? (err as { code?: unknown }).code : undefined
   return (
     code === 6 ||
     (typeof code === 'string' && code.toLowerCase() === 'already-exists') ||
     (err instanceof Error && err.message.includes('ALREADY_EXISTS'))
+  )
+}
+
+export const isFirestoreNotFoundError = (err: unknown): boolean => {
+  const code = err && typeof err === 'object' ? (err as { code?: unknown }).code : undefined
+  return (
+    code === 5 ||
+    (typeof code === 'string' && code.toLowerCase() === 'not-found') ||
+    (err instanceof Error && err.message.includes('NOT_FOUND'))
+  )
+}
+
+export const isFirestoreFailedPreconditionError = (err: unknown): boolean => {
+  const code = err && typeof err === 'object' ? (err as { code?: unknown }).code : undefined
+  return (
+    code === 9 ||
+    (typeof code === 'string' && code.toLowerCase() === 'failed-precondition') ||
+    (err instanceof Error && /FAILED_PRECONDITION|requires an index/i.test(err.message))
   )
 }
 
@@ -96,8 +122,26 @@ export const fromFirestoreDoc = <T extends CollectionName>(
 ): SelectModel<T> => {
   const norm = normalizeDates({ ...raw, id }) as Record<string, unknown>
   const schema = getCollectionDef(c).schema
-  return (partial ? schema.partial().parse(norm) : schema.parse(norm)) as SelectModel<T>
+  if (!partial) return schema.parse(norm) as SelectModel<T>
+  const shape = schema.shape as Record<string, unknown>
+  const mask: Record<string, true> = {}
+  for (const key of Object.keys(norm)) {
+    if (key in shape) mask[key] = true
+  }
+  return schema.pick(mask).partial().parse(norm) as SelectModel<T>
 }
+
+export const projectSelectedFields = <T extends Record<string, unknown>>(
+  docs: T[],
+  select: readonly (string | symbol | number)[] | undefined
+): T[] => {
+  if (!select?.length) return docs
+  const keep = new Set(['id', ...select.map(String)])
+  return docs.map((doc) => Object.fromEntries(Object.entries(doc).filter(([k]) => keep.has(k))) as T)
+}
+
+export const clampListLimit = (limit: number | undefined, fallback: number): number =>
+  typeof limit === 'number' && Number.isFinite(limit) ? Math.max(1, Math.floor(limit)) : fallback
 
 export const stripImmutableUpdateFields = (
   collection: string,
@@ -106,6 +150,7 @@ export const stripImmutableUpdateFields = (
 ): Record<string, unknown> => {
   const def = getCollectionDef(collection)
   const ownerField = def.userRelation?.userField ?? 'userId'
+  const userIdsField = def.userRelation?.userIdsField ?? 'userIds'
   const raw = (data ?? {}) as Record<string, unknown>
   const {
     id: _id,
@@ -116,6 +161,19 @@ export const stripImmutableUpdateFields = (
     [ownerField]: _ownerField,
     ...mutableData
   } = raw
+  if (def.userRelation?.type === 'M:N' && !allowSystemFields) {
+    delete mutableData[userIdsField]
+  }
+  if (!allowSystemFields) {
+    for (const [targetName, targetDef] of collectionRegistry.entries()) {
+      if (targetDef.userRelation?.type !== 'M:N' || !targetDef.userRelation.junction) continue
+      const j = resolveJunction(targetName, targetDef.userRelation.junction)
+      if (j.collection === collection) {
+        delete mutableData[j.targetField]
+        delete mutableData[j.userField]
+      }
+    }
+  }
   if (allowSystemFields && raw.deleted !== undefined) {
     mutableData.deleted = raw.deleted
   }
@@ -168,7 +226,12 @@ const matchesWhereValue = (docVal: unknown, expected: unknown): boolean => {
   return docVal === expected
 }
 
-export const sortAndSliceFallbackDocs = <T extends Record<string, any> & { id: string }>(
+const toComparable = (v: unknown): number | string =>
+  v instanceof Date ? v.getTime() : typeof v === 'number' || typeof v === 'string' ? v : String(v ?? '')
+
+const compareUtf8 = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0)
+
+export const sortAndSliceFallbackDocs = <T extends Record<string, unknown> & { id: string }>(
   docs: T[],
   sortField: string | undefined,
   sortDir: 'asc' | 'desc',
@@ -180,12 +243,12 @@ export const sortAndSliceFallbackDocs = <T extends Record<string, any> & { id: s
   if (!sortedInDb) {
     result.sort((a, b) => {
       if (sortField) {
-        const va = a[sortField] instanceof Date ? a[sortField].getTime() : a[sortField]
-        const vb = b[sortField] instanceof Date ? b[sortField].getTime() : b[sortField]
+        const va = toComparable(a[sortField])
+        const vb = toComparable(b[sortField])
         if (va !== vb) return sortDir === 'asc' ? (va > vb ? 1 : -1) : va < vb ? 1 : -1
-        return sortDir === 'asc' ? a.id.localeCompare(b.id) : b.id.localeCompare(a.id)
+        return sortDir === 'asc' ? compareUtf8(a.id, b.id) : compareUtf8(b.id, a.id)
       }
-      return a.id.localeCompare(b.id)
+      return compareUtf8(a.id, b.id)
     })
   }
   if (cursor && !appliedCursorInDb) {
@@ -223,12 +286,27 @@ export const executeFilteredListQuery = async <N extends CollectionName>(
   opts: DbListOptions<SelectModel<N>> | undefined,
   maxDocs: number,
   hasSelect: boolean,
-  defaultListLimit: number
+  defaultListLimit: number,
+  canUseCursor?: (doc: SelectModel<N>) => Promise<boolean>
 ): Promise<SelectModel<N>[]> => {
   const def = getCollectionDef(collection)
   const sortField = opts?.orderBy?.field ?? (def.sortByUpdated ? 'updatedAt' : undefined)
   const sortDir = opts?.orderBy?.direction ?? 'desc'
-  const cursorSnap = opts?.cursor ? await db.collection(collection).doc(opts.cursor).get() : undefined
+  let cursorSnap: FirebaseFirestore.DocumentSnapshot | undefined
+  if (opts?.cursor) {
+    if (!isSafeFirestoreDocId(opts.cursor)) {
+      throw new NonRetryableError(`Invalid cursor document ID: ${opts.cursor}`, 'VALIDATION_ERROR')
+    }
+    const snapCandidate = await db.collection(collection).doc(opts.cursor).get()
+    if (snapCandidate.exists) {
+      const candidateDoc = fromFirestoreDoc(collection, snapCandidate.id, snapCandidate.data() ?? {})
+      const visible = opts?.includeDeleted || !candidateDoc.deleted
+      if (visible && (!canUseCursor || (await canUseCursor(candidateDoc)))) {
+        cursorSnap = snapCandidate
+      }
+    }
+    if (!cursorSnap) return []
+  }
   const filteredQuery = !opts?.includeDeleted ? baseQuery.where('deleted', '==', false) : baseQuery
 
   let snap: FirebaseFirestore.QuerySnapshot
@@ -243,6 +321,7 @@ export const executeFilteredListQuery = async <N extends CollectionName>(
     sortedInDb = true
     appliedCursorInDb = Boolean(cursorSnap?.exists)
   } catch (err) {
+    if (!isFirestoreFailedPreconditionError(err)) throw err
     console.warn(
       `[db] composite index missing for "${collection}" (falling back to filtered query):`,
       err instanceof Error ? err.message : err
@@ -250,7 +329,8 @@ export const executeFilteredListQuery = async <N extends CollectionName>(
     const fallbackLimit = sortField || opts?.cursor ? Math.max(maxDocs * 5, defaultListLimit) : maxDocs
     try {
       snap = await filteredQuery.limit(fallbackLimit).get()
-    } catch {
+    } catch (innerErr) {
+      if (!isFirestoreFailedPreconditionError(innerErr)) throw innerErr
       snap = await baseQuery.limit(fallbackLimit).get()
     }
   }
@@ -275,10 +355,14 @@ export const runChunked = async <T>(
 export const isCreateOwnScopeAllowed = (
   collection: string,
   userId: string | undefined,
-  data: Record<string, any>
+  data: Record<string, unknown>
 ): boolean => {
   if (!userId) return false
   const def = getCollectionDef(collection)
+  for (const [targetName, targetDef] of collectionRegistry.entries()) {
+    if (targetDef.userRelation?.type !== 'M:N' || !targetDef.userRelation.junction) continue
+    if (resolveJunction(targetName, targetDef.userRelation.junction).collection === collection) return false
+  }
   const rel = def.userRelation?.type ?? '1:N'
   if (rel === 'global') return false
   if (rel === '1:1' || rel === '1:N' || rel === 'N:1') {
@@ -286,12 +370,21 @@ export const isCreateOwnScopeAllowed = (
     const ownerVal = data[uf] ?? (uf === 'id' ? data.id : undefined)
     return typeof ownerVal === 'string' && ownerVal === userId
   }
-  if (rel === 'M:N' && !def.userRelation?.junction) {
+  if (rel === 'M:N') {
     const uif = def.userRelation?.userIdsField ?? 'userIds'
-    const ownerIds = data[uif]
-    return Array.isArray(ownerIds) && ownerIds.includes(userId)
+    if (!def.userRelation?.junction) {
+      const ownerIds = data[uif]
+      return Array.isArray(ownerIds) && ownerIds.includes(userId)
+    }
+    const uf = def.userRelation.userField
+    if (uf) return typeof data[uf] === 'string' && data[uf] === userId
+    if (uif in data) {
+      const ownerIds = data[uif]
+      return Array.isArray(ownerIds) && ownerIds.includes(userId)
+    }
+    return false
   }
-  return true
+  return false
 }
 
 export const buildScopedCollectionQuery = (
@@ -299,7 +392,9 @@ export const buildScopedCollectionQuery = (
   collection: string,
   scopedUserId: string | undefined,
   where: Record<string, unknown> | undefined,
-  select: readonly (string | symbol | number)[] | undefined
+  select: readonly (string | symbol | number)[] | undefined,
+  includeDeleted = false,
+  sortField?: string
 ): FirebaseFirestore.Query => {
   const def = getCollectionDef(collection)
   const rel = def.userRelation?.type ?? '1:N'
@@ -316,7 +411,12 @@ export const buildScopedCollectionQuery = (
       q = Array.isArray(value) ? q.where(field, 'in', value) : q.where(field, '==', value)
     }
   }
-  if (select?.length) q = q.select(...(select as string[]))
+  if (select?.length) {
+    const fields = [...new Set(select.map(String))]
+    if (!includeDeleted && !fields.includes('deleted')) fields.push('deleted')
+    if (sortField && !fields.includes(sortField)) fields.push(sortField)
+    q = q.select(...fields)
+  }
   return q
 }
 

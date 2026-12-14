@@ -1,30 +1,27 @@
 import { createHash } from 'node:crypto'
 import type { Corge } from '../index'
-import { isTransientProviderError, resolveEnvScopedKey } from '../utils'
+import { isTransientProviderError, resolveEnvScopedKey, runProviderFailover } from '../utils'
 import {
   getPlanDefinition,
-  type EnvScopedString,
   type PaymentProvider,
   type PlanDefinition,
   type PlanQuotaSpec,
   type ResolvedPurchaseItem
 } from './schema'
+import { appendQueryParam, currentPeriodKey } from './utils'
 
-export const resolveEnvScopedValue = (val: EnvScopedString | undefined, isDev: boolean): string | undefined =>
-  resolveEnvScopedKey(val, isDev)
-
-export const currentPeriodKey = (periodStartIso?: string): string =>
-  periodStartIso && /^\d{4}-\d{2}/.test(periodStartIso)
-    ? periodStartIso.slice(0, 7)
-    : new Date().toISOString().slice(0, 7)
+export { currentPeriodKey }
 
 export const paymentUsageDocId = (userId: string, periodKey: string): string => `${userId}_${periodKey}`
 
 export const paymentTxDocId = (provider: PaymentProvider, externalId: string): string =>
   `tx_${createHash('sha256').update(`${provider}:${externalId}`).digest('hex').slice(0, 40)}`
 
-export const idempotencyPaymentKey = (prefix: string, rawKey?: string): string | undefined =>
-  rawKey ? `${prefix}_${createHash('sha256').update(rawKey.trim()).digest('hex').slice(0, 32)}` : undefined
+export const paymentIdemDocId = (prefix: 'pay_usage' | 'pay_grant', userId: string, rawKey: string): string =>
+  `${prefix}_${createHash('sha256').update(`${userId}\0${rawKey}`).digest('hex').slice(0, 40)}`
+
+export const idempotencyPaymentKey = (prefix: string, rawKey?: string, userId = ''): string | undefined =>
+  rawKey ? `${prefix}_${createHash('sha256').update(`${userId}\0${rawKey.trim()}`).digest('hex').slice(0, 32)}` : undefined
 
 export const defaultFallbackPlan = (
   defaultPlanId: string,
@@ -54,14 +51,29 @@ export const resolveEffectivePlan = (
   return { planId: rawPlanId, plan: candidate }
 }
 
-export const isPaymentFailoverEligible = (err: unknown): boolean => {
+const isAmbiguousNetworkTimeout = (err: unknown, depth = 0): boolean => {
+  if (!err || typeof err !== 'object' || depth > 4) return false
+  const rec = err as Record<string, unknown>
+  const status = typeof rec.status === 'number' ? rec.status : typeof rec.statusCode === 'number' ? rec.statusCode : undefined
+  if (status === 408 || status === 504) return true
+  const name = typeof rec.name === 'string' ? rec.name : ''
+  const code = typeof rec.code === 'string' ? rec.code : ''
+  if (name === 'TimeoutError' || name === 'AbortError') return true
+  if (code === 'ETIMEDOUT' || code === 'ECONNRESET' || code === 'UND_ERR_HEADERS_TIMEOUT' || code === 'UND_ERR_BODY_TIMEOUT') return true
+  const lower = (err instanceof Error ? err.message : String(err)).toLowerCase()
+  if (lower.includes('timed out') || lower.includes('timeout') || lower.includes('econnreset')) return true
+  return rec.cause ? isAmbiguousNetworkTimeout(rec.cause, depth + 1) : false
+}
+
+export const isPaymentFailoverEligible = (err: unknown, allowAmbiguousTimeout = true): boolean => {
+  if (!allowAmbiguousTimeout && isAmbiguousNetworkTimeout(err)) return false
   if (isTransientProviderError(err)) return true
   if (!err || typeof err !== 'object') return false
   const rec = err as Record<string, unknown>
   const status = typeof rec.status === 'number' ? rec.status : typeof rec.statusCode === 'number' ? rec.statusCode : undefined
   if (status !== undefined) return status === 408 || status === 429 || status >= 500
   const lower = (err instanceof Error ? err.message : String(err)).toLowerCase()
-  return lower.includes('timed out') || lower.includes('timeout') || lower.includes('fetch failed')
+  return allowAmbiguousTimeout && (lower.includes('timed out') || lower.includes('timeout') || lower.includes('fetch failed'))
 }
 
 export const encodeStripeForm = (
@@ -98,7 +110,7 @@ const executePaymentFetch = async <T>(
   return (await res.json().catch(() => ({}))) as T
 }
 
-export const requestStripeApi = async <T = Record<string, any>>(
+export const requestStripeApi = async <T = Record<string, unknown>>(
   baseUrl: string, apiKey: string, apiVersion: string, method: string, path: string,
   formParams?: Record<string, unknown>, idempotencyKey?: string
 ): Promise<T> => {
@@ -119,7 +131,7 @@ export const requestStripeApi = async <T = Record<string, any>>(
   )
 }
 
-export const requestDodoApi = async <T = Record<string, any>>(
+export const requestDodoApi = async <T = Record<string, unknown>>(
   baseUrl: string, apiKey: string, method: string, path: string, body?: unknown, idempotencyKey?: string
 ): Promise<T> => {
   const url = `${baseUrl.replace(/\/+$/, '')}${path.startsWith('/') ? path : `/${path}`}`
@@ -133,12 +145,12 @@ export const requestDodoApi = async <T = Record<string, any>>(
   )
 }
 
-export const requestPaddleApi = async <T = Record<string, any>>(
+export const requestPaddleApi = async <T = Record<string, unknown>>(
   baseUrl: string, apiKey: string, method: string, path: string, body?: unknown, idempotencyKey?: string
 ): Promise<T> => {
   const url = `${baseUrl.replace(/\/+$/, '')}${path.startsWith('/') ? path : `/${path}`}`
   const isGet = method.toUpperCase() === 'GET'
-  const raw = await executePaymentFetch<{ data?: T } & Record<string, any>>(
+  const raw = await executePaymentFetch<{ data?: T } & Record<string, unknown>>(
     'Paddle',
     url,
     method.toUpperCase(),
@@ -171,12 +183,12 @@ export const buildDodoCartOrCustom = (item: ResolvedPurchaseItem): Record<string
   item.dodoProductId
     ? { product_cart: [{ product_id: item.dodoProductId, quantity: item.quantity }] }
     : {
-        billing_currency: item.currency,
+        billing_currency: item.currency.toUpperCase(),
         custom_item: {
           name: item.name,
           ...(item.description ? { description: item.description } : {}),
           amount: item.amount * item.quantity,
-          currency: item.currency,
+          currency: item.currency.toUpperCase(),
           quantity: item.quantity
         }
       }
@@ -248,29 +260,23 @@ export class PaymentProviderClient {
     return ready.length > 0 ? ready : [cfg.provider]
   }
 
-  runWithFailover = async <T>(
+  runWithFailover = <T>(
     override: PaymentProvider | undefined,
-    fn: (provider: PaymentProvider) => Promise<T>
-  ): Promise<T> => {
-    const chain = this.resolveProviderChain(override)
-    let lastErr: unknown
-    for (let i = 0; i < chain.length; i++) {
-      try {
-        return await fn(chain[i]!)
-      } catch (err) {
-        lastErr = err
-        if (i === chain.length - 1 || !isPaymentFailoverEligible(err)) throw err
-      }
-    }
-    throw lastErr
-  }
+    fn: (provider: PaymentProvider) => Promise<T>,
+    opts?: { allowAmbiguousTimeout?: boolean }
+  ): Promise<T> =>
+    runProviderFailover(
+      this.resolveProviderChain(override),
+      (err) => isPaymentFailoverEligible(err, opts?.allowAmbiguousTimeout ?? true),
+      fn
+    )
 
   #withBreaker = async <T>(provider: PaymentProvider, cost: number, fn: () => Promise<T>): Promise<T> => {
     await this.#corge.internals.resilience.acquireLimit('payments', cost)
     return this.#corge.internals.resilience.circuitBreaker(`payments-${provider}`, fn, undefined, { isDev: this.#corge.env.isDev })
   }
 
-  stripeCall = <T = Record<string, any>>(
+  stripeCall = <T = Record<string, unknown>>(
     method: string, path: string, form?: Record<string, unknown>, idempotencyKey?: string
   ): Promise<T> => {
     const { baseUrl, apiKey } = this.getCreds('stripe')
@@ -280,7 +286,7 @@ export class PaymentProviderClient {
     )
   }
 
-  dodoCall = <T = Record<string, any>>(
+  dodoCall = <T = Record<string, unknown>>(
     method: string, path: string, body?: unknown, idempotencyKey?: string
   ): Promise<T> => {
     const { baseUrl, apiKey } = this.getCreds('dodo')
@@ -288,7 +294,7 @@ export class PaymentProviderClient {
     return this.#withBreaker('dodo', 1, () => requestDodoApi<T>(baseUrl, apiKey, method, path, body, idempotencyKey))
   }
 
-  paddleCall = <T = Record<string, any>>(
+  paddleCall = <T = Record<string, unknown>>(
     method: string, path: string, body?: unknown, idempotencyKey?: string
   ): Promise<T> => {
     const { baseUrl, apiKey } = this.getCreds('paddle')
@@ -300,8 +306,8 @@ export class PaymentProviderClient {
     providerCustomerId: string, item: ResolvedPurchaseItem, fallbackUrl: string, idemKey?: string
   ): Promise<{ txnId: string; url: string; subscriptionId?: string }> => {
     const pCfg = this.#corge.config.payments.paddle
-    const configuredCheckoutUrl = resolveEnvScopedValue(pCfg.checkoutUrl, Boolean(this.#corge.env.isDev))
-    const res = await this.paddleCall(
+    const configuredCheckoutUrl = resolveEnvScopedKey(pCfg.checkoutUrl, Boolean(this.#corge.env.isDev))
+    const res = await this.paddleCall<{ id?: string; checkout?: { url?: string }; subscription_id?: string }>(
       'POST',
       '/transactions',
       {
@@ -314,8 +320,7 @@ export class PaymentProviderClient {
       idemKey
     )
     const txnId = String(res.id ?? `txn_${Date.now()}`)
-    const sep = fallbackUrl.includes('?') ? '&' : '?'
-    const url = String(res.checkout?.url ?? `${fallbackUrl}${sep}_ptxn=${txnId}`)
+    const url = String(res.checkout?.url ?? appendQueryParam(fallbackUrl, '_ptxn', txnId))
     const subscriptionId = typeof res.subscription_id === 'string' ? res.subscription_id : undefined
     return { txnId, url, ...(subscriptionId ? { subscriptionId } : {}) }
   }
@@ -344,8 +349,8 @@ export class PaymentProviderClient {
 
     const isDev = Boolean(this.#corge.env.isDev)
     const cfg = this.#corge.config.payments
-    const overagePriceId = resolveEnvScopedValue(plan.providers?.paddle?.overagePriceId, isDev)
-    const paddleProductId = resolveEnvScopedValue(plan.providers?.paddle?.productId, isDev)
+    const overagePriceId = resolveEnvScopedKey(plan.providers?.paddle?.overagePriceId, isDev)
+    const paddleProductId = resolveEnvScopedKey(plan.providers?.paddle?.productId, isDev)
     const unitTokens = plan.quota.overage?.unitTokens ?? 1_000_000
     const rateCents = plan.quota.overage?.rateCents ?? 100
     const currency = (plan.currency ?? cfg.defaultCurrency).toUpperCase()

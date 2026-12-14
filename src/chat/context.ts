@@ -1,4 +1,3 @@
-import { setMaxListeners } from 'node:events'
 import { readFile } from 'node:fs/promises'
 import path from 'node:path'
 import type { ModelMessage } from 'ai'
@@ -7,6 +6,7 @@ import type { DecisionQuestion } from '../ai'
 import { CORGE_CONFIG, type DbRole } from '../config'
 import { fileScan, fileScanError, type EntryId, type FileRef } from '../db'
 import type { Corge } from '../index'
+import { resolveTargetRole } from '../utils'
 import type {
   AgentConfig,
   ChatMessagePublic,
@@ -29,18 +29,12 @@ import {
   PUBLIC_MESSAGE_FIELDS,
   RECALL_MESSAGE_FIELDS,
   summarizeToolItems,
-  toModelMessageFromDoc
+  toModelMessageFromDoc,
+  tryBumpMaxListeners
 } from './utils'
 
 let contextCatalog: readonly ContextItemSpec[] = []
 const markdownCache = new Map<string, string>()
-
-const tryBumpMaxListeners = (signal?: AbortSignal): void => {
-  if (!signal) return
-  try {
-    setMaxListeners(100, signal)
-  } catch {}
-}
 
 export class ChatContextEngine {
   readonly #corge: Corge
@@ -122,7 +116,8 @@ export class ChatContextEngine {
           ...(recentConversation ? { recentConversation } : {}),
           ...(userState ? { userState } : {})
         },
-        questions
+        questions,
+        options?.abortSignal
       )
       const scored = validItems
         .map((item, idx) => {
@@ -168,12 +163,11 @@ export class ChatContextEngine {
         if (signal.aborted) return resolve(undefined)
         signal.addEventListener('abort', onAbort, { once: true })
       })
-      const result = await Promise.race([
-        this.#corge.internals.context.run(state, () =>
-          Promise.resolve(resolver({ userId: opts.userId, corge: turnCore, signal }))
-        ),
-        aborted
-      ])
+      const resolverPromise = this.#corge.internals.context.run(state, () =>
+        Promise.resolve(resolver({ userId: opts.userId, corge: turnCore, signal }))
+      )
+      resolverPromise.catch(() => {})
+      const result = await Promise.race([resolverPromise, aborted])
       return isUserContextShape(result) ? result : undefined
     } catch {
       return undefined
@@ -232,12 +226,14 @@ export class ChatContextEngine {
     userId: EntryId,
     chatId: string | undefined,
     messageCount: number,
-    slidingWindowSize: number
+    slidingWindowSize: number,
+    aiCorge: Corge,
+    abortSignal?: AbortSignal
   ): Promise<RecalledMemorySnippet[]> => {
-    const queryVector = await this.#corge.ai.embed(prompt)
+    const queryVector = await aiCorge.ai.embed(prompt, abortSignal)
     if (!queryVector) return []
     const vectorValue = FieldValue.vector(queryVector)
-    const db = this.#corge.db.firestore()
+    const db = aiCorge.db.firestore()
 
     const inChatPromise =
       chatId && messageCount > slidingWindowSize
@@ -259,7 +255,24 @@ export class ChatContextEngine {
         )
       : Promise.resolve([] as RecalledMemorySnippet[])
 
-    const [inChat, crossChat] = await Promise.all([inChatPromise, crossChatPromise])
+    const [inChat, rawCrossChat] = await Promise.all([inChatPromise, crossChatPromise])
+    let crossChat = rawCrossChat
+    if (rawCrossChat.length > 0) {
+      const parentIds = [...new Set(rawCrossChat.map((m) => m.chatId).filter((id): id is string => Boolean(id)))]
+      if (parentIds.length > 0) {
+        try {
+          const parentSnaps = await db.getAll(...parentIds.map((id) => db.collection('chat').doc(id)))
+          const activeChats = new Set(
+            parentSnaps
+              .filter((s) => s.exists && s.data()?.deleted !== true && (!userId || s.data()?.userId === userId))
+              .map((s) => s.id)
+          )
+          crossChat = rawCrossChat.filter((m) => Boolean(m.chatId) && activeChats.has(m.chatId))
+        } catch {
+          crossChat = []
+        }
+      }
+    }
     return [...inChat, ...crossChat]
   }
 
@@ -373,11 +386,18 @@ export class ChatContextEngine {
       abortSignal
     } = opts
     tryBumpMaxListeners(abortSignal)
-    const effectiveRole = role ?? this.#corge.internals.auth.resolveUserRole(userId)
+    const effectiveRole = resolveTargetRole(this.#corge.userId, this.#corge.role, userId, role, this.#corge.internals.auth.resolveUserRole)
+    const verifiedChatId =
+      chatId &&
+      (effectiveRole === 'admin' ||
+        Boolean(await this.#corge.db.read('chat', chatId, false, { userId, userRole: effectiveRole }).catch(() => undefined)))
+        ? chatId
+        : undefined
 
+    const scopedCore = this.#corge.withState({ env: this.#corge.env, userId, role: effectiveRole })
     const userContextPromise = this.#resolveTurnUserContext({ userId, role: effectiveRole, agent, abortSignal })
-    const slidingWindowPromise = this.#loadSlidingWindow(chatId, slidingWindowSize)
-    const vectorRecallPromise = this.#vectorRecall(prompt, userId, chatId, messageCount, slidingWindowSize)
+    const slidingWindowPromise = this.#loadSlidingWindow(verifiedChatId, slidingWindowSize)
+    const vectorRecallPromise = this.#vectorRecall(prompt, userId, verifiedChatId, messageCount, slidingWindowSize, scopedCore, abortSignal)
 
     const infobasePromise =
       useContext !== false && prompt.trim()
@@ -391,10 +411,11 @@ export class ChatContextEngine {
             )
               .join('\n')
               .slice(0, 1_500)
-            return this.getContext(prompt, undefined, {
+            return scopedCore.chat.getContext(prompt, undefined, {
               ...(agent?.contextAudiences ? { audiences: agent.contextAudiences } : {}),
               ...(userContext ? { userState: userContext.state } : {}),
-              ...(recentConversation ? { recentConversation } : {})
+              ...(recentConversation ? { recentConversation } : {}),
+              ...(abortSignal ? { abortSignal } : {})
             })
           })
         : Promise.resolve([] as ContextEntry[])

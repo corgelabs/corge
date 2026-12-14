@@ -1,6 +1,6 @@
 import { DEFAULT_EXTRACTION_PROMPT, type DecisionQuestion } from '../ai'
 import type { SelectModel } from '../db'
-import { fileScan, fileScanError, type FileRef, type FileScan, type FileScanError } from '../files'
+import type { FileRef, FileScan, FileScanError } from '../files'
 import type { Corge } from '../index'
 import type { StepRunner } from '../tasks'
 import {
@@ -20,8 +20,19 @@ import {
   classifyPermanentScanDefect,
   extractAttachmentTasks,
   parseFields,
-  schemaFor
+  schemaFor,
+  validateCachedScan
 } from './utils'
+
+const wfStoreIds = new WeakMap<object, number>()
+let nextWfStoreId = 1
+
+const getWorkflowStoreTag = (store: object | undefined): number => {
+  if (!store) return 0
+  let id = wfStoreIds.get(store)
+  if (!id) { id = nextWfStoreId++; wfStoreIds.set(store, id) }
+  return id
+}
 
 export class AttachmentsService {
   readonly #corge: Corge
@@ -36,11 +47,15 @@ export class AttachmentsService {
     }
   }
 
-  #wrapScanStep = async <T>(fn: () => Promise<T>, onDefect: (defect: FileScanError) => void): Promise<T> => {
+  #wrapScanStep = async <T>(
+    fn: () => Promise<T>,
+    onDefect: (defect: FileScanError) => void,
+    allowRawDefect4xx = false
+  ): Promise<T> => {
     try {
       return await fn()
     } catch (err) {
-      const defect = classifyPermanentScanDefect(err)
+      const defect = classifyPermanentScanDefect(err, allowRawDefect4xx)
       if (defect) {
         onDefect(defect)
         return this.#corge.errors.nonRetryableError(defect.agentHint, defect.reason)
@@ -49,31 +64,29 @@ export class AttachmentsService {
     }
   }
 
-  #findCrossUserByShaSum = async (
+  #findTenantScanByShaSum = async (
     ref: FileRef,
+    userId: string,
     shaSum: string,
+    types: AttachmentTypesMap,
     requestedType?: string
-  ): Promise<{ scan?: FileScan; scanError?: FileScanError } | undefined> => {
-    if (!shaSum || shaSum.length < 24) return undefined
+  ): Promise<FileScan | undefined> => {
+    if (!userId || !shaSum || shaSum.length < 24) return undefined
     try {
       await this.#corge.internals.resilience.acquireLimit('firestore')
-      const snap = await this.#corge.db.firestore().collection('file').where('shaSum', '==', shaSum).limit(5).get()
+      const snap = await this.#corge.db
+        .firestore()
+        .collection('file')
+        .where('userId', '==', userId)
+        .where('shaSum', '==', shaSum)
+        .limit(5)
+        .get()
       for (const doc of snap.docs) {
         if (doc.id === ref) continue
         const data = doc.data()
         if (data.deleted === true) continue
-        if (data.scan) {
-          const parsedScan = fileScan.safeParse(data.scan)
-          if (parsedScan.success && (!requestedType || parsedScan.data.type === requestedType)) {
-            return { scan: parsedScan.data }
-          }
-        }
-        if (data.scanError) {
-          const parsedErr = fileScanError.safeParse(data.scanError)
-          if (parsedErr.success) {
-            return { scanError: parsedErr.data }
-          }
-        }
+        const valid = validateCachedScan(data.scan, types, requestedType)
+        if (valid) return valid
       }
     } catch {}
     return undefined
@@ -139,7 +152,7 @@ export class AttachmentsService {
     const schema = schemaFor(resolvedType, types)
     if (schema) {
       const extract = await step('extract', ({ signal }) =>
-        this.#wrapScanStep(async () => this.#corge.ai.vision(await getDataUrl(), { schema, signal }), onDefect)
+        this.#wrapScanStep(async () => this.#corge.ai.vision(await getDataUrl(), { schema, signal }), onDefect, true)
       )
       fields = parseFields(resolvedType, extract.annotation, types)
       markdown = extract.markdown
@@ -158,9 +171,16 @@ export class AttachmentsService {
     const { ref, contentType, initialType, types, step, onDefect } = opts
     const isImage = contentType.startsWith('image/')
     let dataUrlP: Promise<string> | undefined
-    const getDataUrl = () =>
-      (dataUrlP ??= (async () =>
-        `data:${contentType};base64,${(await this.#corge.files.download(ref)).toString('base64')}`)())
+    const getDataUrl = () => {
+      if (!dataUrlP) {
+        dataUrlP = (async () =>
+          `data:${contentType};base64,${(await this.#corge.files.download(ref)).toString('base64')}`)().catch((err) => {
+          dataUrlP = undefined
+          throw err
+        })
+      }
+      return dataUrlP
+    }
 
     const hasTypes = Object.keys(types).length > 0
     let resolvedType: string | undefined = hasTypes ? initialType : 'other'
@@ -169,25 +189,25 @@ export class AttachmentsService {
 
     if (!resolvedType || resolvedType === 'other') {
       const ocrRes = await step('ocr', ({ signal }) =>
-        this.#wrapScanStep(async () => this.#corge.ai.vision(await getDataUrl(), { signal }), onDefect)
+        this.#wrapScanStep(async () => this.#corge.ai.vision(await getDataUrl(), { signal }), onDefect, true)
       )
       markdown = ocrRes.markdown
       if (!markdown) {
         markdown = await step('vision', ({ signal }) =>
-          this.#wrapScanStep(async () => this.#corge.ai.describeImage(await getDataUrl(), signal), onDefect)
+          this.#wrapScanStep(async () => this.#corge.ai.describeImage(await getDataUrl(), signal), onDefect, true)
         )
         resolvedType = 'other'
       } else {
         if (!resolvedType) {
           const classified = await step('classify', () =>
-            this.#wrapScanStep(() => this.classify(markdown, types), onDefect)
+            this.#wrapScanStep(() => this.classify(markdown, types), onDefect, false)
           )
           resolvedType = classified.attachmentType
           confidence = classified.confidence
         }
         if (hasTypes && resolvedType === 'other' && isImage) {
           const visionDesc = await step('vision', ({ signal }) =>
-            this.#wrapScanStep(async () => this.#corge.ai.describeImage(await getDataUrl(), signal), onDefect)
+            this.#wrapScanStep(async () => this.#corge.ai.describeImage(await getDataUrl(), signal), onDefect, true)
           )
           markdown = `${markdown}\n\n${visionDesc}`.trim()
         }
@@ -219,73 +239,74 @@ export class AttachmentsService {
     const preloadedFile = opts?.preloadedFile
     const { ref, type } = scanAttachmentInput.parse(raw)
     this.#assertFileAccess(ref)
-    if (type && type !== 'other' && Object.keys(types).length > 0 && !(type in types)) {
-      throw new Error(`Invalid attachment type: ${type}`)
+    if (type && type !== 'other' && !(type in types)) {
+      return this.#corge.errors.httpError(400, `Invalid attachment type: ${type}`, 'VALIDATION_ERROR')
+    }
+    const typesKey = Object.keys(types).sort().join(',')
+    const wfStore = this.#corge.internals.workflows.getActiveWorkflowStore()
+    const wfCtx = wfStore?.workflow
+    const taskScope = wfCtx ? `task:${wfCtx.taskId}:${wfCtx.startedAt}:${wfCtx.attempt}:${getWorkflowStoreTag(wfStore)}:` : ''
+    const sfKey = `scan:${this.#corge.env.isDev ? 'dev' : 'prod'}:${taskScope}${ref}:${type ?? ''}:${typesKey}`
+
+    const runScan = async (): Promise<ScanAttachmentOutput> => {
+      const entry =
+        preloadedFile ?? (await step('read-meta', () => this.#corge.db.read('file', ref, false, { bypassRbac: true })))
+      if (!entry) return this.#corge.errors.httpError(404, `File not found: ${ref}`, 'NOT_FOUND')
+      const cachedOwn = validateCachedScan(entry.scan, types, type)
+      if (cachedOwn) return scanAttachmentOutput.parse(cachedOwn)
+      if (entry.scanError) {
+        return this.#corge.errors.nonRetryableError(entry.scanError.agentHint, entry.scanError.reason)
+      }
+
+      const tenantCachedScan = await step('cache-lookup', async () =>
+        (await this.#findTenantScanByShaSum(ref, entry.userId, entry.shaSum, types, type)) ?? null
+      )
+      if (tenantCachedScan) {
+        await step('persist', () =>
+          this.#corge.db.update('file', ref, { scan: tenantCachedScan, scanError: null }, { bypassRbac: true })
+        )
+        return scanAttachmentOutput.parse(tenantCachedScan)
+      }
+
+      let capturedDefect: FileScanError | undefined
+      try {
+        const scan = await this.#executeScanOcrAndClassify({
+          ref,
+          contentType: entry.contentType || 'application/pdf',
+          initialType: type,
+          types,
+          step,
+          onDefect: (d) => {
+            capturedDefect = d
+          }
+        })
+        await step('persist', () =>
+          this.#corge.db.update('file', ref, { scan, scanError: null }, { bypassRbac: true })
+        )
+        return scanAttachmentOutput.parse(scan)
+      } catch (err) {
+        const defect = capturedDefect ?? classifyPermanentScanDefect(err, false)
+        if (defect) {
+          await this.#corge.db
+            .update('file', ref, { scanError: defect, scan: null }, { bypassRbac: true })
+            .catch(() => {})
+          if (err instanceof this.#corge.errors.NonRetryableError) throw err
+          return this.#corge.errors.nonRetryableError(defect.agentHint, defect.reason)
+        }
+        throw err
+      }
     }
 
-    return this.#corge.internals.resilience.singleflight(
-      `scan:${this.#corge.env.isDev ? 'dev' : 'prod'}:${ref}:${type ?? ''}`,
-      async () => {
-        const entry =
-          preloadedFile ?? (await step('read-meta', () => this.#corge.db.read('file', ref, false, { bypassRbac: true })))
-        if (!entry) throw new Error(`File not found: ${ref}`)
-        if (entry.scan && (!type || entry.scan.type === type)) return scanAttachmentOutput.parse(entry.scan)
-        if (entry.scanError) {
-          return this.#corge.errors.nonRetryableError(entry.scanError.agentHint, entry.scanError.reason)
-        }
-
-        const crossUserMatch = await this.#findCrossUserByShaSum(ref, entry.shaSum, type)
-        if (crossUserMatch?.scan) {
-          await step('persist', () =>
-            this.#corge.db.update('file', ref, { scan: crossUserMatch.scan!, scanError: null }, { bypassRbac: true })
-          )
-          return scanAttachmentOutput.parse(crossUserMatch.scan)
-        }
-        if (crossUserMatch?.scanError) {
-          await this.#corge.db
-            .update('file', ref, { scanError: crossUserMatch.scanError, scan: null }, { bypassRbac: true })
-            .catch(() => {})
-          return this.#corge.errors.nonRetryableError(
-            crossUserMatch.scanError.agentHint,
-            crossUserMatch.scanError.reason
-          )
-        }
-
-        let capturedDefect: FileScanError | undefined
-        try {
-          const scan = await this.#executeScanOcrAndClassify({
-            ref,
-            contentType: entry.contentType || 'application/pdf',
-            initialType: type,
-            types,
-            step,
-            onDefect: (d) => {
-              capturedDefect = d
-            }
-          })
-          await step('persist', () =>
-            this.#corge.db.update('file', ref, { scan, scanError: null }, { bypassRbac: true })
-          )
-          return scanAttachmentOutput.parse(scan)
-        } catch (err) {
-          const defect = capturedDefect ?? classifyPermanentScanDefect(err)
-          if (defect) {
-            await this.#corge.db
-              .update('file', ref, { scanError: defect, scan: null }, { bypassRbac: true })
-              .catch(() => {})
-            if (err instanceof this.#corge.errors.NonRetryableError) throw err
-            return this.#corge.errors.nonRetryableError(defect.agentHint, defect.reason)
-          }
-          throw err
-        }
-      }
-    )
+    const res = await this.#corge.internals.resilience.singleflight(sfKey, runScan)
+    const revalidated = validateCachedScan(res, types, type)
+    return revalidated ? scanAttachmentOutput.parse(revalidated) : runScan()
   }
 
   #scanShortCircuit = async ({ input }: { input: ScanAttachmentInput }): Promise<ScanAttachmentOutput | undefined> => {
     this.#assertFileAccess(input.ref)
     const entry = await this.#corge.db.read('file', input.ref, false, { bypassRbac: true })
-    if (entry?.scan && (!input.type || entry.scan.type === input.type)) return scanAttachmentOutput.parse(entry.scan)
+    const valid = validateCachedScan(entry?.scan, getRegisteredAttachmentTypes(), input.type)
+    if (valid) return scanAttachmentOutput.parse(valid)
     if (entry?.scanError) {
       return this.#corge.errors.nonRetryableError(entry.scanError.agentHint, entry.scanError.reason)
     }
@@ -299,15 +320,21 @@ export class AttachmentsService {
   }): Promise<ProcessAttachmentsOutput | undefined> => {
     const tasks = extractAttachmentTasks(input)
     for (const t of tasks) this.#assertFileAccess(t.ref)
+    const types = getRegisteredAttachmentTypes()
     const uniqueRefs = [...new Set(tasks.map((t) => t.ref))]
-    const existingFiles = await this.#corge.db.list('file', { ids: uniqueRefs }, { bypassRbac: true })
+    const existingFiles = await this.#corge.db.list(
+      'file',
+      { ids: uniqueRefs, limit: Math.max(1, uniqueRefs.length) },
+      { bypassRbac: true }
+    )
     if (existingFiles.length < uniqueRefs.length) return undefined
     const fileMap = new Map<FileRef, SelectModel<'file'>>(existingFiles.map((f) => [f.id, f]))
     const attachments: ProcessedAttachment[] = []
     for (const t of tasks) {
       const fileDoc = fileMap.get(t.ref)
-      if (fileDoc?.scan && (!t.type || fileDoc.scan.type === t.type)) {
-        attachments.push({ ref: t.ref, scan: scanAttachmentOutput.parse(fileDoc.scan) })
+      const valid = validateCachedScan(fileDoc?.scan, types, t.type)
+      if (valid) {
+        attachments.push({ ref: t.ref, scan: scanAttachmentOutput.parse(valid) })
       } else if (fileDoc?.scanError) {
         attachments.push({ ref: t.ref, error: fileDoc.scanError.agentHint })
       } else {
@@ -331,6 +358,7 @@ export class AttachmentsService {
     try {
       return { ref: input.ref, scan: await this.scan(input, { step, types, preloadedFile }) }
     } catch (err) {
+      if (this.#corge.errors.isStaleWorkerEpochError(err)) throw err
       if (this.#corge.errors.isNonRetryableError(err)) {
         return { ref: input.ref, error: err instanceof Error ? err.message : String(err) }
       }
@@ -348,7 +376,11 @@ export class AttachmentsService {
     const parentCtx = this.#corge.internals.workflows.getContext()
 
     const uniqueRefs = [...new Set(tasks.map((t) => t.ref))]
-    const existingFiles = await this.#corge.db.list('file', { ids: uniqueRefs }, { bypassRbac: true })
+    const existingFiles = await this.#corge.db.list(
+      'file',
+      { ids: uniqueRefs, limit: Math.max(1, uniqueRefs.length) },
+      { bypassRbac: true }
+    )
     const fileMap = new Map<FileRef, SelectModel<'file'>>(existingFiles.map((f) => [f.id, f]))
 
     const attachments = await step.map(
@@ -369,12 +401,9 @@ export class AttachmentsService {
         timeout: `${this.#corge.config.tasks.scanDeadlineSeconds}s`,
         shortCircuit: (taskInput) => {
           const fileDoc = fileMap.get(taskInput.ref)
-          if (fileDoc?.scan && (!taskInput.type || fileDoc.scan.type === taskInput.type)) {
-            return { ref: taskInput.ref, scan: scanAttachmentOutput.parse(fileDoc.scan) }
-          }
-          if (fileDoc?.scanError) {
-            return { ref: taskInput.ref, error: fileDoc.scanError.agentHint }
-          }
+          const valid = validateCachedScan(fileDoc?.scan, opts?.types ?? getRegisteredAttachmentTypes(), taskInput.type)
+          if (valid) return { ref: taskInput.ref, scan: scanAttachmentOutput.parse(valid) }
+          if (fileDoc?.scanError) return { ref: taskInput.ref, error: fileDoc.scanError.agentHint }
           return undefined
         }
       }

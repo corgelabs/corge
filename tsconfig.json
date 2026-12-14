@@ -5,5 +5,5 @@
       "@corgelabs/corge": ["./src/index.ts"]
     }
   },
-  "include": ["src/**/*.ts", "bin/**/*.ts"]
+  "include": ["src/**/*.ts", "bin/**/*.ts", "tests/*.test.ts", "tests/e2e/**/*.ts"]
 }

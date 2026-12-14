@@ -2,17 +2,20 @@ import { createHash, createHmac } from 'node:crypto'
 import type { Context } from 'hono'
 import type { AppEnv } from '../config'
 import {
-  constantTimeEqual,
   constantTimeEqualBytes,
   readRequestHeader,
+  readTruncatedResponseText,
   resolveEnvScopedKey
 } from '../utils'
-import type { HmacVerifyResult, WebhookHmacSpec, WebhookTargetDefinition, WebhookTargetsMap } from './schema'
+import type {
+  HmacVerifyResult,
+  WebhookHmacSpec,
+  WebhookHttpTransport,
+  WebhookTargetDefinition,
+  WebhookTargetsMap
+} from './schema'
 
 const DEFAULT_TOLERANCE_SECONDS = 300
-
-export const resolveWebhookEnvScoped = resolveEnvScopedKey
-export { constantTimeEqual, constantTimeEqualBytes, readRequestHeader }
 
 export const resolveHmacSecret = (
   spec: WebhookHmacSpec,
@@ -166,4 +169,21 @@ export const buildWebhookDeliveryDocId = (eventId: string, target: string): stri
   const clean = `${eventId}__${target}`.replace(/[^A-Za-z0-9_-]/g, '_')
   const hash = createHash('sha256').update(`${eventId}\0${target}`).digest('hex').slice(0, 24)
   return `wh_${clean.slice(0, 80)}_${hash}`
+}
+
+export const testDeliveredKey = (deliveryId: string, isDev: boolean): string => `${isDev ? 'd' : 'p'}:${deliveryId}`
+
+export const extractWebhookHttpStatus = (err: unknown): number | undefined =>
+  err && typeof err === 'object' && typeof (err as { webhookHttpStatus?: unknown }).webhookHttpStatus === 'number'
+    ? (err as { webhookHttpStatus: number }).webhookHttpStatus
+    : undefined
+
+export const defaultFetchTransport: WebhookHttpTransport = async (url, init) => {
+  const res = await fetch(url, { ...init, redirect: 'error' })
+  if (res.ok) {
+    await res.body?.cancel().catch(() => {})
+    return { ok: true, status: res.status, text: async () => '' }
+  }
+  const errText = await readTruncatedResponseText(res, 250)
+  return { ok: false, status: res.status, text: async () => errText }
 }

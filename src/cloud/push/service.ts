@@ -145,12 +145,26 @@ export class CloudPushService {
   }
 
   sendBatch = async (inputs: readonly SendPushInput[], opts?: SendPushOptions): Promise<SendBatchPushResult> => {
+    if (!CORGE_CONFIG.cloud.push.enabled) {
+      return this.#corge.errors.httpError(503, 'Cloud Push is disabled', 'CLOUD_PUSH_DISABLED')
+    }
     const results: SendPushResult[] = []
     const concurrency = 20
     for (let i = 0; i < inputs.length; i += concurrency) {
       const slice = inputs.slice(i, i + concurrency)
-      const chunkRes = await Promise.all(slice.map((item) => this.send(item, opts)))
-      results.push(...chunkRes)
+      const settled = await Promise.allSettled(slice.map((item) => this.send(item, opts)))
+      for (const s of settled) {
+        if (s.status === 'fulfilled') results.push(s.value)
+        else {
+          results.push({
+            delivered: false,
+            permanentTokenError: false,
+            status: 500,
+            errorCode: 'BATCH_ITEM_ERROR',
+            errorMessage: s.reason instanceof Error ? s.reason.message : String(s.reason)
+          })
+        }
+      }
     }
     const delivered = results.filter((r) => r.delivered).length
     const permanentTokenErrors = results.filter((r) => r.permanentTokenError).length

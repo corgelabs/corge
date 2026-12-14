@@ -20,6 +20,7 @@ export interface HttpErrorOptions {
   retryAfterMs?: number
   details?: unknown
   extra?: Record<string, unknown>
+  headers?: Record<string, string>
 }
 
 export class NonRetryableError extends Error {
@@ -89,5 +90,6 @@ export interface CircuitBreakerRecord {
   failureCount: number
   firstFailureAt: number
   openedAt: number
+  probeStartedAt?: number
   updatedAt?: number
 }

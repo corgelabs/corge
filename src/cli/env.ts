@@ -12,12 +12,16 @@ const readDotEnv = (cwd = process.cwd()): Record<string, string> => {
 }
 
 const getSecretText = async (projectId: string, accessToken: string, secretName: string): Promise<string> => {
-  const url = `https://secretmanager.googleapis.com/v1/projects/${projectId}/secrets/${secretName}/versions/latest:access`
+  const url = `https://secretmanager.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/secrets/${encodeURIComponent(secretName)}/versions/latest:access`
   const res = await fetch(url, {
     headers: { Authorization: `Bearer ${accessToken}` },
     signal: AbortSignal.timeout(15_000)
   })
-  const data = (await res.json()) as { payload?: { data?: string }; error?: { message?: string } }
+  const rawText = await res.text()
+  let data: { payload?: { data?: string }; error?: { message?: string } } = {}
+  try {
+    data = JSON.parse(rawText) as typeof data
+  } catch {}
   if (!res.ok || !data.payload?.data) {
     throw new Error(`Secret is empty or not defined: ${secretName} (${data.error?.message ?? res.status})`)
   }
@@ -47,6 +51,9 @@ export const getSecrets = async (
           .filter(([key, value]) => !hasValue(value) && !hasValue(process.env[key]))
           .map(([key]) => key)
 
+  if (keysToResolve.length > 0 && !projectId) {
+    throw new Error(`Cannot resolve GCP Secret Manager keys (${keysToResolve.join(', ')}): GCP_PROJECT is not set`)
+  }
   if (keysToResolve.length > 0 && projectId) {
     const { access_token } = await applicationDefault().getAccessToken()
     if (!access_token) throw new Error('Failed to obtain GCP Application Default Credentials access token')
@@ -86,7 +93,24 @@ export const runWithGcpEnv = async (
       env: { ...process.env, ...env },
       stdio: 'inherit'
     })
-    child.on('error', reject)
-    child.on('close', (code) => resolve(code ?? 1))
+    const forward = (sig: NodeJS.Signals) => {
+      try {
+        child.kill(sig)
+      } catch {}
+    }
+    const cleanup = () => {
+      process.off('SIGINT', forward)
+      process.off('SIGTERM', forward)
+    }
+    process.on('SIGINT', forward)
+    process.on('SIGTERM', forward)
+    child.on('error', (err) => {
+      cleanup()
+      reject(err)
+    })
+    child.on('close', (code, signal) => {
+      cleanup()
+      resolve(code ?? (signal === 'SIGINT' ? 130 : signal === 'SIGTERM' ? 143 : 1))
+    })
   })
 }

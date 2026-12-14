@@ -1,4 +1,6 @@
+import { CORGE_CONFIG } from '../config'
 import type { Corge } from '../index'
+import { isUpstreamProviderError } from './errors'
 import { RateLimiter } from './limiter'
 import {
   CircuitBreakerOpenError,
@@ -21,7 +23,24 @@ const BREAKER_CACHE_TTL_MS = 3_000
 const BREAKER_FAILURE_WINDOW_MS = 30_000
 const BREAKER_TRIP_THRESHOLD = 3
 const BREAKER_OPEN_DURATION_MS = 45_000
+const BREAKER_HALF_OPEN_LEASE_MS = 15_000
+const BREAKER_FIRESTORE_TIMEOUT_MS = 1_500
 const HTTP_COUNTERS_MAX_SIZE = 5_000
+const HTTP_COUNTERS_SWEEP_BATCH = 16
+
+const withUnrefTimeout = async <T>(promise: Promise<T>, ms = BREAKER_FIRESTORE_TIMEOUT_MS): Promise<T> => {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error(`Circuit breaker Firestore timeout (${ms}ms)`)), ms)
+    timer.unref?.()
+  })
+  promise.catch(() => {})
+  try {
+    return await Promise.race([promise, timeout])
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}
 
 const breakerCacheKey = (key: CircuitBreakerKey, isDev: boolean): string => `${isDev ? 'dev' : 'prod'}:${key}`
 const breakerDocPath = (key: CircuitBreakerKey): string => `_system/breaker_${key}`
@@ -44,8 +63,10 @@ const getBreakerCacheLru = (key: string): { record: CircuitBreakerRecord; cached
 }
 
 const sweepExpiredHttpCounters = (now: number): void => {
+  let scanned = 0
   for (const [k, entry] of httpCounters) {
     if (now >= entry.resetAt) httpCounters.delete(k)
+    if (++scanned >= HTTP_COUNTERS_SWEEP_BATCH) break
   }
   if (httpCounters.size >= HTTP_COUNTERS_MAX_SIZE) {
     const oldest = httpCounters.keys().next().value
@@ -53,57 +74,21 @@ const sweepExpiredHttpCounters = (now: number): void => {
   }
 }
 
-export const isUpstreamProviderError = (err: unknown): boolean => {
-  if (!err) return false
-  const top = typeof err === 'object' ? (err as Record<string, unknown>) : {}
-  const inner =
-    top.lastError && typeof top.lastError === 'object'
-      ? (top.lastError as Record<string, unknown>)
-      : top.cause && typeof top.cause === 'object'
-        ? (top.cause as Record<string, unknown>)
-        : top
-  const rawStatus =
-    typeof top.statusCode === 'number'
-      ? top.statusCode
-      : typeof top.status === 'number'
-        ? top.status
-        : typeof inner.statusCode === 'number'
-          ? inner.statusCode
-          : typeof inner.status === 'number'
-            ? inner.status
-            : undefined
-  const code =
-    typeof top.code === 'string'
-      ? top.code.toUpperCase()
-      : typeof inner.code === 'string'
-        ? inner.code.toUpperCase()
-        : ''
-  const msg = `${err instanceof Error ? err.message : String(err)} ${typeof inner.message === 'string' ? inner.message : ''}`
-  const lower = msg.toLowerCase()
-  const parsedStatusMatch = /\b(?:status(?:\s+code)?|http)\s*[:=]?\s*(\d{3})\b/i.exec(msg)
-  const status = rawStatus ?? (parsedStatusMatch?.[1] ? Number(parsedStatusMatch[1]) : undefined)
-
-  if (status !== undefined) {
-    if (status >= 400 && status < 500 && status !== 408 && status !== 429) return false
-    if (status === 408 || status === 429 || status >= 500) return true
+export const runProviderFailover = async <P, T>(
+  chain: readonly P[],
+  isEligible: (err: unknown) => boolean,
+  fn: (provider: P) => Promise<T>
+): Promise<T> => {
+  let lastErr: unknown
+  for (let i = 0; i < chain.length; i++) {
+    try {
+      return await fn(chain[i]!)
+    } catch (err) {
+      lastErr = err
+      if (i === chain.length - 1 || !isEligible(err)) throw err
+    }
   }
-
-  return (
-    code === 'ETIMEDOUT' ||
-    code === 'ECONNRESET' ||
-    code === 'ECONNREFUSED' ||
-    code === 'UND_ERR_CONNECT_TIMEOUT' ||
-    lower.includes('etimedout') ||
-    lower.includes('econnreset') ||
-    lower.includes('econnrefused') ||
-    lower.includes('socket hang up') ||
-    lower.includes('bad gateway') ||
-    lower.includes('service unavailable') ||
-    lower.includes('gateway timeout') ||
-    lower.includes('502') ||
-    lower.includes('503') ||
-    lower.includes('504')
-  )
+  throw lastErr
 }
 
 export class ResilienceService {
@@ -125,18 +110,24 @@ export class ResilienceService {
 
   singleflight = <T>(key: string, fn: () => Promise<T>, opts?: SingleflightOptions): Promise<T> => {
     const scope = opts?.scope ?? 'tenant'
-    const active = this.#corge.internals.context.getState()
-    const activeUserId = scope === 'tenant' ? active?.userId : undefined
-    const scopedKey = activeUserId ? `tenant:${activeUserId}:${key}` : `global:${key}`
+    const env = this.#corge.env
+    const envTag = env.isDev ? 'dev' : 'prod'
+    const activeUserId = scope === 'tenant' ? this.#corge.userId : undefined
+    const scopedKey =
+      scope === 'tenant'
+        ? activeUserId
+          ? `tenant:${envTag}:${activeUserId}:${key}`
+          : `anon:${envTag}:${key}`
+        : `global:${envTag}:${key}`
 
     const existing = inflight.get(scopedKey) as Promise<T> | undefined
     if (existing) return existing
 
     const exec =
-      scope === 'global' && active
+      scope === 'global'
         ? () =>
             this.#corge.internals.context.run(
-              { env: active.env, userId: this.#corge.config.auth.adminUserId, role: 'admin' },
+              { env, userId: this.#corge.config.auth.adminUserId, role: 'admin' },
               fn
             )
         : fn
@@ -185,13 +176,18 @@ export class ResilienceService {
   }
 
   acquireHttpLimit = (key: string, max = 300, windowMs = 60_000): void => {
+    if (max <= 0) {
+      this.#corge.errors.httpError(429, 'Rate limit exceeded', 'RATE_LIMITED', Math.max(1_000, windowMs))
+    }
+    const scopedKey = `${this.#corge.env.isDev ? 'd' : 'p'}:${key}`
     const now = Date.now()
-    const existing = httpCounters.get(key)
+    const existing = httpCounters.get(scopedKey)
     if (!existing || now >= existing.resetAt) {
-      if (!existing && httpCounters.size >= HTTP_COUNTERS_MAX_SIZE) {
+      if (existing) httpCounters.delete(scopedKey)
+      else if (httpCounters.size >= HTTP_COUNTERS_MAX_SIZE) {
         sweepExpiredHttpCounters(now)
       }
-      httpCounters.set(key, { count: 1, resetAt: now + windowMs })
+      httpCounters.set(scopedKey, { count: 1, resetAt: now + windowMs })
       return
     }
     if (existing.count >= max) {
@@ -213,11 +209,17 @@ export class ResilienceService {
       return hit.record
     }
 
+    if (!CORGE_CONFIG.gcpProject) {
+      const local: CircuitBreakerRecord = hit?.record ?? { state: 'CLOSED', failureCount: 0, firstFailureAt: 0, openedAt: 0 }
+      setBreakerCacheLru(cKey, { record: local, cachedAt: now })
+      return local
+    }
+
     return this.singleflight(
       `breaker:read:${cKey}`,
       async () => {
         try {
-          const snap = await this.#corge.db.firestore(isDev).doc(breakerDocPath(breakerKey)).get()
+          const snap = await withUnrefTimeout(this.#corge.db.firestore(isDev).doc(breakerDocPath(breakerKey)).get())
           const d = snap.data() as Partial<CircuitBreakerRecord> | undefined
           const record: CircuitBreakerRecord = {
             state: d?.state === 'OPEN' || d?.state === 'HALF_OPEN' ? d.state : 'CLOSED',
@@ -247,7 +249,8 @@ export class ResilienceService {
       updatedAt: Date.now()
     }
     setBreakerCacheLru(cKey, { record, cachedAt: Date.now() })
-    await this.#corge.db.firestore(isDev).doc(breakerDocPath(breakerKey)).set(record).catch(() => {})
+    if (!CORGE_CONFIG.gcpProject) return
+    await withUnrefTimeout(this.#corge.db.firestore(isDev).doc(breakerDocPath(breakerKey)).set(record)).catch(() => {})
   }
 
   #computeWindowFailureState = (prevFirst: number, prevCount: number, now: number): CircuitBreakerRecord => {
@@ -264,40 +267,96 @@ export class ResilienceService {
     }
   }
 
+  #nextFailureRecord = (
+    prevState: CircuitBreakerStateName,
+    prevFirst: number,
+    prevCount: number,
+    now: number
+  ): CircuitBreakerRecord =>
+    prevState === 'HALF_OPEN'
+      ? {
+          state: 'OPEN',
+          failureCount: Math.max(BREAKER_TRIP_THRESHOLD, prevCount + 1),
+          firstFailureAt: prevFirst || now,
+          openedAt: now,
+          updatedAt: now
+        }
+      : this.#computeWindowFailureState(prevFirst, prevCount, now)
+
   #recordBreakerFailure = async (breakerKey: CircuitBreakerKey, isDev: boolean): Promise<CircuitBreakerRecord> => {
     const cKey = breakerCacheKey(breakerKey, isDev)
+    const now = Date.now()
+    if (!CORGE_CONFIG.gcpProject) {
+      const localPrev = getBreakerCacheLru(cKey)?.record
+      const next = this.#nextFailureRecord(
+        localPrev?.state ?? 'CLOSED',
+        localPrev?.firstFailureAt ?? 0,
+        localPrev?.failureCount ?? 0,
+        now
+      )
+      setBreakerCacheLru(cKey, { record: next, cachedAt: now })
+      return next
+    }
     const db = this.#corge.db.firestore(isDev)
     const docRef = db.doc(breakerDocPath(breakerKey))
-    const now = Date.now()
 
     try {
-      const updated = await db.runTransaction(async (tx) => {
+      const updated = await withUnrefTimeout(db.runTransaction(async (tx) => {
         const snap = await tx.get(docRef)
         const d = snap.data() as Partial<CircuitBreakerRecord> | undefined
         const prevState: CircuitBreakerStateName =
           d?.state === 'OPEN' || d?.state === 'HALF_OPEN' ? d.state : 'CLOSED'
         const prevFirst = typeof d?.firstFailureAt === 'number' ? d.firstFailureAt : 0
         const prevCount = typeof d?.failureCount === 'number' ? d.failureCount : 0
-        const next: CircuitBreakerRecord =
-          prevState === 'HALF_OPEN'
-            ? {
-                state: 'OPEN',
-                failureCount: Math.max(BREAKER_TRIP_THRESHOLD, prevCount + 1),
-                firstFailureAt: prevFirst || now,
-                openedAt: now,
-                updatedAt: now
-              }
-            : this.#computeWindowFailureState(prevFirst, prevCount, now)
+        const next = this.#nextFailureRecord(prevState, prevFirst, prevCount, now)
         tx.set(docRef, next)
         return next
-      })
+      }))
       setBreakerCacheLru(cKey, { record: updated, cachedAt: now })
       return updated
     } catch {
       const localPrev = getBreakerCacheLru(cKey)?.record
-      const next = this.#computeWindowFailureState(localPrev?.firstFailureAt ?? 0, localPrev?.failureCount ?? 0, now)
+      const next = this.#nextFailureRecord(
+        localPrev?.state ?? 'CLOSED',
+        localPrev?.firstFailureAt ?? 0,
+        localPrev?.failureCount ?? 0,
+        now
+      )
       setBreakerCacheLru(cKey, { record: next, cachedAt: now })
       return next
+    }
+  }
+
+  #tryAcquireHalfOpenProbe = async (
+    breakerKey: CircuitBreakerKey,
+    targetIsDev: boolean,
+    now: number
+  ): Promise<'acquired' | 'closed' | 'denied'> => {
+    const cKey = breakerCacheKey(breakerKey, targetIsDev)
+    if (halfOpenProbes.has(cKey)) return 'denied'
+    halfOpenProbes.add(cKey)
+    if (!CORGE_CONFIG.gcpProject) return 'acquired'
+    const db = this.#corge.db.firestore(targetIsDev)
+    const docRef = db.doc(breakerDocPath(breakerKey))
+    try {
+      const outcome = await withUnrefTimeout(
+        db.runTransaction(async (tx) => {
+          const snap = await tx.get(docRef)
+          const d = snap.data() as Partial<CircuitBreakerRecord> | undefined
+          if (!d || d.state === 'CLOSED') return 'closed' as const
+          if (d.state === 'OPEN' && now - (d.openedAt ?? 0) < BREAKER_OPEN_DURATION_MS) return 'denied' as const
+          if (d.state === 'HALF_OPEN' && now - (d.probeStartedAt ?? d.updatedAt ?? 0) < BREAKER_HALF_OPEN_LEASE_MS) {
+            return 'denied' as const
+          }
+          tx.set(docRef, { state: 'HALF_OPEN', probeStartedAt: now, updatedAt: now }, { merge: true })
+          return 'acquired' as const
+        })
+      )
+      if (outcome !== 'acquired') halfOpenProbes.delete(cKey)
+      return outcome
+    } catch {
+      halfOpenProbes.delete(cKey)
+      return 'denied'
     }
   }
 
@@ -313,28 +372,24 @@ export class ResilienceService {
     const now = Date.now()
     let acquiredHalfOpenProbe = false
 
-    if (current.state === 'OPEN') {
-      if (now - current.openedAt >= BREAKER_OPEN_DURATION_MS) {
-        current = { ...current, state: 'HALF_OPEN' }
-        setBreakerCacheLru(cKey, { record: current, cachedAt: now })
-        void this.#corge.db
-          .firestore(targetIsDev)
-          .doc(breakerDocPath(breakerKey))
-          .set({ state: 'HALF_OPEN', updatedAt: now }, { merge: true })
-          .catch(() => {})
-      } else {
-        if (fallbackFn) return fallbackFn()
-        throw new CircuitBreakerOpenError(breakerKey)
-      }
+    if (current.state === 'OPEN' && now - current.openedAt < BREAKER_OPEN_DURATION_MS) {
+      if (fallbackFn) return fallbackFn()
+      throw new CircuitBreakerOpenError(breakerKey)
     }
 
-    if (current.state === 'HALF_OPEN') {
-      if (halfOpenProbes.has(cKey)) {
+    if (current.state === 'OPEN' || current.state === 'HALF_OPEN') {
+      const probe = await this.#tryAcquireHalfOpenProbe(breakerKey, targetIsDev, now)
+      if (probe === 'denied') {
         if (fallbackFn) return fallbackFn()
         throw new CircuitBreakerOpenError(breakerKey)
       }
-      halfOpenProbes.add(cKey)
-      acquiredHalfOpenProbe = true
+      if (probe === 'closed') {
+        current = { state: 'CLOSED', failureCount: 0, firstFailureAt: 0, openedAt: 0, updatedAt: now }
+      } else {
+        acquiredHalfOpenProbe = true
+        current = { ...current, state: 'HALF_OPEN', probeStartedAt: now }
+      }
+      setBreakerCacheLru(cKey, { record: current, cachedAt: now })
     }
 
     try {
@@ -347,6 +402,8 @@ export class ResilienceService {
       if (isUpstreamProviderError(err)) {
         await this.#recordBreakerFailure(breakerKey, targetIsDev)
         if (fallbackFn) return fallbackFn()
+      } else if (acquiredHalfOpenProbe) {
+        await this.resetCircuitBreaker(breakerKey, targetIsDev)
       }
       throw err
     } finally {

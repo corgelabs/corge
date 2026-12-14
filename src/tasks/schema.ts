@@ -44,6 +44,8 @@ export interface TaskStatusRecord<O = unknown> {
   progress?: TaskProgressUpdate
   response?: O
   error?: string
+  nonRetryable?: boolean
+  errorCode?: string
   createdAt?: string
   updatedAt?: string
 }
@@ -130,6 +132,7 @@ export interface StepRunner extends StepFn {
   progress: (update: TaskProgressUpdate) => Promise<void>
   flush: () => Promise<PromiseSettledResult<unknown>[]>
   compensate: () => Promise<void>
+  onCommit?: (fn: () => Promise<void>) => void
 }
 
 export interface RollbackLeg<T> {
@@ -158,6 +161,7 @@ export class TaskYieldSignal extends Error {
     public readonly reason: 'sleeping' | 'waiting_signal' | 'continue_as_new' | 'yield',
     public readonly meta: {
       delaySeconds?: number
+      sleepStepId?: string
       signalName?: string
       timeoutMs?: number
       newInput?: unknown
@@ -185,6 +189,10 @@ export interface ActiveTaskExecution {
   step: StepRunner
   controller: AbortController
   claimedEpoch?: number
+  env: AppBindings
+  userId: EntryId
+  userRole: DbRole
+  wfCtx: WorkflowContext
 }
 
 export interface ActiveWorkflowStore {
@@ -256,8 +264,8 @@ export interface RouteRegistryItem {
   description: string
   mcp?: boolean
   tool?: boolean
-  input?: z.ZodType<any>
-  output?: z.ZodType<any>
+  input?: z.ZodType
+  output?: z.ZodType
   guard?: BaseRouteConfig['guard']
 }
 

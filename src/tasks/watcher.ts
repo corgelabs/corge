@@ -38,6 +38,27 @@ export class TaskWatcherEngine {
 
   getActiveWatcherCount = (): number => activeWatcherCount
 
+  #buildBatchRequests = (parent: string, chunk: BatchItem[]) =>
+    chunk.map((i) => {
+      const workerUri = getWorkerUri(i.payload.isDev)
+      return {
+        parent,
+        task: {
+          dispatchDeadline: `${i.deadline}s`,
+          ...(i.scheduleDelaySeconds && i.scheduleDelaySeconds > 0
+            ? { scheduleTime: new Date(Date.now() + Math.round(i.scheduleDelaySeconds * 1000)).toISOString() }
+            : {}),
+          httpRequest: {
+            url: workerUri,
+            httpMethod: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: Buffer.from(JSON.stringify({ data: i.payload })).toString('base64'),
+            oidcToken: { serviceAccountEmail: CORGE_CONFIG.serviceAccount, audience: workerUri }
+          }
+        }
+      }
+    })
+
   #sendBatch = async (queueParent: string, chunk: BatchItem[]): Promise<void> => {
     try {
       await this.#corge.internals.resilience.acquireLimit('workflows', chunk.length)
@@ -49,49 +70,35 @@ export class TaskWatcherEngine {
         'content-type': 'application/json',
         'x-goog-user-project': CORGE_CONFIG.gcpProject
       }
-      const buildRequests = (parent: string) =>
-        chunk.map((i) => {
-          const workerUri = getWorkerUri(i.payload.isDev)
-          return {
-            parent,
-            task: {
-              dispatchDeadline: `${i.deadline}s`,
-              ...(i.scheduleDelaySeconds && i.scheduleDelaySeconds > 0
-                ? { scheduleTime: new Date(Date.now() + Math.round(i.scheduleDelaySeconds * 1000)).toISOString() }
-                : {}),
-              httpRequest: {
-                url: workerUri,
-                httpMethod: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: Buffer.from(JSON.stringify({ data: i.payload })).toString('base64'),
-                oidcToken: { serviceAccountEmail: CORGE_CONFIG.serviceAccount, audience: workerUri }
-              }
-            }
-          }
-        })
 
       let targetParent = queueParent
       let lastErr: Error | null = null
+      let recovered404 = 0
       for (let a = 0; a < 3; a++) {
         try {
           const res = await fetch(`https://cloudtasks.googleapis.com/v2/${targetParent}/tasks:batchCreate`, {
             method: 'POST',
             headers,
-            body: JSON.stringify({ requests: buildRequests(targetParent) }),
+            body: JSON.stringify({ requests: this.#buildBatchRequests(targetParent, chunk) }),
             signal: AbortSignal.timeout(15_000)
           })
-          if (res.status === 404 && targetParent !== queueBase) {
-            const createRes = await fetch(`https://cloudtasks.googleapis.com/v2/${getQueueLoc()}/queues`, {
-              method: 'POST',
-              headers,
-              body: JSON.stringify({
-                name: targetParent,
-                rateLimits: { maxDispatchesPerSecond: 500, maxConcurrentDispatches: 1000 },
-                retryConfig: { maxAttempts: CORGE_CONFIG.tasks.maxAttempts, minBackoff: '2s', maxBackoff: '20s' }
-              }),
-              signal: AbortSignal.timeout(15_000)
-            }).catch(() => null)
+          if (res.status === 404 && targetParent !== queueBase && recovered404 < 2) {
+            recovered404 += 1
+            const createRes =
+              recovered404 === 1
+                ? await fetch(`https://cloudtasks.googleapis.com/v2/${getQueueLoc()}/queues`, {
+                    method: 'POST',
+                    headers,
+                    body: JSON.stringify({
+                      name: targetParent,
+                      rateLimits: { maxDispatchesPerSecond: 500, maxConcurrentDispatches: 1000 },
+                      retryConfig: { maxAttempts: Math.max(CORGE_CONFIG.tasks.maxAttempts, 5), minBackoff: '5s', maxBackoff: '30s' }
+                    }),
+                    signal: AbortSignal.timeout(15_000)
+                  }).catch(() => null)
+                : null
             if (!createRes?.ok) targetParent = queueBase
+            a -= 1
             continue
           }
           if (!res.ok) throw new Error(`Cloud Tasks batchCreate (${res.status}): ${await res.text()}`)
@@ -163,7 +170,7 @@ export class TaskWatcherEngine {
     const d = snap.exists ? (snap.data() as TaskRecord<O> | undefined) : undefined
     if (!isTerminalRecord(d)) return null
     if (d.status === 'completed') {
-      return { status: 'completed', response: await this.#steps.maybeHydrateStepValue<O>(d.response, isDev) }
+      return { status: 'completed', response: await this.#steps.maybeHydrateStepValue<O>(d.response, snap.id, isDev) }
     }
     return d
   }
@@ -188,7 +195,10 @@ export class TaskWatcherEngine {
           opts.finishResolve(record, true)
           return
         }
-        const rawData = snap.data() as { lastHeartbeatAt?: number } | undefined
+        const rawData = snap.data() as { status?: string; lastHeartbeatAt?: number } | undefined
+        if (rawData?.status === 'sleeping' || rawData?.status === 'waiting_signal' || rawData?.status === 'compensating') {
+          return
+        }
         const lastHb = typeof rawData?.lastHeartbeatAt === 'number' ? rawData.lastHeartbeatAt : opts.createdAt
         if (Date.now() - lastHb > CORGE_CONFIG.tasks.heartbeatStaleMs) {
           hedged = true
@@ -266,7 +276,14 @@ export class TaskWatcherEngine {
         cleanup.detachTimer.unref?.()
       }
       if (watchOpts?.dispatch) {
-        watchOpts.dispatch().catch((err) => finishResolve({ status: 'errored', error: err instanceof Error ? err.message : String(err) }, false))
+        watchOpts.dispatch().catch((err) => {
+          if (this.#corge.errors.isStaleWorkerEpochError(err)) return
+          const errMsg = err instanceof Error ? err.message : String(err)
+          void docRef
+            .set({ status: 'errored', error: errMsg, updatedAt: new Date().toISOString() }, { merge: true })
+            .catch(() => {})
+          finishResolve({ status: 'errored', error: errMsg }, false)
+        })
       }
     })
 

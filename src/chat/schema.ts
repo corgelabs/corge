@@ -122,6 +122,7 @@ export interface GetContextOptions {
   userState?: Record<string, unknown>
   /** Compact recent chat turns forwarded to the classifier for follow-up continuity. */
   recentConversation?: string
+  abortSignal?: AbortSignal
 }
 
 export interface DynamicContextBlockInput {
@@ -169,13 +170,19 @@ export interface WorkflowToolSpec {
   tool?: boolean
   auth?: AuthLevel
   scopes?: readonly string[]
-  execute: (input: any, userId: EntryId, opts?: { signal?: AbortSignal; role?: DbRole }) => Promise<unknown>
+  preserveKeys?: readonly string[]
+  execute: (
+    input: any,
+    userId: EntryId,
+    opts?: { signal?: AbortSignal; role?: DbRole; scopes?: readonly string[] }
+  ) => Promise<unknown>
 }
 
 export interface VerifiedAgentToolContext {
   corge: Corge
   chatId?: string
   abortSignal?: AbortSignal
+  callerScopes?: readonly string[]
 }
 
 export interface RunAgentOptions {
@@ -184,6 +191,7 @@ export interface RunAgentOptions {
   abortSignal?: AbortSignal
   dynamicContext?: DynamicContextBlockInput
   corge?: Corge
+  callerScopes?: readonly string[]
   onFinish?: Parameters<typeof streamText>[0]['onFinish']
 }
 
@@ -241,8 +249,10 @@ export interface PersistTurnCompletionOpts {
   finalUserText: string
   userPartsForStorage: unknown[]
   stagedRefs: FileRef[]
+  generationId?: string
   unsubCancelWatch: (() => void) | undefined
   key: string
+  corge?: Corge
   onFinally?: () => void
 }
 

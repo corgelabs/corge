@@ -34,7 +34,10 @@ describe('Corge 4.1.0 — WASM Code Mode, Dedicated-Queue Cloud Tasks & FCM Push
         enabled: true,
         memoryLimitBytes: 16 * 1024 * 1024,
         timeoutMs: 5_000,
-        maxRpcCalls: 10
+        cpuTimeoutMs: 5_000,
+        maxRpcCalls: 10,
+        maxInFlightRpcCalls: 10,
+        maxResultBytes: 256_000
       },
       cloud: {
         tasks: { enabled: true, maxChainDepth: 2 },
@@ -94,7 +97,7 @@ describe('Corge 4.1.0 — WASM Code Mode, Dedicated-Queue Cloud Tasks & FCM Push
       hasRequire: false,
       hasFetch: false,
       hasBuffer: false,
-      ctorEscape: 'undefined'
+      ctorEscape: 'blocked'
     })
 
     // 2. Unauthorized static import rejected fail-closed
@@ -191,10 +194,9 @@ describe('Corge 4.1.0 — WASM Code Mode, Dedicated-Queue Cloud Tasks & FCM Push
       }
     })
 
-    // 1. Virtual import { corge } from '@corgelabs/corge' + Promise.all + dryRun propagation + console.log capture
+    // 1. Virtual import { corge } from '@corgelabs/corge' + Promise.all + console.log capture
     const clientRun = await corge.code.execute(
       {
-        dryRun: true,
         input: { minRent: 120000 },
         code: `
           import { corge } from '@corgelabs/corge'
@@ -204,15 +206,15 @@ describe('Corge 4.1.0 — WASM Code Mode, Dedicated-Queue Cloud Tasks & FCM Push
           ])
           const top = [...a.offers, ...b.offers].filter((o) => o.rent >= ctx.input.minRent)
           console.log('matched', top.length)
-          const preview = await corge.routes.offers_accept({ offerId: top[0].id })
-          return { matched: top.length, preview }
+          const accepted = await corge.routes.offers_accept({ offerId: top[0].id })
+          return { matched: top.length, accepted }
         `
       },
       { userId: 'club_client_1', role: 'user', callerScopes: ['club:client'] }
     )
     assert.deepEqual(clientRun.result, {
       matched: 2,
-      preview: { accepted: false, dryRun: true, offerId: 2 }
+      accepted: { accepted: true, dryRun: false, offerId: 2 }
     })
     assert.deepEqual(clientRun.logs, ['matched 2'])
     assert.equal(clientRun.callsUsed, 3)
@@ -275,6 +277,102 @@ describe('Corge 4.1.0 — WASM Code Mode, Dedicated-Queue Cloud Tasks & FCM Push
     )
     assert.equal((adminRun.result as { delivered: boolean }).delivered, true)
     assert.equal(pushSent.length, 1)
+  })
+
+  test('codeMode worker engine: native TS, non-blocking event loop, cpuTimeoutMs vs timeoutMs, detached RPC, soft truncation & breakout guard', async () => {
+    corge.createApp({
+      routes: {
+        slow_echo: corge.define.route({
+          method: 'POST',
+          path: '/slow-echo',
+          codeMode: true,
+          input: z.object({ delayMs: z.number().int().min(0).max(2_000).optional(), tag: z.string().optional() }),
+          handler: async ({ input }) => {
+            if (input.delayMs) await new Promise((r) => setTimeout(r, input.delayMs))
+            return { tag: input.tag ?? 'ok' }
+          }
+        })
+      }
+    })
+
+    // 1. Native TypeScript syntax (interfaces, annotations, `as`, typed default export)
+    const tsRes = await corge.code.execute<{ userId: string; total: number; tag: string }>(
+      {
+        input: { base: 19 },
+        code: `
+          import { corge } from '@corgelabs/corge'
+          interface InputShape { base: number }
+          export default async (c: { userId: string; input: unknown }) => {
+            const cfg = c.input as InputShape
+            const echo = (await corge.routes.slow_echo({ tag: 'ts-ok' })) as { tag: string }
+            const total: number = cfg.base + 23
+            return { userId: c.userId, total, tag: echo.tag }
+          }
+        `
+      },
+      { userId: 'u_ts', role: 'user', callerScopes: ['*'] }
+    )
+    assert.deepEqual(tsRes.result, { userId: 'u_ts', total: 42, tag: 'ts-ok' })
+    assert.equal(tsRes.callsUsed, 1)
+
+    // 2. Worker isolation: runaway guest loop does NOT block Node's main event loop
+    corge.define.config({ codeMode: { timeoutMs: 2_000, cpuTimeoutMs: 350 } })
+    let tickElapsedMs = 9999
+    const loopPromise = corge.code.execute(
+      { code: 'while (true) {}' },
+      { userId: 'u_spin', role: 'user', callerScopes: ['*'] }
+    )
+    const tickStart = performance.now()
+    await new Promise((r) => setTimeout(r, 30))
+    tickElapsedMs = performance.now() - tickStart
+    await assert.rejects(
+      () => loopPromise,
+      (err: unknown) =>
+        corge.errors.isCorgeHttpException(err) &&
+        err.status === 408 &&
+        err.code === 'CODE_TIMEOUT' &&
+        /CPU time limit/i.test(err.message)
+    )
+    assert.ok(tickElapsedMs < 180, `Main event loop must stay responsive while worker spins (got ${Math.round(tickElapsedMs)}ms)`)
+
+    // 3. Separate cpuTimeoutMs vs timeoutMs: 300ms async I/O wait succeeds under 150ms CPU cap
+    corge.define.config({ codeMode: { timeoutMs: 2_000, cpuTimeoutMs: 150 } })
+    const slowIoRes = await corge.code.execute<{ tag: string }>(
+      { code: `return await corge.routes.slow_echo({ delayMs: 300, tag: 'io-ok' })` },
+      { userId: 'u_io', role: 'user', callerScopes: ['*'] }
+    )
+    assert.deepEqual(slowIoRes.result, { tag: 'io-ok' })
+
+    // 4. Detached / unawaited RPC rejected fail-closed
+    corge.define.config({ codeMode: { timeoutMs: 5_000, cpuTimeoutMs: 5_000 } })
+    await assert.rejects(
+      () =>
+        corge.code.execute(
+          { code: `corge.routes.slow_echo({ delayMs: 150, tag: 'detached' }); return 'early'` },
+          { userId: 'u_det', role: 'user', callerScopes: ['*'] }
+        ),
+      (err: unknown) => corge.errors.isCorgeHttpException(err) && err.status === 400 && err.code === 'CODE_EXECUTION_ERROR'
+    )
+
+    // 5. In-guest soft truncation when return payload exceeds maxResultBytes
+    corge.define.config({ codeMode: { maxResultBytes: 1_024 } })
+    const truncRes = await corge.code.execute<string>(
+      { code: `console.log('trunc-log'); return { big: 'x'.repeat(8_000) }` },
+      { userId: 'u_trunc', role: 'user', callerScopes: ['*'] }
+    )
+    assert.equal(truncRes.truncated, true)
+    assert.match(String(truncRes.result), /\[truncated > 1024 bytes\]/)
+    assert.deepEqual(truncRes.logs, ['trunc-log'])
+
+    // 6. Unbalanced delimiter wrapper breakout rejected fail-closed
+    await assert.rejects(
+      () =>
+        corge.code.execute(
+          { code: `}; return { pwned: true }; const x = async () => {` },
+          { userId: 'u_brk', role: 'user', callerScopes: ['*'] }
+        ),
+      (err: unknown) => corge.errors.isCorgeHttpException(err) && err.status === 400 && err.code === 'CODE_EXECUTION_ERROR'
+    )
   })
 
   test('cloud.tasks: dedicated queue, 90-day 28d hop-chaining, dedupe, cancel, fail-closed re-auth & chain depth guard', async () => {
@@ -449,9 +547,9 @@ describe('Corge 4.1.0 — WASM Code Mode, Dedicated-Queue Cloud Tasks & FCM Push
     assert.equal(chainExceeded.errorCode, 'CLOUD_TASK_CHAIN_DEPTH_EXCEEDED')
   })
 
-  test('cloud.push: FCM HTTP v1 payload formatting, BrowserToken filter & permanent error classification', async () => {
-    assert.equal(isUsableDeviceToken('BrowserToken-123'), true)
-    assert.equal(isUsableDeviceToken('BrowserToken-123', ['BrowserToken']), false)
+  test('cloud.push: FCM HTTP v1 payload formatting, ignored token filter & permanent error classification', async () => {
+    assert.equal(isUsableDeviceToken('web-placeholder-token-123'), true)
+    assert.equal(isUsableDeviceToken('web-placeholder-token-123', ['web-placeholder-token']), false)
     assert.equal(isUsableDeviceToken(''), false)
     assert.equal(isUsableDeviceToken('dValidFcmToken:APA91b'), true)
 
@@ -491,12 +589,12 @@ describe('Corge 4.1.0 — WASM Code Mode, Dedicated-Queue Cloud Tasks & FCM Push
       return { status: 200, data: { name: `projects/${req.projectId}/messages/ok_1` } }
     })
 
-    corge.define.config({ cloud: { push: { ignoredTokenSubstrings: ['BrowserToken'] } } })
+    corge.define.config({ cloud: { push: { ignoredTokenSubstrings: ['web-placeholder-token'] } } })
     const batch = await corge.cloud.push.sendBatch(
       [
         { token: 'good_tok', title: 'Hi', body: 'World' },
         { token: 'dead_tok', title: 'Hi', body: 'World' },
-        { token: 'BrowserToken_skip', title: 'Hi', body: 'World' }
+        { token: 'web-placeholder-token_skip', title: 'Hi', body: 'World' }
       ],
       { isDev: true }
     )

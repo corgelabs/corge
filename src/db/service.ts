@@ -3,20 +3,15 @@ import type { Firestore } from 'firebase-admin/firestore'
 import type { DbAction, DbRole } from '../config'
 import type { Corge } from '../index'
 import type { StepRunner } from '../tasks'
+import { resolveTargetRole } from '../utils'
 import { cascadeEraseUserCollections } from './erasure'
 import {
-  getCollectionDef,
-  type CollectionName,
-  type DbCallContext,
-  type DbListOptions,
-  type DbListPage,
-  type EntryId,
-  type InsertData,
-  type SelectModel,
-  type UpdateData
+  getCollectionDef, type CollectionName, type DbCallContext, type DbListOptions,
+  type DbListPage, type EntryId, type InsertData, type SelectModel, type UpdateData
 } from './schema'
 import {
   buildScopedCollectionQuery,
+  clampListLimit,
   ensureFirebaseApp,
   executeFilteredListQuery,
   filterAndOrderInMemoryDocs,
@@ -26,6 +21,9 @@ import {
   inspectWhereFilters,
   isCreateOwnScopeAllowed,
   isFirestoreAlreadyExistsError,
+  isFirestoreNotFoundError,
+  isSafeFirestoreDocId,
+  projectSelectedFields,
   resolveAllowedScope,
   resolveJunction,
   stripImmutableUpdateFields,
@@ -64,16 +62,18 @@ export class DbService {
     )
   }
 
-  #effectiveCtx = (ctx?: DbCallContext): DbCallContext => ({
-    userId: this.#corge.userId,
-    userRole: this.#corge.role,
-    ...ctx
-  })
+  #effectiveCtx = (ctx?: DbCallContext): DbCallContext => {
+    const userId = ctx?.userId ?? this.#corge.userId
+    const userRole = resolveTargetRole(this.#corge.userId, this.#corge.role, ctx?.userId, ctx?.userRole, (uid) =>
+      this.#corge.internals.auth.resolveUserRole(uid)
+    )
+    return { ...ctx, userId, userRole }
+  }
 
   #resolveRole = (ctx?: DbCallContext): DbRole =>
     this.#corge.internals.auth.resolveUserRole(ctx?.userId, ctx?.userRole)
 
-  #isEntryOwner = async (collection: CollectionName, doc: Record<string, any>, userId: EntryId): Promise<boolean> => {
+  #isEntryOwner = async (collection: CollectionName, doc: Record<string, unknown>, userId: EntryId): Promise<boolean> => {
     if (!userId) return false
     if (userId === this.#corge.config.auth.adminUserId) return true
     const def = getCollectionDef(collection)
@@ -82,23 +82,33 @@ export class DbService {
     if (rel === '1:1') return doc[def.userRelation?.userField ?? 'id'] === userId
     if (rel === '1:N' || rel === 'N:1') return doc[def.userRelation?.userField ?? 'userId'] === userId
     if (rel === 'M:N' && def.userRelation?.junction) {
+      if (typeof doc.id !== 'string' || !doc.id) return false
       const { collection: jCol, userField, targetField } = resolveJunction(collection, def.userRelation.junction)
       const jSnap = await this.firestore()
         .collection(jCol)
         .where(userField, '==', userId)
         .where(targetField, '==', doc.id)
+        .where('deleted', '==', false)
         .limit(1)
         .get()
-      return !jSnap.empty
+      return jSnap.docs.some((d) => d.data()?.deleted !== true)
     }
     const arr = doc[def.userRelation?.userIdsField ?? 'userIds']
     return Array.isArray(arr) && arr.includes(userId)
   }
 
+  #validatedDocRef = (collection: CollectionName, id: string): FirebaseFirestore.DocumentReference => {
+    if (!isSafeFirestoreDocId(id)) {
+      this.#corge.errors.httpError(400, `Invalid document ID for ${collection}`, 'BAD_REQUEST')
+    }
+    return this.firestore().collection(collection).doc(id)
+  }
+
   #fetchRawEntry = async <T extends CollectionName>(collection: T, id: string): Promise<SelectModel<T> | undefined> => {
     if (!id) return undefined
+    const docRef = this.#validatedDocRef(collection, id)
     await this.#corge.internals.resilience.acquireLimit('firestore')
-    const snap = await this.firestore().collection(collection).doc(id).get()
+    const snap = await docRef.get()
     if (!snap.exists) return undefined
     const doc = fromFirestoreDoc(collection, snap.id, snap.data() ?? {})
     return doc.deleted ? undefined : doc
@@ -106,7 +116,7 @@ export class DbService {
 
   canAccess = async <N extends CollectionName>(
     collection: N,
-    docOrId: string | Record<string, any> | undefined,
+    docOrId: string | Record<string, unknown> | undefined,
     userId: EntryId = this.#corge.userId,
     action: DbAction = 'read',
     userRole?: DbRole
@@ -125,7 +135,7 @@ export class DbService {
     const doc =
       typeof docOrId === 'string'
         ? await this.#fetchRawEntry(collection, docOrId)
-        : (docOrId as Record<string, any> | undefined)
+        : docOrId
     return doc ? this.#isEntryOwner(collection, doc, userId) : false
   }
 
@@ -138,17 +148,20 @@ export class DbService {
     if (!effective.bypassRbac) {
       const scope = resolveAllowedScope(collection, this.#resolveRole(effective), 'create')
       if (scope === 'none') this.#corge.errors.httpError(403, 'Forbidden', 'FORBIDDEN')
-      if (scope === 'own' && !isCreateOwnScopeAllowed(collection, effective.userId, data as Record<string, any>)) {
+      if (scope === 'own' && !isCreateOwnScopeAllowed(collection, effective.userId, data as Record<string, unknown>)) {
         this.#corge.errors.httpError(403, 'Forbidden', 'FORBIDDEN')
       }
     }
     await this.#corge.internals.resilience.acquireLimit('firestore')
     const def = getCollectionDef(collection)
     const col = this.firestore().collection(collection)
-    const docRef = data.id ? col.doc(String(data.id)) : col.doc()
+    if (data.id !== undefined && typeof data.id !== 'string') {
+      this.#corge.errors.httpError(400, 'Document ID must be a string', 'VALIDATION_ERROR')
+    }
+    const docRef = data.id !== undefined ? this.#validatedDocRef(collection, data.id) : col.doc()
     const now = new Date()
     const fullDoc = def.schema.parse({ deleted: false, ...data, id: docRef.id, createdAt: now, updatedAt: now })
-    if (data.id && !effective.bypassRbac) {
+    if (data.id !== undefined && !effective.bypassRbac) {
       try {
         await docRef.create(fullDoc)
       } catch (err) {
@@ -170,18 +183,17 @@ export class DbService {
     ctx?: DbCallContext
   ): Promise<SelectModel<N> | undefined> => {
     if (!id) return undefined
+    const effective = this.#effectiveCtx(ctx)
+    const scope = effective.bypassRbac ? 'any' : resolveAllowedScope(collection, this.#resolveRole(effective), 'read')
+    if (scope === 'none') this.#corge.errors.httpError(403, 'Forbidden', 'FORBIDDEN')
+    const docRef = this.#validatedDocRef(collection, id)
     await this.#corge.internals.resilience.acquireLimit('firestore')
-    const snap = await this.firestore().collection(collection).doc(id).get()
+    const snap = await docRef.get()
     if (!snap.exists) return undefined
     const doc = fromFirestoreDoc(collection, snap.id, snap.data() ?? {})
     if (!includeDeleted && doc.deleted) return undefined
-    const effective = this.#effectiveCtx(ctx)
-    if (!effective.bypassRbac) {
-      const scope = resolveAllowedScope(collection, this.#resolveRole(effective), 'read')
-      if (scope === 'none') this.#corge.errors.httpError(403, 'Forbidden', 'FORBIDDEN')
-      if (scope === 'own' && (!effective.userId || !(await this.#isEntryOwner(collection, doc, effective.userId)))) {
-        this.#corge.errors.httpError(403, 'Forbidden', 'FORBIDDEN')
-      }
+    if (scope === 'own' && (!effective.userId || !(await this.#isEntryOwner(collection, doc, effective.userId)))) {
+      return undefined
     }
     return doc
   }
@@ -189,32 +201,32 @@ export class DbService {
   #batchReadByIds = async <T extends CollectionName>(
     collection: T,
     ids: string[],
-    includeDeleted = false,
-    hasSelect = false
+    includeDeleted = false
   ): Promise<SelectModel<T>[]> => {
     const uniqueIds = [...new Set(ids.filter(Boolean))]
     if (!uniqueIds.length) return []
+    const refs = uniqueIds.map((id) => this.#validatedDocRef(collection, id))
     const byId = new Map<string, SelectModel<T>>()
     const db = this.firestore()
-    for (let i = 0; i < uniqueIds.length; i += 100) {
+    for (let i = 0; i < refs.length; i += 100) {
       await this.#corge.internals.resilience.acquireLimit('firestore')
-      const snaps = await db.getAll(...uniqueIds.slice(i, i + 100).map((id) => db.collection(collection).doc(id)))
+      const snaps = await db.getAll(...refs.slice(i, i + 100))
       for (const s of snaps) {
         if (!s.exists) continue
-        const doc = fromFirestoreDoc(collection, s.id, s.data() ?? {}, hasSelect)
+        const doc = fromFirestoreDoc(collection, s.id, s.data() ?? {}, false)
         if (includeDeleted || !doc.deleted) byId.set(s.id, doc)
       }
     }
-    return ids.map((id) => byId.get(id)).filter((d): d is SelectModel<T> => Boolean(d))
+    return uniqueIds.map((id) => byId.get(id)).filter((d): d is SelectModel<T> => Boolean(d))
   }
 
   #resolveScopedListUser = (
     collection: CollectionName,
     requestedUserId: EntryId | undefined,
     ctx?: DbCallContext
-  ): EntryId | undefined => {
+  ): { scopedUserId: EntryId | undefined; scope: 'any' | 'own' } => {
     const effective = this.#effectiveCtx(ctx)
-    if (effective.bypassRbac) return requestedUserId
+    if (effective.bypassRbac) return { scopedUserId: requestedUserId, scope: 'any' }
     const scope = resolveAllowedScope(collection, this.#resolveRole(effective), 'read')
     if (scope === 'none') this.#corge.errors.httpError(403, 'Forbidden', 'FORBIDDEN')
     if (scope === 'own') {
@@ -222,9 +234,30 @@ export class DbService {
       if (requestedUserId && requestedUserId !== effective.userId) {
         this.#corge.errors.httpError(403, 'Forbidden', 'FORBIDDEN')
       }
-      return effective.userId
+      return { scopedUserId: effective.userId, scope: 'own' }
     }
-    return requestedUserId
+    return { scopedUserId: requestedUserId, scope: 'any' }
+  }
+
+  #listManyToMany = async <N extends CollectionName>(
+    collection: N,
+    scopedUserId: string,
+    junction: NonNullable<ReturnType<typeof getCollectionDef>['userRelation']>['junction'],
+    opts: DbListOptions<SelectModel<N>> | undefined,
+    maxDocs: number
+  ): Promise<SelectModel<N>[]> => {
+    const { collection: jCol, userField, targetField } = resolveJunction(collection, junction!)
+    const jSnap = await this.firestore().collection(jCol).where(userField, '==', scopedUserId).where('deleted', '==', false).get()
+    const targetIds = [
+      ...new Set(
+        jSnap.docs
+          .filter((d) => d.data()?.deleted !== true)
+          .map((d) => String(d.data()[targetField] ?? ''))
+          .filter(Boolean)
+      )
+    ]
+    const docs = await this.#batchReadByIds(collection, targetIds, opts?.includeDeleted)
+    return projectSelectedFields(filterAndOrderInMemoryDocs(collection, docs, opts, maxDocs), opts?.select)
   }
 
   list = async <N extends CollectionName>(
@@ -232,7 +265,7 @@ export class DbService {
     opts?: DbListOptions<SelectModel<N>>,
     ctx?: DbCallContext
   ): Promise<SelectModel<N>[]> => {
-    const scopedUserId = this.#resolveScopedListUser(collection, opts?.userId, ctx)
+    const { scopedUserId, scope } = this.#resolveScopedListUser(collection, opts?.userId, ctx)
     const { emptyInFilter } = inspectWhereFilters(opts?.where as Record<string, unknown> | undefined, (field, count) =>
       this.#corge.errors.httpError(
         400,
@@ -245,14 +278,20 @@ export class DbService {
     const def = getCollectionDef(collection)
     const db = this.firestore()
     const rel = def.userRelation?.type ?? '1:N'
-    const maxDocs = opts?.limit ?? this.#corge.config.limits.defaultListLimit
+    if (scope === 'own' && rel === 'global') return []
+    const maxDocs = clampListLimit(opts?.limit, this.#corge.config.limits.defaultListLimit)
     const hasSelect = Boolean(opts?.select?.length)
+    const sortField = opts?.orderBy?.field ?? (def.sortByUpdated ? 'updatedAt' : undefined)
 
     if (opts?.ids) {
-      const docs = await this.#batchReadByIds(collection, opts.ids, opts.includeDeleted, hasSelect)
-      if (!scopedUserId || rel === 'global') return filterAndOrderInMemoryDocs(collection, docs, opts, maxDocs)
-      const ownership = await Promise.all(docs.map((doc) => this.#isEntryOwner(collection, doc, scopedUserId)))
-      return filterAndOrderInMemoryDocs(collection, docs.filter((_, i) => ownership[i]), opts, maxDocs)
+      const docs = await this.#batchReadByIds(collection, opts.ids, opts.includeDeleted)
+      const owned =
+        !scopedUserId || rel === 'global'
+          ? docs
+          : await Promise.all(docs.map((doc) => this.#isEntryOwner(collection, doc, scopedUserId))).then((ok) =>
+              docs.filter((_, i) => ok[i])
+            )
+      return projectSelectedFields(filterAndOrderInMemoryDocs(collection, owned, opts, maxDocs), opts.select)
     }
 
     await this.#corge.internals.resilience.acquireLimit('firestore')
@@ -260,14 +299,12 @@ export class DbService {
     if (scopedUserId) {
       if (rel === '1:1' && (def.userRelation?.userField ?? 'id') === 'id') {
         const single = await this.read(collection, scopedUserId, opts?.includeDeleted, { bypassRbac: true })
-        return single ? filterAndOrderInMemoryDocs(collection, [single], opts, maxDocs) : []
+        return single
+          ? projectSelectedFields(filterAndOrderInMemoryDocs(collection, [single], opts, maxDocs), opts?.select)
+          : []
       }
       if (rel === 'M:N' && def.userRelation?.junction) {
-        const { collection: jCol, userField, targetField } = resolveJunction(collection, def.userRelation.junction)
-        const jSnap = await db.collection(jCol).where(userField, '==', scopedUserId).get()
-        const targetIds = jSnap.docs.map((d) => String(d.data()[targetField] ?? '')).filter(Boolean)
-        const docs = await this.#batchReadByIds(collection, targetIds, opts?.includeDeleted, hasSelect)
-        return filterAndOrderInMemoryDocs(collection, docs, opts, maxDocs)
+        return this.#listManyToMany(collection, scopedUserId, def.userRelation.junction, opts, maxDocs)
       }
     }
 
@@ -276,12 +313,18 @@ export class DbService {
       collection,
       scopedUserId,
       opts?.where as Record<string, unknown> | undefined,
-      opts?.select
+      opts?.select,
+      Boolean(opts?.includeDeleted),
+      sortField
     )
+    const canUseCursor =
+      scopedUserId && rel !== 'global'
+        ? (doc: SelectModel<N>) => this.#isEntryOwner(collection, doc as Record<string, unknown>, scopedUserId)
+        : undefined
     const docs = await executeFilteredListQuery(
-      db, collection, baseQuery, opts, maxDocs, hasSelect, this.#corge.config.limits.defaultListLimit
+      db, collection, baseQuery, opts, maxDocs, hasSelect, this.#corge.config.limits.defaultListLimit, canUseCursor
     )
-    return docs.slice(0, maxDocs)
+    return projectSelectedFields(docs.slice(0, maxDocs), opts?.select)
   }
 
   listPage = async <N extends CollectionName>(
@@ -289,7 +332,7 @@ export class DbService {
     opts?: DbListOptions<SelectModel<N>>,
     ctx?: DbCallContext
   ): Promise<DbListPage<SelectModel<N>>> => {
-    const maxDocs = opts?.limit ?? this.#corge.config.limits.defaultListLimit
+    const maxDocs = clampListLimit(opts?.limit, this.#corge.config.limits.defaultListLimit)
     const raw = await this.list(collection, { ...opts, limit: maxDocs + 1 }, ctx)
     const hasMore = raw.length > maxDocs
     const items = hasMore ? raw.slice(0, maxDocs) : raw
@@ -303,13 +346,25 @@ export class DbService {
     ctx?: DbCallContext
   ): Promise<{ id: EntryId; updated: true }> => {
     const effective = this.#effectiveCtx(ctx)
-    if (!effective.bypassRbac) {
-      const allowed = await this.canAccess(collection, id, effective.userId ?? '', 'write', effective.userRole)
-      if (!allowed) this.#corge.errors.httpError(403, 'Forbidden', 'FORBIDDEN')
+    const scope = effective.bypassRbac ? 'any' : resolveAllowedScope(collection, this.#resolveRole(effective), 'write')
+    if (scope === 'none') this.#corge.errors.httpError(403, 'Forbidden', 'FORBIDDEN')
+    const docRef = this.#validatedDocRef(collection, id)
+    if (scope === 'own') {
+      const existing = await this.#fetchRawEntry(collection, id)
+      if (!existing || !effective.userId || !(await this.#isEntryOwner(collection, existing, effective.userId))) {
+        this.#corge.errors.httpError(404, `Not found: ${collection}/${id}`, 'NOT_FOUND')
+      }
     }
     const cleanPatch = stripImmutableUpdateFields(collection, data, Boolean(effective.bypassRbac))
     await this.#corge.internals.resilience.acquireLimit('firestore')
-    await this.firestore().collection(collection).doc(id).update({ ...cleanPatch, updatedAt: new Date() })
+    try {
+      await docRef.update({ ...cleanPatch, updatedAt: new Date() })
+    } catch (err) {
+      if (isFirestoreNotFoundError(err)) {
+        this.#corge.errors.httpError(404, `Not found: ${collection}/${id}`, 'NOT_FOUND')
+      }
+      throw err
+    }
     return { id, updated: true }
   }
 
@@ -318,12 +373,13 @@ export class DbService {
     id: EntryId,
     ctx?: DbCallContext
   ): Promise<{ id: EntryId; deleted: true }> => {
-    const existing = await this.read(collection, id, false, { bypassRbac: true })
-    if (!existing) throw new Error(`Not found: ${collection}/${id}`)
     const effective = this.#effectiveCtx(ctx)
-    if (!effective.bypassRbac) {
-      const allowed = await this.canAccess(collection, existing, effective.userId ?? '', 'delete', effective.userRole)
-      if (!allowed) this.#corge.errors.httpError(403, 'Forbidden', 'FORBIDDEN')
+    const scope = effective.bypassRbac ? 'any' : resolveAllowedScope(collection, this.#resolveRole(effective), 'delete')
+    if (scope === 'none') this.#corge.errors.httpError(403, 'Forbidden', 'FORBIDDEN')
+    const existing = await this.read(collection, id, false, { bypassRbac: true })
+    if (!existing) return this.#corge.errors.httpError(404, `Not found: ${collection}/${id}`, 'NOT_FOUND')
+    if (scope === 'own' && (!effective.userId || !(await this.#isEntryOwner(collection, existing, effective.userId)))) {
+      return this.#corge.errors.httpError(404, `Not found: ${collection}/${id}`, 'NOT_FOUND')
     }
     await this.update(collection, id, { deleted: true } as UpdateData<N>, { bypassRbac: true })
     return { id, deleted: true }
@@ -336,6 +392,9 @@ export class DbService {
   ): Promise<{ id: EntryId; deleted: true; hard: true }> => {
     const def = getCollectionDef(collection)
     const effective = this.#effectiveCtx(ctx)
+    const scope = effective.bypassRbac ? 'any' : resolveAllowedScope(collection, this.#resolveRole(effective), 'delete')
+    if (scope === 'none') this.#corge.errors.httpError(403, 'Forbidden', 'FORBIDDEN')
+    const docRef = this.#validatedDocRef(collection, id)
     const existing =
       def.onHardDelete || !effective.bypassRbac
         ? await this.read(collection, id, true, { bypassRbac: true }).catch((err) => {
@@ -344,12 +403,13 @@ export class DbService {
           })
         : undefined
     if (!effective.bypassRbac) {
-      if (!existing) throw new Error(`Not found: ${collection}/${id}`)
-      const allowed = await this.canAccess(collection, existing, effective.userId ?? '', 'delete', effective.userRole)
-      if (!allowed) this.#corge.errors.httpError(403, 'Forbidden', 'FORBIDDEN')
+      if (!existing) return this.#corge.errors.httpError(404, `Not found: ${collection}/${id}`, 'NOT_FOUND')
+      if (scope === 'own' && (!effective.userId || !(await this.#isEntryOwner(collection, existing, effective.userId)))) {
+        return this.#corge.errors.httpError(404, `Not found: ${collection}/${id}`, 'NOT_FOUND')
+      }
     }
     await this.#corge.internals.resilience.acquireLimit('firestore')
-    await this.firestore().collection(collection).doc(id).delete()
+    await docRef.delete()
     if (def.onHardDelete && (existing || collection === 'chat' || collection === 'file')) {
       const scopedCore =
         effective.corge ??

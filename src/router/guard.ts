@@ -1,17 +1,19 @@
 import { createHash } from 'node:crypto'
-import { Timestamp } from 'firebase-admin/firestore'
 import type { Context } from 'hono'
 import { getCookie } from 'hono/cookie'
-import { z } from 'zod'
-import { CORGE_CONFIG, type AppEnv, type DbRole, type RateLimitConfig } from '../config'
+import { parseAuthorizationHeader, resolveTrustedRequestHtu, type VerifiedSessionToken } from '../auth'
+import { CORGE_CONFIG, type AppEnv, type DbAction, type DbRole, type DpopMode, type DpopRoutePolicy, type RateLimitConfig } from '../config'
 import type { EntryId } from '../db'
 import type { Corge } from '../index'
 import { constantTimeEqual, readRequestHeader } from '../utils'
 import { CORGE_ROUTE_DEFAULTS } from './defaults'
-import type { AuthLevel, BaseRouteConfig, CorgeRouteId, CorgeRouteOverrides, RouteConfig } from './schema'
+import { buildUnifiedToolSchema, RouterIdempotencyEngine, splitUnifiedToolInput, type UnifiedToolSchemaResult } from './idempotency'
+import type { AuthLevel, BaseRouteConfig, CallerAuthInfo, CorgeRouteId, CorgeRouteOverrides, RouteConfig } from './schema'
 
-const HTTP_IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000
-const HTTP_IDEMPOTENCY_LEASE_MS = 60_000
+export { buildUnifiedToolSchema, splitUnifiedToolInput, type UnifiedToolSchemaResult }
+
+const LOCALHOST_ORIGIN_RE = /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i
+const SAFE_HTTP_METHODS = new Set(['GET', 'HEAD', 'OPTIONS'])
 
 export const getClientIp = (c: Context<AppEnv>): string => {
   const xff = readRequestHeader(c, 'x-forwarded-for')?.split(',').map((s) => s.trim()).filter(Boolean)
@@ -19,7 +21,28 @@ export const getClientIp = (c: Context<AppEnv>): string => {
     const hops = Math.max(1, CORGE_CONFIG.limits.trustedProxyHops)
     return xff[Math.max(0, xff.length - hops)]!
   }
-  return readRequestHeader(c, 'cf-connecting-ip') || readRequestHeader(c, 'x-real-ip') || 'anon'
+  return 'anon'
+}
+
+export const buildCallerAuthFromContext = (
+  c: Context<AppEnv> | undefined,
+  userId: EntryId,
+  role: DbRole,
+  override?: CallerAuthInfo
+): CallerAuthInfo => {
+  const base: CallerAuthInfo = {
+    kind: role === 'admin' ? 'admin' : userId ? 'user' : 'anon',
+    userId,
+    role,
+    ...(c?.get('dpopJkt') ? { dpopJkt: c.get('dpopJkt') } : {}),
+    ...(c?.get('authTime') !== undefined ? { authTime: c.get('authTime') } : {}),
+    ...(c?.get('acr') ? { acr: c.get('acr') } : {}),
+    ...(c?.get('sid') ? { sid: c.get('sid') } : {}),
+    ...(c?.get('familyId') ? { familyId: c.get('familyId') } : {}),
+    ...(c?.get('tokenType') ? { tokenType: c.get('tokenType') } : {}),
+    ...(c?.get('authorizationDetails') ? { authorizationDetails: c.get('authorizationDetails') } : {})
+  }
+  return override ? { ...base, ...override } : base
 }
 
 export const isMasterKey = (bearer?: string, expected?: string): boolean => {
@@ -38,6 +61,7 @@ export const isRespondAsyncPreferred = (c: Context<AppEnv>): boolean =>
 export const resolveAllowedCorsOrigin = (origin: string | undefined, c: Context<AppEnv>): string | undefined | null => {
   if (!origin) return undefined
   if (CORGE_CONFIG.auth.allowedOrigins.some((p) => (typeof p === 'string' ? p === origin : p.test(origin)))) return origin
+  if (c.env?.isDev && LOCALHOST_ORIGIN_RE.test(origin)) return origin
   try {
     if (origin === new URL(c.req.url).origin) return origin
   } catch {}
@@ -51,13 +75,23 @@ const extractRefEntry = (entry: unknown): string => {
   return typeof rec.ref === 'string' ? rec.ref : typeof rec.fileRef === 'string' ? rec.fileRef : ''
 }
 
+const resolveEffectiveDpopPolicy = (routePolicy: DpopRoutePolicy | undefined, globalMode: DpopMode): DpopMode | 'exempt' => {
+  if (globalMode === 'off') return 'off'
+  if (routePolicy === 'exempt') return 'exempt'
+  return routePolicy ?? globalMode
+}
+
 export class RouterGuardEngine {
   readonly #corge: Corge
-  readonly #httpIdemCache = new Map<string, { response: unknown; expiresAtMs: number }>()
+  readonly #idem: RouterIdempotencyEngine
 
   constructor(corgeClient: Corge) {
     this.#corge = corgeClient
+    this.#idem = new RouterIdempotencyEngine(corgeClient)
   }
+
+  readonly withHttpIdempotency = (...args: Parameters<RouterIdempotencyEngine['withHttpIdempotency']>) =>
+    this.#idem.withHttpIdempotency(...args)
 
   applyRateLimit = (c: Context<AppEnv>, cfgOrLimit: BaseRouteConfig | RateLimitConfig, userIdOrScope?: EntryId): void => {
     const rl: RateLimitConfig = isBaseRouteConfig(cfgOrLimit)
@@ -79,6 +113,73 @@ export class RouterGuardEngine {
     this.#corge.internals.resilience.acquireHttpLimit(key, rl.max, rl.windowMs)
   }
 
+  enforceCookieCsrf = (c: Context<AppEnv>): void => {
+    if (SAFE_HTTP_METHODS.has(c.req.method.toUpperCase())) return
+    const csrfCfg = CORGE_CONFIG.auth.csrf
+    if (csrfCfg.enforceOrigin) {
+      const origin = readRequestHeader(c, 'origin')?.trim()
+      const secFetchSite = readRequestHeader(c, 'sec-fetch-site')?.trim().toLowerCase()
+      if (origin) {
+        if (resolveAllowedCorsOrigin(origin, c) === null) {
+          this.#corge.errors.httpError(403, `Forbidden CSRF origin: ${origin}`, 'CSRF_ORIGIN_REJECTED')
+        }
+      } else if (secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
+        this.#corge.errors.httpError(403, `Forbidden cross-site cookie mutation (Sec-Fetch-Site: ${secFetchSite})`, 'CSRF_ORIGIN_REJECTED')
+      }
+    }
+    if (csrfCfg.enforceContentType) {
+      const ct = (readRequestHeader(c, 'content-type') ?? '').toLowerCase()
+      const hasPreflightHeader = Boolean(
+        readRequestHeader(c, 'dpop')?.trim() ||
+        readRequestHeader(c, 'x-csrf')?.trim() ||
+        readRequestHeader(c, 'x-requested-with')?.trim()
+      )
+      const isAllowedCt =
+        ct.startsWith('application/json') ||
+        ct.startsWith('multipart/form-data') ||
+        ct.startsWith('application/octet-stream') ||
+        (!ct && hasPreflightHeader)
+      if (!isAllowedCt && !hasPreflightHeader) {
+        this.#corge.errors.httpError(
+          415,
+          'Cookie-authenticated mutations require Content-Type: application/json or a CSRF/DPoP header',
+          'CSRF_CONTENT_TYPE_REQUIRED'
+        )
+      }
+    }
+  }
+
+  #enforceDpopProofForCredential = async (
+    c: Context<AppEnv>,
+    scheme: 'dpop' | 'bearer' | 'cookie',
+    token: string,
+    verified: VerifiedSessionToken,
+    effectiveDpop: DpopMode | 'exempt',
+    isStrictRoute: boolean,
+    isDev: boolean
+  ): Promise<string | undefined> => {
+    const { origin } = resolveTrustedRequestHtu(c)
+    const fail = (error: 'invalid_dpop_proof' | 'invalid_token', code: string, description: string): never =>
+      this.#corge.internals.auth.dpopChallengeError({ error, description, code, origin, isDev })
+
+    if (scheme === 'dpop') {
+      if (CORGE_CONFIG.auth.dpop.mode === 'off') return this.#corge.errors.httpError(401, 'DPoP authentication is disabled', 'INVALID_TOKEN')
+      if (!verified.dpopJkt || verified.dpopTransport === 'cookie') fail('invalid_token', 'INVALID_TOKEN', 'Token is not bound for Authorization: DPoP header transport')
+      return (await this.#corge.internals.auth.verifyRequestDpop(c, { accessToken: token, expectedJkt: verified.dpopJkt!, isStrictRoute, isDev })).jkt
+    }
+    if (scheme === 'bearer') {
+      if (verified.dpopJkt) fail('invalid_token', 'DPOP_REQUIRED', 'DPoP-bound token cannot be presented using the Bearer scheme')
+      if (effectiveDpop === 'required') fail('invalid_dpop_proof', 'DPOP_REQUIRED', 'DPoP sender-constrained authentication is required')
+      return undefined
+    }
+    if (verified.dpopJkt) {
+      if (verified.dpopTransport === 'dpop') fail('invalid_token', 'INVALID_TOKEN', 'Header-only DPoP token cannot be presented as a cookie')
+      return (await this.#corge.internals.auth.verifyRequestDpop(c, { cookieToken: token, expectedJkt: verified.dpopJkt, isStrictRoute, isDev })).jkt
+    }
+    if (effectiveDpop === 'required') fail('invalid_dpop_proof', 'DPOP_REQUIRED', 'DPoP sender-constrained session is required')
+    return undefined
+  }
+
   authenticateRequest = async (c: Context<AppEnv>, cfgOrAuth: BaseRouteConfig | AuthLevel = 'user'): Promise<EntryId> => {
     const authLevel: AuthLevel = isBaseRouteConfig(cfgOrAuth) ? (cfgOrAuth.auth ?? 'user') : cfgOrAuth
     if (authLevel === 'public') {
@@ -89,6 +190,9 @@ export class RouterGuardEngine {
     }
 
     const t0 = performance.now()
+    const isDev = Boolean(c.env?.isDev ?? this.#corge.env.isDev)
+    const routeDpop = isBaseRouteConfig(cfgOrAuth) ? cfgOrAuth.dpop : undefined
+    const effectiveDpop = resolveEffectiveDpopPolicy(routeDpop, CORGE_CONFIG.auth.dpop.mode)
     const finishAuth = (uid: EntryId, role: DbRole): EntryId => {
       if (authLevel === 'admin' && role !== 'admin' && uid !== CORGE_CONFIG.auth.adminUserId) {
         return this.#corge.errors.httpError(403, 'Forbidden', 'FORBIDDEN')
@@ -102,36 +206,56 @@ export class RouterGuardEngine {
       return uid
     }
 
-    const bearer = readRequestHeader(c, 'authorization')?.match(/^Bearer\s+(.+)$/i)?.[1]?.trim()
-    const cookie = !bearer ? getCookie(c, CORGE_CONFIG.auth.sessionCookie) : undefined
-    if (!bearer && !cookie) return this.#corge.errors.httpError(401, 'Unauthorized', 'UNAUTHORIZED')
+    const parsedAuth = parseAuthorizationHeader(readRequestHeader(c, 'authorization'))
+    if (parsedAuth && 'malformed' in parsedAuth) return this.#corge.errors.httpError(401, 'Malformed Authorization header', 'UNAUTHORIZED')
     const expectedKey = c.env?.SDK_API_KEY ?? this.#corge.env.SDK_API_KEY
-    if (isMasterKey(bearer, expectedKey)) {
-      await this.#corge.internals.auth.authWarm
-      return finishAuth(CORGE_CONFIG.auth.adminUserId, 'admin')
+    if (parsedAuth?.scheme === 'bearer' && isMasterKey(parsedAuth.token, expectedKey)) {
+      if (CORGE_CONFIG.auth.dpop.allowMasterKeyWithoutDpop || effectiveDpop !== 'required') {
+        c.set('tokenType', 'MasterKey')
+        return finishAuth(CORGE_CONFIG.auth.adminUserId, 'admin')
+      }
     }
 
-    let verified: { uid: EntryId; role: DbRole }
-    try {
-      verified = await this.#corge.internals.auth.verifyToken(
-        (bearer ?? cookie)!,
-        !bearer,
-        authLevel === 'strict',
-        c.env?.isDev ?? this.#corge.env.isDev
-      )
-    } catch {
+    const cookie = !parsedAuth ? getCookie(c, CORGE_CONFIG.auth.sessionCookie) : undefined
+    if (!parsedAuth && !cookie) {
+      if (effectiveDpop === 'required') {
+        const { origin } = resolveTrustedRequestHtu(c)
+        return this.#corge.internals.auth.dpopChallengeError({
+          error: 'invalid_token',
+          description: 'Unauthorized: DPoP authentication required',
+          code: 'UNAUTHORIZED',
+          origin,
+          isDev
+        })
+      }
       return this.#corge.errors.httpError(401, 'Unauthorized', 'UNAUTHORIZED')
     }
+    const scheme: 'dpop' | 'bearer' | 'cookie' = parsedAuth ? parsedAuth.scheme : 'cookie'
+    const token = parsedAuth ? parsedAuth.token : cookie!
+    if (scheme === 'cookie') this.enforceCookieCsrf(c)
+
+    let verified: VerifiedSessionToken
+    try {
+      verified = await this.#corge.internals.auth.verifyToken(token, scheme === 'cookie', authLevel === 'strict', isDev)
+    } catch (err) {
+      if (this.#corge.errors.isCorgeHttpException(err) && (err.status >= 500 || err.code === 'TOKEN_EXPIRED')) throw err
+      return this.#corge.errors.httpError(401, 'Unauthorized', 'UNAUTHORIZED')
+    }
+    const verifiedJkt = await this.#enforceDpopProofForCredential(c, scheme, token, verified, effectiveDpop, authLevel === 'strict', isDev)
+    if (verifiedJkt) c.set('dpopJkt', verifiedJkt)
+    if (verified.authTime !== undefined) c.set('authTime', verified.authTime)
+    if (verified.acr) c.set('acr', verified.acr)
+    if (verified.sid) c.set('sid', verified.sid)
+    if (verified.familyId) c.set('familyId', verified.familyId)
+    if (verified.authorizationDetails) c.set('authorizationDetails', verified.authorizationDetails)
+    c.set('tokenType', scheme === 'dpop' ? 'DPoP' : scheme === 'cookie' ? 'Cookie' : 'Bearer')
     return finishAuth(verified.uid, verified.role)
   }
 
   #enforceFileRefCheck = (
     checkFileRef: NonNullable<BaseRouteConfig['guard']>['checkFileRef'],
-    c: Context<AppEnv> | undefined,
-    userId: EntryId,
-    input: unknown,
-    obj: Record<string, unknown>,
-    role: DbRole
+    c: Context<AppEnv> | undefined, userId: EntryId, input: unknown, obj: Record<string, unknown>,
+    role: DbRole, parsedParams?: Record<string, unknown>
   ): void => {
     if (!checkFileRef) return
     let refs: string[] = []
@@ -139,20 +263,16 @@ export class RouterGuardEngine {
       const extracted = checkFileRef(input, c)
       refs = typeof extracted === 'string' ? [extracted] : Array.isArray(extracted) ? extracted : []
     } else {
-      const paramRef = c?.req.param('ref')
-      const paramFileRef = c?.req.param('fileRef')
+      const paramRef = c?.req.param('ref') ?? (typeof parsedParams?.ref === 'string' ? parsedParams.ref : undefined)
+      const paramFileRef = c?.req.param('fileRef') ?? (typeof parsedParams?.fileRef === 'string' ? parsedParams.fileRef : undefined)
       refs = [
-        ...(paramRef ? [paramRef] : []),
-        ...(paramFileRef ? [paramFileRef] : []),
-        ...(typeof obj.ref === 'string' ? [obj.ref] : []),
-        ...(typeof obj.fileRef === 'string' ? [obj.fileRef] : []),
+        ...(paramRef ? [paramRef] : []), ...(paramFileRef ? [paramFileRef] : []),
+        ...(typeof obj.ref === 'string' ? [obj.ref] : []), ...(typeof obj.fileRef === 'string' ? [obj.fileRef] : []),
         ...(Array.isArray(obj.refs) ? obj.refs.map(extractRefEntry) : []),
         ...(Array.isArray(obj.fileRefs) ? obj.fileRefs.map(extractRefEntry) : [])
       ]
     }
-    if (refs.some((r) => !this.#corge.files.canAccess(r, userId, role))) {
-      this.#corge.errors.httpError(403, 'Forbidden', 'FORBIDDEN')
-    }
+    if (refs.some((r) => !this.#corge.files.canAccess(r, userId, role))) this.#corge.errors.httpError(403, 'Forbidden', 'FORBIDDEN')
   }
 
   enforceGuard = async (
@@ -161,8 +281,30 @@ export class RouterGuardEngine {
     userId: EntryId,
     input: unknown,
     role: DbRole = this.#corge.internals.auth.resolveUserRole(userId),
-    rawBody?: string
+    rawBody?: string,
+    parsedParams?: Record<string, unknown>,
+    callerAuth?: CallerAuthInfo
   ): Promise<void> => {
+    if (cfg.stepUp && callerAuth?.tokenType !== 'MasterKey' && c?.get('tokenType') !== 'MasterKey') {
+      const isAdminMaster = (role === 'admin' || userId === CORGE_CONFIG.auth.adminUserId) && !c && callerAuth?.authTime === undefined
+      if (!isAdminMaster) {
+        await this.#corge.internals.auth.evaluateStepUp(
+          cfg.stepUp,
+          {
+            userId,
+            authTime: callerAuth?.authTime ?? c?.get('authTime'),
+            acr: callerAuth?.acr ?? c?.get('acr'),
+            dpopJkt: callerAuth?.dpopJkt ?? c?.get('dpopJkt'),
+            authorizationDetails: callerAuth?.authorizationDetails ?? c?.get('authorizationDetails')
+          },
+          {
+            ticketHeader: c ? readRequestHeader(c, 'x-step-up-ticket') : undefined,
+            origin: c ? resolveTrustedRequestHtu(c).origin : undefined,
+            isDev: Boolean(c?.env?.isDev ?? this.#corge.env.isDev)
+          }
+        )
+      }
+    }
     const g = cfg.guard
     if (!g) return
     const hasUserGuard = Boolean(g.checkFileRef || g.checkCollectionField || g.checkUserId || g.requireEmailVerified)
@@ -170,119 +312,35 @@ export class RouterGuardEngine {
     const obj = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>
 
     if (userId) {
-      this.#enforceFileRefCheck(g.checkFileRef, c, userId, input, obj, role)
-
+      this.#enforceFileRefCheck(g.checkFileRef, c, userId, input, obj, role, parsedParams)
       if (g.checkCollectionField) {
         const { collection, param } = g.checkCollectionField
-        const docId = c?.req.param(param) ?? (typeof obj[param] === 'string' ? (obj[param] as string) : '')
+        const docId = c?.req.param(param) ?? (typeof parsedParams?.[param] === 'string' ? (parsedParams[param] as string) : undefined) ?? (typeof obj[param] === 'string' ? (obj[param] as string) : '')
+        const method = (cfg.method ?? c?.req.method ?? 'GET').toUpperCase()
+        const dbAction: DbAction = g.checkCollectionField.action ?? (method === 'DELETE' ? 'delete' : method === 'GET' || method === 'HEAD' ? 'read' : 'write')
         const doc = await this.#corge.db.read(collection, docId, false, { bypassRbac: true })
-        if (!doc) return this.#corge.errors.httpError(404, `${collection === 'chat' ? 'Chat' : 'Document'} not found`, 'NOT_FOUND')
-        if (!(await this.#corge.db.canAccess(collection, doc, userId, 'read', role))) {
-          return this.#corge.errors.httpError(403, 'Forbidden', 'FORBIDDEN')
+        if (!doc || !(await this.#corge.db.canAccess(collection, doc, userId, dbAction, role))) {
+          return this.#corge.errors.httpError(404, `${collection === 'chat' ? 'Chat' : 'Document'} not found`, 'NOT_FOUND')
         }
       }
-
       if (g.checkUserId) {
-        const target = typeof g.checkUserId === 'function' ? g.checkUserId(input, c) : typeof obj.userId === 'string' ? obj.userId : undefined
+        const targets = (
+          typeof g.checkUserId === 'function'
+            ? [g.checkUserId(input, c)]
+            : [c?.req.param('userId'), typeof parsedParams?.userId === 'string' ? (parsedParams.userId as string) : undefined, typeof obj.userId === 'string' ? (obj.userId as string) : undefined]
+        ).filter((v): v is string => Boolean(v))
         const isAdmin = role === 'admin' || userId === CORGE_CONFIG.auth.adminUserId
-        if (!isAdmin && ((target && target !== userId) || obj.backupBeforeErase)) {
-          this.#corge.errors.httpError(403, 'Forbidden', 'FORBIDDEN')
-        }
+        if (!isAdmin && (targets.some((t) => t !== userId) || obj.backupBeforeErase)) this.#corge.errors.httpError(403, 'Forbidden', 'FORBIDDEN')
       }
-
       if (g.requireEmailVerified && role !== 'admin' && userId !== CORGE_CONFIG.auth.adminUserId) {
         const authUser = await this.#corge.auth.getUser(userId)
         if (!authUser?.emailVerified) this.#corge.errors.httpError(403, 'Email verification required', 'EMAIL_NOT_VERIFIED')
       }
     }
-
     if (g.custom) {
       const ok = await g.custom({ userId, role, input, env: this.#corge.env, ...(rawBody !== undefined ? { rawBody } : {}), ...(c ? { c } : {}) })
       if (ok === false) this.#corge.errors.httpError(403, 'Forbidden', 'FORBIDDEN')
     }
-  }
-
-  #claimHttpIdem = async <T>(
-    keyHash: string,
-    cacheKey: string,
-    routeKey: string,
-    userId: EntryId,
-    isDev: boolean
-  ): Promise<{ hit: true; response: T } | { hit: false; claimed: boolean }> => {
-    const db = this.#corge.db.firestore(isDev)
-    const docRef = db.collection('_idempotency').doc(keyHash)
-    try {
-      return await db.runTransaction(async (tx) => {
-        const snap = await tx.get(docRef)
-        const data = snap.exists ? (snap.data() as Record<string, unknown> | undefined) : undefined
-        const now = Date.now()
-        if (data?.status === 'completed' && typeof data.expiresAtMs === 'number' && data.expiresAtMs > now && 'response' in data) {
-          this.#rememberHttpIdem(cacheKey, data.response, data.expiresAtMs)
-          return { hit: true as const, response: data.response as T }
-        }
-        if (data?.status === 'in_progress' && typeof data.leaseUntilMs === 'number' && data.leaseUntilMs > now) {
-          return this.#corge.errors.httpError(409, 'Request with this Idempotency-Key is already in progress', 'IDEMPOTENCY_CONFLICT')
-        }
-        const leaseUntilMs = now + HTTP_IDEMPOTENCY_LEASE_MS
-        tx.set(docRef, {
-          id: keyHash, routeKey, userId, status: 'in_progress', leaseUntilMs,
-          createdAt: new Date(now).toISOString(), expiresAtMs: leaseUntilMs, expiresAt: Timestamp.fromMillis(leaseUntilMs)
-        })
-        return { hit: false as const, claimed: true }
-      })
-    } catch (err) {
-      if (this.#corge.errors.isCorgeHttpException(err)) throw err
-      return { hit: false, claimed: false }
-    }
-  }
-
-  withHttpIdempotency = async <T>(
-    routeKey: string,
-    dedupeKey: string,
-    userId: EntryId,
-    isDev: boolean,
-    fn: () => Promise<T>
-  ): Promise<T> => {
-    const keyHash = createHash('sha256').update(`${routeKey}:${userId}:${dedupeKey}`).digest('hex').slice(0, 40)
-    const cacheKey = `${isDev ? 'dev' : 'prod'}:${keyHash}`
-    return this.#corge.internals.resilience.singleflight(
-      `http_idem:${cacheKey}`,
-      async () => {
-        const memHit = this.#httpIdemCache.get(cacheKey)
-        if (memHit && memHit.expiresAtMs > Date.now()) return memHit.response as T
-
-        const claim = await this.#claimHttpIdem<T>(keyHash, cacheKey, routeKey, userId, isDev)
-        if (claim.hit) return claim.response
-
-        const docRef = this.#corge.db.firestore(isDev).collection('_idempotency').doc(keyHash)
-        try {
-          const out = await fn()
-          if (out instanceof Response) {
-            if (claim.claimed) await docRef.delete().catch(() => {})
-            return out
-          }
-          const expiresAtMs = Date.now() + HTTP_IDEMPOTENCY_TTL_MS
-          this.#rememberHttpIdem(cacheKey, out ?? null, expiresAtMs)
-          await docRef.set({
-            id: keyHash, routeKey, userId, status: 'completed', response: out ?? null,
-            createdAt: new Date().toISOString(), expiresAtMs, expiresAt: Timestamp.fromMillis(expiresAtMs)
-          }).catch(() => {})
-          return out
-        } catch (err) {
-          if (claim.claimed) await docRef.delete().catch(() => {})
-          throw err
-        }
-      },
-      { scope: 'tenant' }
-    )
-  }
-
-  #rememberHttpIdem = (cacheKey: string, response: unknown, expiresAtMs: number): void => {
-    if (this.#httpIdemCache.size >= 1_000) {
-      const oldest = this.#httpIdemCache.keys().next().value
-      if (oldest) this.#httpIdemCache.delete(oldest)
-    }
-    this.#httpIdemCache.set(cacheKey, { response, expiresAtMs })
   }
 }
 
@@ -298,12 +356,14 @@ export const mergeCorgeAndDomainRoutes = (
         id === 'attachments.scan'
           ? {
               timeout: `${CORGE_CONFIG.tasks.scanDeadlineSeconds}s`,
-              ...(attachmentTypesDesc
-                ? { description: `OCR + classify + extract structured fields for a single attachment ref. Recognised types: ${attachmentTypesDesc}; or other.` }
-                : {})
+              ...(attachmentTypesDesc ? { description: `OCR + classify + extract structured fields for a single attachment ref. Recognised types: ${attachmentTypesDesc}; or other.` } : {})
             }
           : {}
-      const merged = { mcp: false, ...CORGE_ROUTE_DEFAULTS[id], ...rawCorgeRoutes[id], ...scanExtras, ...(overrides[id] ?? {}) } as RouteConfig
+      const baseDef = CORGE_ROUTE_DEFAULTS[id]
+      const rawDef = rawCorgeRoutes[id]
+      const overrideDef = overrides[id]
+      const mergedGuard = baseDef.guard || rawDef?.guard || overrideDef?.guard ? { ...baseDef.guard, ...rawDef?.guard, ...overrideDef?.guard } : undefined
+      const merged = { mcp: false, ...baseDef, ...rawDef, ...scanExtras, ...(overrideDef ?? {}), ...(mergedGuard ? { guard: mergedGuard } : {}) } as RouteConfig
       merged.mcp = merged.mcp === true
       return [id, merged]
     })
@@ -313,63 +373,9 @@ export const mergeCorgeAndDomainRoutes = (
   for (const [name, routeCfg] of Object.entries(domainRouteDefs)) {
     const normalizedPath = routeCfg.path ? (routeCfg.path.startsWith('/') ? routeCfg.path : `/${routeCfg.path}`) : `/${name}`
     domainRoutes[name] = {
-      ...routeCfg,
-      mcp: routeCfg.mcp === true,
-      path: normalizedPath,
+      ...routeCfg, mcp: routeCfg.mcp === true, path: normalizedPath,
       workflowName: routeCfg.workflowName ?? (routeCfg.mode === 'workflow' ? name : undefined)
     } as RouteConfig
   }
   return { ...corgeRoutes, ...domainRoutes }
-}
-
-export interface UnifiedToolSchemaResult {
-  schema: z.ZodType<any>
-  paramKeys: Set<string>
-  queryKeys: Set<string>
-}
-
-/** Merges route `params`, `query`, and `input` Zod object shapes into a single flat tool schema, omitting `mcpStripFields`. */
-export const buildUnifiedToolSchema = (
-  cfg: Pick<BaseRouteConfig, 'params' | 'query' | 'input' | 'mcpStripFields'>
-): UnifiedToolSchemaResult => {
-  const paramKeys = new Set<string>()
-  const queryKeys = new Set<string>()
-  const stripSet = new Set(cfg.mcpStripFields ?? [])
-  const mergedShape: Record<string, z.ZodType<any>> = {}
-
-  const addShape = (schema: z.ZodType<any> | undefined, targetSet?: Set<string>) => {
-    if (!(schema instanceof z.ZodObject)) return false
-    for (const [k, v] of Object.entries(schema.shape as Record<string, z.ZodType<any>>)) {
-      if (stripSet.has(k)) continue
-      mergedShape[k] = v
-      targetSet?.add(k)
-    }
-    return true
-  }
-
-  const hasParams = addShape(cfg.params, paramKeys)
-  const hasQuery = addShape(cfg.query, queryKeys)
-  const hasObjInput = addShape(cfg.input)
-  if (!hasParams && !hasQuery && cfg.input && !hasObjInput) return { schema: cfg.input, paramKeys, queryKeys }
-  return { schema: z.object(mergedShape), paramKeys, queryKeys }
-}
-
-/** Splits a flat MCP/Agent tool argument object back into HTTP-equivalent `params`, `query`, and `input` bags. */
-export const splitUnifiedToolInput = (
-  raw: unknown,
-  paramKeys: Set<string>,
-  queryKeys: Set<string>,
-  stripKeys?: ReadonlySet<string>
-): { rawParams: Record<string, unknown>; rawQuery: Record<string, unknown>; rawBody: unknown } => {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { rawParams: {}, rawQuery: {}, rawBody: raw }
-  const rawParams: Record<string, unknown> = {}
-  const rawQuery: Record<string, unknown> = {}
-  const rawBody: Record<string, unknown> = {}
-  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
-    if (stripKeys?.has(k)) continue
-    if (paramKeys.has(k)) rawParams[k] = v
-    else if (queryKeys.has(k)) rawQuery[k] = v
-    else rawBody[k] = v
-  }
-  return { rawParams, rawQuery, rawBody }
 }

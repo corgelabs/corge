@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { cpSync, existsSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { builtinModules, createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -47,7 +47,7 @@ const resolveWithExtensions = (basePath: string): string | undefined => {
     join(basePath, 'index.ts'),
     join(basePath, 'index.js')
   ]) {
-    if (existsSync(candidate)) return candidate
+    if (existsSync(candidate) && statSync(candidate).isFile()) return candidate
   }
   return undefined
 }
@@ -132,7 +132,7 @@ export const buildConsumerApp = async (cwd = process.cwd(), target?: 'prod' | 'd
     packages: 'external',
     plugins: [corgeAliasPlugin(cwd)],
     ...(target ? { define: { 'process.env.CORGE_DEPLOY_TARGET': JSON.stringify(target) } } : {}),
-    footer: { js: 'module.exports = functions;' },
+    footer: { js: 'module.exports = module.exports.functions ?? functions;' },
     outfile: 'dist/index.cjs',
     sourcemap: true
   })
@@ -143,23 +143,29 @@ export const buildConsumerApp = async (cwd = process.cwd(), target?: 'prod' | 'd
   }
 }
 
-const PROBE_MARKER = '__CORGE_CONFIG_JSON__:'
-
 export const probeConsumerConfig = async (
   cwd = process.cwd(),
-  target?: 'prod' | 'dev'
+  target?: 'prod' | 'dev',
+  opts?: { strict?: boolean }
 ): Promise<CorgeConfig | undefined> => {
   const probeDir = join(cwd, '.corge')
-  const probeEntry = join(probeDir, 'config-probe-entry.ts')
-  const probeOut = join(probeDir, 'config-probe.cjs')
+  if (opts?.strict && !resolveWithExtensions(join(cwd, 'src/index'))) {
+    throw new Error('Deploy blocked: missing consumer entry src/index.ts')
+  }
+  const suffix = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+  const probeEntry = join(probeDir, `config-probe-entry-${suffix}.ts`)
+  const probeOut = join(probeDir, `config-probe-${suffix}.mjs`)
+  const probeJson = join(probeDir, `config-probe-${suffix}.json`)
   mkdirSync(probeDir, { recursive: true })
   try {
     writeFileSync(
       probeEntry,
       [
+        "import { writeFileSync } from 'node:fs'",
         "import '@app-entry'",
         "import { corge } from '@corgelabs/corge'",
-        `process.stdout.write(${JSON.stringify(PROBE_MARKER)} + JSON.stringify(corge.config))`
+        `writeFileSync(${JSON.stringify(probeJson)}, JSON.stringify(corge.config), 'utf8')`,
+        'process.exit(0)'
       ].join('\n'),
       'utf8'
     )
@@ -169,26 +175,30 @@ export const probeConsumerConfig = async (
       bundle: true,
       platform: 'node',
       target: 'node24',
-      format: 'cjs',
+      format: 'esm',
       packages: 'external',
       plugins: [corgeAliasPlugin(cwd)],
       ...(target ? { define: { 'process.env.CORGE_DEPLOY_TARGET': JSON.stringify(target) } } : {}),
       outfile: probeOut
     })
-    const stdout = execFileSync(process.execPath, [probeOut], {
+    execFileSync(process.execPath, [probeOut], {
       cwd,
       encoding: 'utf8',
       timeout: 15_000,
       env: { ...process.env, ...(target ? { CORGE_DEPLOY_TARGET: target } : {}) }
     })
-    const idx = stdout.lastIndexOf(PROBE_MARKER)
-    if (idx === -1) return undefined
-    return JSON.parse(stdout.slice(idx + PROBE_MARKER.length)) as CorgeConfig
+    if (!existsSync(probeJson)) {
+      throw new Error('Config probe exited without writing resolved config JSON')
+    }
+    return JSON.parse(readFileSync(probeJson, 'utf8')) as CorgeConfig
   } catch (err) {
-    console.warn(`⚠  corge: failed to probe consumer defineConfig() (${err instanceof Error ? err.message : String(err)}); falling back to defaults`)
+    const msg = `failed to probe consumer defineConfig() (${err instanceof Error ? err.message : String(err)})`
+    if (opts?.strict) throw new Error(`Deploy blocked: ${msg}`)
+    console.warn(`⚠  corge: ${msg}; falling back to defaults`)
     return undefined
   } finally {
     rmSync(probeEntry, { force: true })
     rmSync(probeOut, { force: true })
+    rmSync(probeJson, { force: true })
   }
 }

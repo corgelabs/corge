@@ -12,8 +12,6 @@ import {
   type CloudDbSslConfig
 } from './schema'
 
-export { readEnvValue, resolveEnvScopedKey }
-
 /**
  * Resolves a PEM certificate/key value from either a filesystem path, an inline PEM string,
  * or a Secret Manager `\n`-escaped PEM string.
@@ -80,12 +78,44 @@ const resolveExpectedInstanceCn = (
   return /^[A-Z][A-Z0-9_]*$/.test(raw) ? undefined : raw
 }
 
-const extractHostFromConnStr = (connStr: string): string | undefined => {
+const PG_DUMMY_BASE = 'postgres://corge-base'
+
+const parsePgUrl = (connStr: string): { parsed: URL; hasDummyHost: boolean; isRelative: boolean } | undefined => {
+  if (connStr.startsWith('/')) return undefined
+  const encoded = / |%[^a-f0-9]|%[a-f0-9][^a-f0-9]/i.test(connStr)
+    ? encodeURI(connStr).replace(/%25(\d\d)/g, '%$1')
+    : connStr
+  const isRelative = !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(encoded)
   try {
-    return new URL(connStr).hostname.replace(/^\[|\]$/g, '')
+    return { parsed: new URL(encoded, PG_DUMMY_BASE), hasDummyHost: false, isRelative }
   } catch {
-    return undefined
+    if (!/@\//.test(encoded)) return undefined
+    try {
+      return {
+        parsed: new URL(encoded.replace('@/', '@___corge_dummy___/'), PG_DUMMY_BASE),
+        hasDummyHost: true,
+        isRelative
+      }
+    } catch {
+      return undefined
+    }
   }
+}
+
+const extractHostFromConnStr = (connStr: string): string | undefined => {
+  if (connStr.startsWith('/')) return connStr.split(' ')[0] || undefined
+  const res = parsePgUrl(connStr)
+  if (!res) return undefined
+  const queryHost = res.parsed.searchParams.get('host')?.trim()
+  if (queryHost) return queryHost.replace(/^\[|\]$/g, '')
+  if (res.hasDummyHost || res.isRelative) return undefined
+  const host = res.parsed.hostname
+  return host ? host.replace(/^\[|\]$/g, '') : undefined
+}
+
+const toCloudSqlCertCn = (instanceConnectionName: string): string => {
+  const parts = instanceConnectionName.split(':')
+  return parts.length === 3 ? `${parts[0]}:${parts[2]}` : instanceConnectionName
 }
 
 const maybeAttachCloudSqlIdentityCheck = (
@@ -95,17 +125,21 @@ const maybeAttachCloudSqlIdentityCheck = (
   isDev: boolean,
   envMap: Record<string, string | undefined>
 ): PoolConfig['ssl'] => {
-  if (!ssl || typeof ssl !== 'object' || ssl.rejectUnauthorized !== true || !ssl.ca) return ssl
+  if (!ssl || typeof ssl !== 'object' || ssl.rejectUnauthorized !== true) return ssl
   if ((cfg.provider ?? 'cloud-sql-postgres') !== 'cloud-sql-postgres') return ssl
   const cleanHost = targetHost?.trim().replace(/^\[|\]$/g, '')
   if (!cleanHost || isIP(cleanHost) === 0) return ssl
-  const expected = resolveExpectedInstanceCn(cfg, isDev, envMap)
+  const rawExpected = resolveExpectedInstanceCn(cfg, isDev, envMap)
+  if (!rawExpected) return ssl // Defer to Node's default RFC 6125 checkServerIdentity
+  const expectedCn = toCloudSqlCertCn(rawExpected)
   return {
     ...ssl,
     checkServerIdentity: (_host, cert) => {
-      if (expected && cert.subject?.CN && cert.subject.CN !== expected) {
+      const rawCn = cert.subject?.CN
+      const actualCn = (Array.isArray(rawCn) ? rawCn[0] : rawCn)?.trim()
+      if (!actualCn || (actualCn !== expectedCn && actualCn !== rawExpected)) {
         return new Error(
-          `Cloud SQL server certificate CN "${cert.subject.CN}" does not match expected instance "${expected}"`
+          `Cloud SQL server certificate CN "${actualCn ?? ''}" does not match expected instance "${expectedCn}"`
         )
       }
       return undefined
@@ -132,16 +166,34 @@ const resolveBaseSsl = (
   }
   if (sslCfg.mode === 'mtls' || (sslCfg.mode === 'auto' && (ca || cert || key))) {
     return {
-      rejectUnauthorized: sslCfg.rejectUnauthorized ?? Boolean(ca),
+      rejectUnauthorized: sslCfg.rejectUnauthorized ?? true,
       ...(ca ? { ca } : {}),
       ...(cert ? { cert } : {}),
       ...(key ? { key } : {})
     }
   }
   if (sslCfg.mode === 'require' || (sslCfg.mode === 'auto' && sslExplicitlyOn)) {
-    return { rejectUnauthorized: sslCfg.rejectUnauthorized ?? true }
+    return {
+      rejectUnauthorized: sslCfg.rejectUnauthorized ?? true,
+      ...(ca ? { ca } : {})
+    }
   }
   return false
+}
+
+const SSL_QUERY_PARAMS = ['sslmode', 'sslcert', 'sslkey', 'sslrootcert', 'ssl', 'sslnegotiation', 'uselibpqcompat'] as const
+
+const stripSslQueryParams = (connStr: string): string => {
+  const res = parsePgUrl(connStr)
+  if (!res) return connStr
+  for (const key of [...res.parsed.searchParams.keys()]) {
+    if ((SSL_QUERY_PARAMS as readonly string[]).includes(key.toLowerCase())) {
+      res.parsed.searchParams.delete(key)
+    }
+  }
+  let out = res.parsed.toString()
+  if (res.isRelative && out.startsWith(`${PG_DUMMY_BASE}/`)) out = out.slice(PG_DUMMY_BASE.length + 1)
+  return res.hasDummyHost ? out.replace('@___corge_dummy___/', '@/') : out
 }
 
 export const resolveCloudDbPoolConfig = (
@@ -164,8 +216,12 @@ export const resolveCloudDbPoolConfig = (
 
   const connStr = readEnvValue(envMap, keys.connectionString, isDev)
   if (connStr) {
+    const sslFlag = readEnvValue(envMap, keys.sslEnabled, isDev)?.toLowerCase()
+    const sslExplicitlyOff =
+      sslCfg.mode === 'disable' || (sslCfg.mode === 'auto' && (sslFlag === 'false' || sslFlag === '0' || sslFlag === 'disable'))
     const ssl = maybeAttachCloudSqlIdentityCheck(baseSsl, extractHostFromConnStr(connStr), cfg, isDev, envMap)
-    return { ...basePool, ssl, connectionString: connStr }
+    const cleanConnStr = (ssl && typeof ssl === 'object') || sslExplicitlyOff ? stripSslQueryParams(connStr) : connStr
+    return { ...basePool, ssl, connectionString: cleanConnStr }
   }
 
   const useCloudHost = baseSsl === false
@@ -245,5 +301,8 @@ export const collectCloudDbSecrets = (cloudDbMap: CloudDbConfig, isDev: boolean)
   return [...secrets]
 }
 
-export const buildAdvisoryLockKey = (namespace: string, key: string | number): string =>
-  `${namespace.trim()}:${String(key).trim()}`
+export const buildAdvisoryLockKey = (namespace: string, key: string | number): string => {
+  const ns = namespace.trim().replace(/\0/g, '')
+  const k = String(key).trim().replace(/\0/g, '')
+  return `${ns.length}:${ns}:${k}`
+}

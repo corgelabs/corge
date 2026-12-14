@@ -65,7 +65,7 @@ export interface DbCallContext {
   corge?: Corge
 }
 
-export interface DbListOptions<M = Record<string, any>> {
+export interface DbListOptions<M = Record<string, unknown>> {
   ids?: string[]
   userId?: EntryId
   where?: Partial<{ [K in keyof M]: M[K] | readonly M[K][] }>
@@ -133,7 +133,7 @@ export type CollectionName = keyof RegisteredCollections | (string & {})
 
 export type SelectModel<T extends CollectionName> = T extends keyof RegisteredCollections
   ? WithBaseFields<z.infer<RegisteredCollections[T]['schema']>>
-  : Record<string, any> & BaseEntryFields
+  : Record<string, unknown> & BaseEntryFields
 
 export type InsertData<T extends CollectionName> = Omit<SelectModel<T>, 'id' | 'deleted' | 'createdAt' | 'updatedAt'> & {
   id?: string

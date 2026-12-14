@@ -5,9 +5,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { serve, type ServerType } from '@hono/node-server'
 import { z } from 'zod'
-import { agents } from '@config/agents'
-import { routes as customRoutes } from '@config/routes'
 import { corge } from '@corgelabs/corge'
+import { createDpopProof, generateDpopKeyPair, type DpopKeyPair } from '@corgelabs/corge/dpop'
 import { devApp } from '@app-entry'
 import { loadGcpSecrets } from '../../src/cli/env'
 
@@ -53,6 +52,8 @@ export interface E2eState {
   testAuthUserId: string
   testAuthCookie: string
   initialEmailCookie: string
+  dpopKeyPair: DpopKeyPair | null
+  dpopNonce: string
   asyncTaskId: string
   chatId1: string
   userErased: boolean
@@ -63,7 +64,12 @@ EventEmitter.defaultMaxListeners = 100
 await loadGcpSecrets()
 
 export const CORGE_CONFIG = corge.config
-export const CUSTOM_ROUTES = customRoutes as Record<string, CustomRouteMeta>
+const builtinRouteIds = new Set(Object.keys(corge.internals.context.routeDefaults))
+export const CUSTOM_ROUTES: Record<string, CustomRouteMeta> = Object.fromEntries(
+  [...corge.internals.code.listRegisteredRouteRuntimes()]
+    .filter((rt) => !builtinRouteIds.has(rt.key))
+    .map((rt) => [rt.key, { auth: rt.cfg.auth, mcp: rt.cfg.mcp, output: rt.cfg.output }])
+)
 
 const EXPLICIT_BASE_URL = process.env.BASE_URL
 export const PORT = 8791
@@ -75,9 +81,10 @@ export const ENV = corge.env
 export const API_KEY = ENV.SDK_API_KEY
 export const WEB_API_KEY = ENV.WEB_API_KEY
 
+const agents = corge.internals.registry.getRegisteredAgents()
 export const AGENT_IDS = Object.keys(agents)
-export const DEFAULT_AGENT_ID = AGENT_IDS[0]!
-export const DEFAULT_AGENT_NAME = agents[DEFAULT_AGENT_ID as keyof typeof agents]?.name ?? DEFAULT_AGENT_ID
+export const DEFAULT_AGENT_ID = AGENT_IDS[0] ?? ''
+export const DEFAULT_AGENT_NAME = (DEFAULT_AGENT_ID ? agents[DEFAULT_AGENT_ID]?.name : undefined) ?? DEFAULT_AGENT_ID
 
 export const ACTIVE_ATTACHMENT_TYPES: AttachmentTypesMap = (() => {
   const fromAgents: AttachmentTypesMap = {}
@@ -96,6 +103,8 @@ export const state: E2eState = {
   testAuthUserId: '',
   testAuthCookie: '',
   initialEmailCookie: '',
+  dpopKeyPair: null,
+  dpopNonce: '',
   asyncTaskId: '',
   chatId1: '',
   userErased: false
@@ -301,13 +310,36 @@ export const extractCookieHeader = (res: Response): string => {
   return cookies.map((c) => c.split(';')[0]).filter(Boolean).join('; ')
 }
 
+export const ensureDpopKeyPair = async (): Promise<DpopKeyPair> => {
+  if (!state.dpopKeyPair) state.dpopKeyPair = await generateDpopKeyPair('ES256')
+  return state.dpopKeyPair
+}
+
 export const req = async (path: string, init: RequestInit = {}, label?: string): Promise<Response> => {
   const method = (init.method ?? 'GET').toUpperCase()
+  const fullUrl = `${BASE_URL}${path}`
+  const baseHeaders = new Headers(init.headers)
+  const isAdminBearer = baseHeaders.get('authorization')?.startsWith(`Bearer ${API_KEY}`)
+  const hasExplicitDpop = baseHeaders.has('dpop')
+  const shouldAttachDpop = !isAdminBearer && !hasExplicitDpop && (baseHeaders.has('cookie') || path.startsWith('/api/auth/sign-') || path === '/api/auth/session' || path === '/api/auth/refresh' || path === '/api/auth/account-recovery/complete')
+  const sendOnce = async (): Promise<Response> => {
+    const h = new Headers(baseHeaders)
+    if (shouldAttachDpop) {
+      const kp = await ensureDpopKeyPair()
+      const proof = await createDpopProof({ keyPair: kp, method, url: fullUrl, ...(state.dpopNonce ? { nonce: state.dpopNonce } : {}) })
+      h.set('dpop', proof)
+    }
+    const r = await fetch(fullUrl, { ...init, headers: h, signal: init.signal ?? AbortSignal.timeout(240_000) })
+    const freshNonce = r.headers.get('dpop-nonce')?.trim()
+    if (freshNonce) state.dpopNonce = freshNonce
+    return r
+  }
   const t0 = performance.now()
-  const res = await fetch(`${BASE_URL}${path}`, {
-    ...init,
-    signal: init.signal ?? AbortSignal.timeout(240_000)
-  })
+  let res = await sendOnce()
+  if (shouldAttachDpop && (res.status === 400 || res.status === 401) && res.headers.get('dpop-nonce')) {
+    const www = res.headers.get('www-authenticate') ?? ''
+    if (www.includes('use_dpop_nonce') || res.status === 400) res = await sendOnce()
+  }
   const rttMs = performance.now() - t0
   const authHeader = res.headers.get('x-auth-time-ms')
   const authSuffix = authHeader !== null ? ` | auth: ${Number(authHeader).toFixed(3)}ms` : ''
@@ -381,10 +413,8 @@ export const mcpCall = async <T = unknown>(method: string, params: Record<string
 export const synthesizeDomainInput = (route: DiscoveredRouteItem): Record<string, unknown> => {
   const props = route.inputSchema?.properties ?? {}
   const payload: Record<string, unknown> = {}
-  const sampleRefs = [
-    state.uploadedRefs.get('title_deed') ?? [...state.uploadedRefs.values()][0]!,
-    state.uploadedRefs.get('passport') ?? [...state.uploadedRefs.values()][1] ?? [...state.uploadedRefs.values()][0]!
-  ]
+  const uploadedValues = [...state.uploadedRefs.values()]
+  const sampleRefs = [uploadedValues[0]!, uploadedValues[1] ?? uploadedValues[0]!]
   for (const [k, prop] of Object.entries(props)) {
     if (k === 'refs') payload[k] = sampleRefs
     else if (k === 'ref') payload[k] = sampleRefs[0]

@@ -6,7 +6,7 @@ rules_version = '2';
 //
 // All mutations and schema enforcement happen server-side through the
 // Firebase Functions 2nd Gen backend (firebase-admin/firestore with
-// defineCollection, z.strictObject(), and mandatory FirestoreDataConverter<T>).
+// defineCollection and Zod validation via DbService).
 // Direct client SDK writes are denied across all collections.
 //
 // Collection: chat/{chatId}
@@ -70,6 +70,13 @@ rules_version = '2';
 //   - _tasks/{taskId}: Durable task queue state & execution leases
 //   - _idempotency/{key}: Request & webhook idempotency locks
 //   - _system/{docId}: Internal system state, rate limits & circuit-breaker metadata
+//   - _dpop_bindings/{tokenHash}: Server-side DPoP key thumbprint bindings for Firebase session tokens (TTL on expiresAt)
+//   - _dpop_jti/{jtiHash}: Atomic one-time DPoP proof jti replay ledger (TTL on expiresAt)
+//   - _oidc_replay/{tokenHash}: Atomic one-time OIDC ID token replay guard (TTL on expiresAt)
+//   - _oidc_identities/{identityHash}: Atomic composite (iss, sub) -> userId social identity anchor
+//   - _refresh_tokens/{tokenHash}: SHA-256 hashed rotating refresh tokens & ephemeral AES-GCM grace-period retry payloads (TTL on expiresAt)
+//   - _refresh_families/{familyId}: Rotating refresh token family state & reuse-revocation tombstones (TTL on expiresAt)
+//   - _step_up_tickets/{ticketHash}: Atomic single-use action-bound RFC 9470 step-up tickets (TTL on expiresAt)
 //
 // ===============================================================
 
@@ -103,15 +110,11 @@ service cloud.firestore {
       allow write: if false;
     }
 
-    // Chat messages: authenticated users can read messages they own (including collectionGroup('messages') queries).
+    // Chat messages: authenticated users can read messages inside non-deleted chats they own.
     // All writes are server-side only via Firebase Admin SDK.
     match /chat/{chatId}/messages/{messageId} {
-      allow read: if _corgeIsResourceOwner();
-      allow write: if false;
-    }
-
-    match /{path=**}/messages/{messageId} {
-      allow read: if _corgeIsResourceOwner() && resource.data.chatId is string;
+      allow read: if _corgeIsResourceOwner()
+        && get(/databases/$(database)/documents/chat/$(chatId)).data.deleted != true;
       allow write: if false;
     }
 

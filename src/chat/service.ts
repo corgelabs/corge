@@ -4,7 +4,9 @@ import { codeExecuteInput, codeSearchInput } from '../code'
 import { CORGE_CONFIG } from '../config'
 import type { EntryId } from '../db'
 import type { Corge } from '../index'
+import { assertSafePublicUrl, isScopeMatch, readTruncatedResponseText, resolveTargetRole } from '../utils'
 import { ChatContextEngine } from './context'
+import { buildChatStreamMetering } from './history'
 import {
   ReasoningExpertInputDto, ReasoningExpertOutputDto, webSearchInput,
   type AgentConfig, type AskAgentOptions, type ChatMessagePublic, type ContextEntry, type ContextItemSpec,
@@ -13,8 +15,8 @@ import {
 } from './schema'
 import { ChatStreamEngine } from './stream'
 import {
-  assertSafePublicUrl, buildDynamicContextBlock, extractLatestUserPrompt, extractMessageText,
-  FORBIDDEN_TOOL_SCHEMA_KEYS, readTruncatedBody, sanitizeToolInputSchema
+  buildDynamicContextBlock, extractLatestUserPrompt,
+  FORBIDDEN_TOOL_SCHEMA_KEYS, sanitizeToolInputSchema
 } from './utils'
 
 const toolRegistry = new Map<string, WorkflowToolSpec>()
@@ -32,12 +34,7 @@ export class ChatService {
   }
 
   #registerWorkflowTool = (name: string, spec: WorkflowToolSpec): void => {
-    toolRegistry.set(name, {
-      ...spec,
-      mcp: spec.mcp === true,
-      tool: spec.tool !== false,
-      input: sanitizeToolInputSchema(spec.input)
-    })
+    toolRegistry.set(name, { ...spec, mcp: spec.mcp === true, tool: spec.tool !== false })
   }
 
   #clearWorkflowTools = (): void => {
@@ -83,17 +80,34 @@ export class ChatService {
       execute: async ({ query, url }) => {
         const rawUrl = url?.trim()
         const rawQuery = query?.trim()
-        let useUrl = false
+        let safeHref: string | undefined
         if (rawUrl) {
           try {
-            await assertSafePublicUrl(rawUrl)
-            useUrl = true
-          } catch {
-            if (!rawQuery) return { text: 'Refused to fetch unsafe or non-public URL.' }
-          }
+            const parsed = await assertSafePublicUrl(rawUrl)
+            const hasPathTraversal = (input: string): boolean => {
+              let cur = input
+              for (let i = 0; i < 3; i++) {
+                if (cur.includes('..')) return true
+                try {
+                  const next = decodeURIComponent(cur)
+                  if (next === cur) break
+                  cur = next
+                } catch {
+                  return true
+                }
+              }
+              return cur.includes('..')
+            }
+            const rawPreQuery = rawUrl.split(/[?#]/)[0] ?? rawUrl
+            if (!hasPathTraversal(rawPreQuery) && !hasPathTraversal(parsed.pathname)) {
+              safeHref = parsed.href
+            }
+          } catch {}
+          if (!safeHref && !rawQuery) return { text: 'Refused to fetch unsafe or non-public URL.' }
         }
+        const useUrl = Boolean(safeHref)
         if (!useUrl && !rawQuery) return { text: 'Please provide a search query or a valid public URL.' }
-        const target = useUrl ? rawUrl! : `https://html.duckduckgo.com/html/?q=${encodeURIComponent(rawQuery!)}`
+        const target = safeHref ?? `https://html.duckduckgo.com/html/?q=${encodeURIComponent(rawQuery!)}`
         const maxChars = useUrl ? 6000 : 4000
         try {
           const text = await this.#corge.internals.resilience.circuitBreaker(
@@ -113,7 +127,7 @@ export class ChatService {
                 throw Object.assign(new Error(`Jina Reader HTTP ${res.status}`), { status: res.status })
               }
               if (!res.ok) return `Web ${useUrl ? 'page' : 'search'} failed (HTTP ${res.status}).`
-              return readTruncatedBody(res, maxChars)
+              return readTruncatedResponseText(res, maxChars, { trimTrailingWord: true })
             },
             undefined,
             { isDev: this.#corge.env.isDev }
@@ -154,65 +168,74 @@ export class ChatService {
 
   #createCodeSearchTool = (ctx: VerifiedAgentToolContext) =>
     aiTool({
-      description:
-        'Search permitted Corge routes and SDK primitives available to the current user and return compact TypeScript signatures (.d.ts) for use inside corge_execute.',
+      description: 'Search permitted Corge routes and SDK primitives available to the current user and return compact TypeScript signatures (.d.ts) for use inside corge_execute.',
       inputSchema: codeSearchInput,
       execute: (rawInput) =>
         this.#runWithTurnCtx(ctx, () =>
-          ctx.corge.code.search(rawInput, { userId: ctx.corge.userId, role: ctx.corge.role, signal: ctx.abortSignal })
+          ctx.corge.code.search(rawInput, {
+            userId: ctx.corge.userId, role: ctx.corge.role,
+            ...(ctx.callerScopes !== undefined ? { callerScopes: ctx.callerScopes } : {}),
+            signal: ctx.abortSignal
+          })
         )
     })
 
   #createCodeExecuteTool = (ctx: VerifiedAgentToolContext) =>
     aiTool({
-      description:
-        'Execute a JavaScript snippet inside a secure WASM sandbox with the caller-scoped `corge` SDK (`corge.routes.*`, `corge.call(...)`, `corge.db.*`, `corge.cloud.tasks.schedule(...)`) and `ctx`. Supports `import { corge } from "@corgelabs/corge"`, top-level `await`, and `return`. Pass dryRun: true to preview mutations safely.',
+      description: 'Execute a JavaScript or TypeScript snippet inside a secure WASM sandbox with the caller-scoped `corge` SDK (`corge.routes.*`, `corge.call(...)`, `corge.db.*`, `corge.cloud.tasks.schedule(...)`) and `ctx`. Supports `import { corge } from "@corgelabs/corge"`, top-level `await`, and `return`.',
       inputSchema: codeExecuteInput,
       execute: (rawInput) =>
         this.#runWithTurnCtx(ctx, () =>
           ctx.corge.code.execute(rawInput, {
-            userId: ctx.corge.userId,
-            role: ctx.corge.role,
-            isDev: Boolean(ctx.corge.env.isDev),
+            userId: ctx.corge.userId, role: ctx.corge.role, isDev: Boolean(ctx.corge.env.isDev),
+            ...(ctx.callerScopes !== undefined ? { callerScopes: ctx.callerScopes } : {}),
             signal: ctx.abortSignal
           })
         )
     })
 
   #buildAgentToolsForTurn = (
-    toolKeys: string[] = [],
-    ctx: VerifiedAgentToolContext,
-    enableCodeMode = false
+    toolKeys: string[] = [], ctx: VerifiedAgentToolContext, enableCodeMode = false
   ): ToolSet => {
     const tools: ToolSet = {}
     const { corge: turnCore, abortSignal } = ctx
     const effectiveKeys =
-      enableCodeMode && CORGE_CONFIG.codeMode.enabled
-        ? [...new Set([...toolKeys, 'corge_search', 'corge_execute'])]
-        : toolKeys
+      enableCodeMode && CORGE_CONFIG.codeMode.enabled ? [...new Set([...toolKeys, 'corge_search', 'corge_execute'])] : toolKeys
+    const isAdmin = turnCore.role === 'admin'
+    const isAuthed = Boolean(turnCore.userId) && turnCore.userId !== 'anon' && turnCore.role !== 'anon'
 
     for (const name of effectiveKeys) {
       if (name === 'web_search') tools[name] = this.#webSearchTool(abortSignal)
       else if (name === 'consult_reasoning_expert') tools[name] = this.#createReasoningExpertTool(ctx)
-      else if (name === 'corge_search') {
-        if (CORGE_CONFIG.codeMode.enabled) tools[name] = this.#createCodeSearchTool(ctx)
-      } else if (name === 'corge_execute') {
-        if (CORGE_CONFIG.codeMode.enabled) tools[name] = this.#createCodeExecuteTool(ctx)
-      } else {
+      else if (name === 'corge_search') { if (CORGE_CONFIG.codeMode.enabled) tools[name] = this.#createCodeSearchTool(ctx) }
+      else if (name === 'corge_execute') { if (CORGE_CONFIG.codeMode.enabled) tools[name] = this.#createCodeExecuteTool(ctx) }
+      else {
         const wf = toolRegistry.get(name)
-        if (!wf || wf.tool === false || (wf.auth === 'admin' && turnCore.role !== 'admin')) continue
+        if (
+          !wf || wf.tool === false ||
+          ((wf.auth === 'admin' || wf.auth === 'strict') && !isAdmin) ||
+          (wf.auth === 'user' && !isAuthed) ||
+          (wf.scopes?.length && !isScopeMatch(wf.scopes, ctx.callerScopes))
+        ) continue
+        const preserve = wf.preserveKeys?.length ? new Set(wf.preserveKeys) : undefined
         tools[name] = aiTool({
           description: wf.description,
-          inputSchema: sanitizeToolInputSchema(wf.input),
+          inputSchema: isAdmin ? wf.input : sanitizeToolInputSchema(wf.input, wf.preserveKeys),
           execute: (rawInput) =>
             this.#runWithTurnCtx(ctx, async () => {
               const safeInput =
-                rawInput && typeof rawInput === 'object'
+                !isAdmin && rawInput && typeof rawInput === 'object'
                   ? Object.fromEntries(
-                      Object.entries(rawInput as Record<string, unknown>).filter(([k]) => !FORBIDDEN_TOOL_SCHEMA_KEYS.has(k))
+                      Object.entries(rawInput as Record<string, unknown>).filter(
+                        ([k]) => !FORBIDDEN_TOOL_SCHEMA_KEYS.has(k) || preserve?.has(k)
+                      )
                     )
                   : rawInput
-              return wf.execute(safeInput, turnCore.userId, { ...(abortSignal ? { signal: abortSignal } : {}), role: turnCore.role })
+              return wf.execute(safeInput, turnCore.userId, {
+                ...(abortSignal ? { signal: abortSignal } : {}),
+                role: turnCore.role,
+                ...(ctx.callerScopes !== undefined ? { scopes: ctx.callerScopes } : {})
+              })
             })
         })
       }
@@ -245,82 +268,31 @@ export class ChatService {
     return allToolNames
   }
 
-  #buildStreamMeteringCallbacks = (
-    userId: EntryId,
-    selectedModel: string,
-    systemInstructions: readonly SystemModelMessage[],
-    messagesForLlm: readonly ModelMessage[],
-    onFinishHook?: RunAgentOptions['onFinish']
-  ) => {
-    let metered = false
-    let streamedOutputChars = 0
-    const estimateInputChars = (): number =>
-      systemInstructions.reduce((n, s) => n + s.content.length, 0) +
-      messagesForLlm.reduce((n, m) => n + extractMessageText(m as { content?: unknown }).length, 0)
-
-    return {
-      onChunk: ({ chunk }: { chunk: { type: string; text?: string } }) => {
-        if ((chunk.type === 'text-delta' || chunk.type === 'reasoning-delta') && typeof chunk.text === 'string') {
-          streamedOutputChars += chunk.text.length
-        }
-      },
-      onFinish: async (event: Parameters<NonNullable<RunAgentOptions['onFinish']>>[0]) => {
-        metered = true
-        const u = event.totalUsage
-        await this.#corge.internals.payments.trackAiUsage({
-          userId,
-          model: selectedModel,
-          inputTokens: u?.inputTokens ?? 0,
-          outputTokens: u?.outputTokens ?? 0,
-          ...(typeof u?.totalTokens === 'number' ? { totalTokens: u.totalTokens } : {}),
-          source: 'chat'
-        })
-        await onFinishHook?.(event)
-      },
-      onAbort: async (event: {
-        steps: readonly { usage?: { inputTokens?: number; outputTokens?: number; totalTokens?: number } }[]
-      }) => {
-        if (metered) return
-        metered = true
-        let inputTokens = 0
-        let outputTokens = 0
-        let totalTokens = 0
-        for (const step of event.steps) {
-          inputTokens += step.usage?.inputTokens ?? 0
-          outputTokens += step.usage?.outputTokens ?? 0
-          totalTokens += step.usage?.totalTokens ?? (step.usage?.inputTokens ?? 0) + (step.usage?.outputTokens ?? 0)
-        }
-        if (totalTokens === 0) {
-          inputTokens = Math.ceil(estimateInputChars() / 4)
-          outputTokens = Math.ceil(streamedOutputChars / 4)
-          totalTokens = inputTokens + outputTokens
-        }
-        if (totalTokens > 0) {
-          await this.#corge.internals.payments
-            .trackAiUsage({ userId, model: selectedModel, inputTokens, outputTokens, totalTokens, source: 'chat' })
-            .catch(() => {})
-        }
-      }
-    }
-  }
-
   stream = async (
     agent: AgentConfig,
     messages: ModelMessage[],
     userId: EntryId = this.#corge.userId,
     opts?: RunAgentOptions
   ): Promise<ReturnType<typeof streamText>> => {
-    await this.#corge.internals.payments.enforceAiQuota(userId)
+    const role = resolveTargetRole(this.#corge.userId, this.#corge.role, userId, opts?.corge?.role, this.#corge.internals.auth.resolveUserRole)
+    const verifiedCore = opts?.corge ?? this.#corge.withState({ env: this.#corge.env, userId, role })
+    await verifiedCore.internals.payments.enforceAiQuota(userId)
     const [, staticCoreAgentInstructions] = await Promise.all([
-      this.#corge.internals.resilience.acquireLimit('ai'),
+      verifiedCore.internals.resilience.acquireLimit('ai'),
       this.#resolveStaticSystemPrompt(agent)
     ])
 
-    const role = opts?.corge?.role ?? this.#corge.internals.auth.resolveUserRole(userId, this.#corge.role)
-    const verifiedCore = opts?.corge ?? this.#corge.withState({ env: this.#corge.env, userId, role })
+    const configuredTools = agent.tools ?? []
+    const needsScopes = Boolean(agent.codeMode) || configuredTools.some((name) => Boolean(toolRegistry.get(name)?.scopes?.length))
+    const callerScopes =
+      opts?.callerScopes !== undefined
+        ? opts.callerScopes
+        : needsScopes
+          ? await verifiedCore.code.resolveScopes(userId, role, undefined, opts?.abortSignal)
+          : undefined
     const tools = this.#buildAgentToolsForTurn(
-      agent.tools ?? [],
-      { corge: verifiedCore, chatId: opts?.chatId, abortSignal: opts?.abortSignal },
+      configuredTools,
+      { corge: verifiedCore, chatId: opts?.chatId, abortSignal: opts?.abortSignal, callerScopes },
       Boolean(agent.codeMode)
     )
     const allToolNames = Object.keys(tools)
@@ -343,10 +315,15 @@ export class ChatService {
 
     const messagesForLlm: ModelMessage[] = messages.filter((m) => m.role !== 'system')
     const selectedModel = opts?.modelOverride || agent.model || 'default'
-    const metering = this.#buildStreamMeteringCallbacks(userId, selectedModel, systemInstructions, messagesForLlm, opts?.onFinish)
+    const resolvedModel = verifiedCore.internals.context.aiLanguageModel(selectedModel, undefined, true)
+    const concreteModelId = resolvedModel.modelId || selectedModel
+    const metering = buildChatStreamMetering(
+      verifiedCore, userId, concreteModelId, systemInstructions, messagesForLlm, opts?.onFinish
+    )
 
     return streamText({
-      model: this.#corge.ai.languageModel(selectedModel),
+      model: resolvedModel,
+      maxRetries: 0,
       system: systemInstructions,
       messages: messagesForLlm,
       tools,
@@ -400,7 +377,7 @@ export class ChatService {
       }
     })
     const [text, res] = await Promise.all([turn.text, turn.response])
-    return { text, messages: [...rawMessages, ...(res.messages as unknown as ModelMessage[])] }
+    return { text, messages: [...rawMessages, ...(res.messages as ModelMessage[])] }
   }
 
   get internals() {

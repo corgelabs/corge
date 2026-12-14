@@ -16,8 +16,6 @@ import {
 } from './schema'
 import { sanitizeToolInputSchema } from './utils'
 
-export const isScopeAllowed = isScopeMatch
-
 export interface McpRouteOptions {
   corge: Corge
   callerScopes?: readonly string[]
@@ -47,27 +45,37 @@ const registerWorkflowMcpTools = (
   effectiveScopes: readonly string[] | undefined,
   signal?: AbortSignal
 ): void => {
+  const isAuthed = Boolean(userId) && userId !== 'anon' && role !== 'anon'
   for (const [name, toolSpec] of mcpTools) {
     if (toolSpec.mcp !== true) continue
     if (toolSpec.auth === 'admin' && role !== 'admin') continue
+    if (toolSpec.auth === 'strict' && role !== 'admin') continue
+    if (toolSpec.auth === 'user' && !isAuthed) continue
     if (!isScopeMatch(toolSpec.scopes, effectiveScopes)) continue
     server.registerTool(
       name,
       {
         description: (toolSpec.description || name).slice(0, 1024),
-        inputSchema: sanitizeToolInputSchema(toolSpec.input)
+        inputSchema: role === 'admin' ? toolSpec.input : sanitizeToolInputSchema(toolSpec.input, toolSpec.preserveKeys)
       },
       async (input) => {
         try {
-          if (toolSpec.auth === 'admin' && role !== 'admin') {
-            corge.errors.httpError(403, `Forbidden: admin role required for ${name}`, 'FORBIDDEN')
+          if ((toolSpec.auth === 'admin' || toolSpec.auth === 'strict') && role !== 'admin') {
+            corge.errors.httpError(403, `Forbidden: elevated auth required for ${name}`, 'FORBIDDEN')
+          }
+          if (toolSpec.auth === 'user' && !isAuthed) {
+            corge.errors.httpError(401, 'Unauthorized', 'UNAUTHORIZED')
           }
           if (!isScopeMatch(toolSpec.scopes, effectiveScopes)) {
             corge.errors.httpError(403, `Forbidden: missing required scope for ${name}`, 'FORBIDDEN')
           }
           const step = corge.internals.workflows.createStepRunner('rest')
           const result = await corge.internals.context.run({ env: corge.env, userId, role, step }, () =>
-            toolSpec.execute(input, userId, { ...(signal ? { signal } : {}), role })
+            toolSpec.execute(input, userId, {
+              ...(signal ? { signal } : {}),
+              role,
+              ...(effectiveScopes !== undefined ? { scopes: effectiveScopes } : {})
+            })
           )
           return { content: [{ type: 'text' as const, text: JSON.stringify(result) }] }
         } catch (err) {
@@ -114,7 +122,7 @@ const registerCodeModeMcpTools = (
     'corge_execute',
     {
       description:
-        'Execute a JavaScript snippet inside a WASM QuickJS sandbox with the caller-scoped `corge` SDK (`corge.routes.*`, `corge.call(...)`, `corge.db.*`, `corge.cloud.tasks.schedule(...)`) and `ctx`. Supports `import { corge } from "@corgelabs/corge"`, top-level `await`, and `return`.',
+        'Execute a JavaScript or TypeScript snippet inside a WASM QuickJS sandbox with the caller-scoped `corge` SDK (`corge.routes.*`, `corge.call(...)`, `corge.db.*`, `corge.cloud.tasks.schedule(...)`) and `ctx`. Supports `import { corge } from "@corgelabs/corge"`, top-level `await`, and `return`.',
       inputSchema: sanitizeToolInputSchema(codeExecuteInput)
     },
     async (input) => {
@@ -162,42 +170,49 @@ export const mcpRoute = async (
 export const corgeChatRoutes = {
   'chat.list': {
     handler: async ({ c, userId, corge }: { c: Context<AppEnv>; userId: EntryId; corge: Corge }) =>
-      corge.db.list(
-        'chat',
-        {
-          userId,
-          ...(c?.req.query('full') === 'true'
-            ? {}
-            : {
-                select: [
-                  'id',
-                  'userId',
-                  'agentId',
-                  'title',
-                  'model',
-                  'messageCount',
-                  'attachmentRefs',
-                  'summary',
-                  'activeGenerationId',
-                  'deleted',
-                  'createdAt',
-                  'updatedAt'
-                ]
-              })
-        },
-        { bypassRbac: true }
-      )
+      corge.db.list('chat', {
+        userId,
+        ...(c?.req.query('full') === 'true'
+          ? {}
+          : {
+              select: [
+                'id',
+                'userId',
+                'agentId',
+                'title',
+                'model',
+                'messageCount',
+                'attachmentRefs',
+                'summary',
+                'activeGenerationId',
+                'deleted',
+                'createdAt',
+                'updatedAt'
+              ]
+            })
+      })
   },
   'chat.get': {
-    handler: async ({ c, corge }: { c: Context<AppEnv>; corge: Corge }) => {
-      const chat = await corge.db.read('chat', c.req.param('chatId') ?? '', false)
+    handler: async ({ c, params, corge }: { c?: Context<AppEnv>; params?: Record<string, unknown>; corge: Corge }) => {
+      const chatId = String(params?.chatId ?? c?.req.param('chatId') ?? '')
+      const chat = await corge.db.read('chat', chatId, false)
       return chat ?? corge.errors.httpError(404, 'Chat not found', 'NOT_FOUND')
     }
   },
   'chat.messages': {
-    handler: async ({ c, corge }: { c: Context<AppEnv>; corge: Corge }) => {
-      const chatId = c.req.param('chatId') ?? ''
-      const parsedQuery = listChatMessagesQuery.parse(c.req.query())
+    handler: async ({
+      c,
+      params,
+      query,
+      corge
+    }: {
+      c?: Context<AppEnv>
+      params?: Record<string, unknown>
+      query?: Record<string, unknown>
+      corge: Corge
+    }) => {
+      const chatId = String(params?.chatId ?? c?.req.param('chatId') ?? '')
+      const parsedQuery = listChatMessagesQuery.parse(c ? c.req.query() : (query ?? {}))
       return corge.chat.messages(chatId, { limit: parsedQuery.limit, before: parsedQuery.before })
     }
   },
@@ -207,8 +222,8 @@ export const corgeChatRoutes = {
       corge.internals.context.saveChat({ userId, input })
   },
   'chat.delete': {
-    handler: async ({ c, corge }: { c: Context<AppEnv>; corge: Corge }) => {
-      const chatId = c.req.param('chatId') ?? ''
+    handler: async ({ c, params, corge }: { c?: Context<AppEnv>; params?: Record<string, unknown>; corge: Corge }) => {
+      const chatId = String(params?.chatId ?? c?.req.param('chatId') ?? '')
       await corge.db.delete('chat', chatId)
       return { id: chatId, deleted: true }
     }
@@ -228,8 +243,8 @@ export const corgeChatRoutes = {
     }) => corge.internals.context.streamChatSse({ c, userId, input })
   },
   'chat.cancel': {
-    handler: ({ c, corge }: { c: Context<AppEnv>; corge: Corge }) => {
-      const chatId = c.req.param('chatId') ?? ''
+    handler: ({ c, params, corge }: { c?: Context<AppEnv>; params?: Record<string, unknown>; corge: Corge }) => {
+      const chatId = String(params?.chatId ?? c?.req.param('chatId') ?? '')
       return corge.chat.cancel(chatId)
     }
   },

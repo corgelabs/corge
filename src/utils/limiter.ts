@@ -57,7 +57,7 @@ export class RateLimiter {
     const safeMax = Math.max(1, this.#maxOverride ?? base.max)
     this.#evictExpired(now, windowMs)
 
-    const needed = Math.max(1, units)
+    const needed = Number.isFinite(units) ? Math.min(safeMax, Math.max(1, Math.floor(units))) : 1
     let lastAt = now
     if (this.#remoteRemaining !== undefined && this.#remoteRemaining < needed) {
       lastAt = Math.max(lastAt, this.#remoteResetAt)
@@ -88,18 +88,22 @@ export class RateLimiter {
   }
 
   charge = (units: number): void => {
-    if (units <= 0) return
+    const base = CORGE_CONFIG.limits.buckets[this.#bucket]
+    const safeMax = Math.max(1, this.#maxOverride ?? base.max)
+    const safeUnits = Number.isFinite(units) ? Math.min(safeMax, Math.floor(units)) : 0
+    if (safeUnits <= 0) return
     const now = Date.now()
-    this.#ensureCapacity(this.#size + units)
-    for (let i = 0; i < units; i++) this.#push(now)
+    const ts = this.#size > 0 ? Math.max(now, this.#at(this.#size - 1)) : now
+    this.#ensureCapacity(this.#size + safeUnits)
+    for (let i = 0; i < safeUnits; i++) this.#push(ts)
     if (this.#remoteRemaining !== undefined) {
-      this.#remoteRemaining = Math.max(0, this.#remoteRemaining - units)
+      this.#remoteRemaining = Math.max(0, this.#remoteRemaining - safeUnits)
     }
   }
 
   sync = (remaining?: number, limit?: number): void => {
-    if (limit && limit > 0) this.#maxOverride = limit
-    if (remaining === undefined || Number.isNaN(remaining)) return
+    if (typeof limit === 'number' && Number.isFinite(limit) && limit > 0) this.#maxOverride = Math.floor(limit)
+    if (remaining === undefined || !Number.isFinite(remaining)) return
     const now = Date.now()
     this.#remoteRemaining = Math.max(0, remaining)
     this.#remoteResetAt = now + (remaining === 0 ? 5_000 : 10_000)

@@ -1,6 +1,7 @@
 import type { Corge } from '../index'
 import { isTransientProviderError } from '../utils'
 import type { EmailProvider, NormalizedEmailRequest } from './schema'
+import { formatEmailFromHeader, sanitizeHeaderValue } from './utils'
 
 export const isEmailFailoverEligible = (err: unknown): boolean => {
   if (isTransientProviderError(err)) return true
@@ -18,12 +19,12 @@ export const isEmailFailoverEligible = (err: unknown): boolean => {
 }
 
 export const buildResendPayload = (req: NormalizedEmailRequest): Record<string, unknown> => ({
-  from: req.fromName ? `${req.fromName} <${req.fromEmail}>` : req.fromEmail,
+  from: formatEmailFromHeader(req.fromEmail, req.fromName),
   to: req.to,
   ...(req.cc?.length ? { cc: req.cc } : {}),
   ...(req.bcc?.length ? { bcc: req.bcc } : {}),
   ...(req.replyTo ? { reply_to: req.replyTo } : {}),
-  subject: req.subject ?? req.template ?? 'Notification',
+  subject: sanitizeHeaderValue(req.subject ?? req.template ?? 'Notification'),
   ...(req.html ? { html: req.html } : {}),
   ...(req.text ? { text: req.text } : {}),
   ...(!req.html && !req.text ? { text: req.subject ?? 'Notification' } : {}),
@@ -43,12 +44,12 @@ export const buildPostmarkPayload = (
   req: NormalizedEmailRequest,
   messageStream = 'outbound'
 ): Record<string, unknown> => ({
-  From: req.fromName ? `${req.fromName} <${req.fromEmail}>` : req.fromEmail,
+  From: formatEmailFromHeader(req.fromEmail, req.fromName),
   To: req.to.join(', '),
   ...(req.cc?.length ? { Cc: req.cc.join(', ') } : {}),
   ...(req.bcc?.length ? { Bcc: req.bcc.join(', ') } : {}),
   ...(req.replyTo ? { ReplyTo: req.replyTo } : {}),
-  Subject: req.subject ?? req.template ?? 'Notification',
+  Subject: sanitizeHeaderValue(req.subject ?? req.template ?? 'Notification'),
   ...(req.html ? { HtmlBody: req.html } : {}),
   ...(req.text ? { TextBody: req.text } : {}),
   ...(!req.html && !req.text ? { TextBody: req.subject ?? 'Notification' } : {}),
@@ -67,12 +68,12 @@ export const buildPostmarkPayload = (
 })
 
 export const buildMailtrapPayload = (req: NormalizedEmailRequest): Record<string, unknown> => ({
-  from: { email: req.fromEmail, ...(req.fromName ? { name: req.fromName } : {}) },
+  from: { email: sanitizeHeaderValue(req.fromEmail), ...(req.fromName ? { name: sanitizeHeaderValue(req.fromName) } : {}) },
   to: req.to.map((email) => ({ email })),
   ...(req.cc?.length ? { cc: req.cc.map((email) => ({ email })) } : {}),
   ...(req.bcc?.length ? { bcc: req.bcc.map((email) => ({ email })) } : {}),
   ...(req.replyTo ? { headers: { 'Reply-To': req.replyTo } } : {}),
-  subject: req.subject ?? req.template ?? 'Notification',
+  subject: sanitizeHeaderValue(req.subject ?? req.template ?? 'Notification'),
   ...(req.html ? { html: req.html } : {}),
   ...(req.text ? { text: req.text } : {}),
   ...(!req.html && !req.text ? { text: req.subject ?? 'Notification' } : {}),
@@ -122,7 +123,7 @@ export const postResendEmail = async (
     {
       Authorization: `Bearer ${apiKey}`,
       'content-type': 'application/json',
-      ...(req.idempotencyKey ? { 'Idempotency-Key': req.idempotencyKey } : {})
+      ...(req.idempotencyKey ? { 'Idempotency-Key': req.emailId } : {})
     },
     buildResendPayload(req),
     15_000
@@ -167,8 +168,8 @@ export const postPostmarkBatch = async (
   apiKey: string,
   messageStream: string,
   reqs: NormalizedEmailRequest[]
-): Promise<{ externalIds: string[] }> => {
-  const raw = await postEmailJson<{ MessageID?: string }[]>(
+): Promise<{ externalIds: string[]; itemErrors?: (string | undefined)[] }> => {
+  const raw = await postEmailJson<{ MessageID?: string; ErrorCode?: number; Message?: string }[]>(
     'Postmark Batch',
     `${baseUrl.replace(/\/+$/, '')}/email/batch`,
     { 'X-Postmark-Server-Token': apiKey, Accept: 'application/json', 'Content-Type': 'application/json' },
@@ -176,7 +177,18 @@ export const postPostmarkBatch = async (
     20_000
   )
   const items = Array.isArray(raw) ? raw : []
-  return { externalIds: reqs.map((r, idx) => items[idx]?.MessageID || `pm_${r.emailId}`) }
+  const itemErrors = reqs.map((_, idx) => {
+    const item = items[idx]
+    if (!item) return 'Missing Postmark batch response item'
+    if (typeof item.ErrorCode === 'number' && item.ErrorCode !== 0) {
+      return item.Message || `Postmark ErrorCode ${item.ErrorCode}`
+    }
+    return undefined
+  })
+  return {
+    externalIds: reqs.map((r, idx) => items[idx]?.MessageID || `pm_${r.emailId}`),
+    ...(itemErrors.some(Boolean) ? { itemErrors } : {})
+  }
 }
 
 export const postMailtrapEmail = async (
@@ -184,13 +196,16 @@ export const postMailtrapEmail = async (
   apiKey: string,
   req: NormalizedEmailRequest
 ): Promise<{ externalId: string }> => {
-  const data = await postEmailJson<{ message_ids?: string[] }>(
+  const data = await postEmailJson<{ success?: boolean; errors?: string[]; message_ids?: string[] }>(
     'Mailtrap',
     sendUrl,
     { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
     buildMailtrapPayload(req),
     15_000
   )
+  if (data.success === false) {
+    throw new Error(`Mailtrap delivery rejected: ${data.errors?.join('; ') || 'unknown error'}`)
+  }
   return { externalId: data.message_ids?.[0] || `mt_${req.emailId}` }
 }
 
@@ -198,32 +213,59 @@ export const postMailtrapBatch = async (
   batchUrl: string,
   apiKey: string,
   reqs: NormalizedEmailRequest[]
-): Promise<{ externalIds: string[] }> => {
-  const data = await postEmailJson<{ responses?: { success?: boolean; message_ids?: string[] }[] }>(
+): Promise<{ externalIds: string[]; itemErrors?: (string | undefined)[] }> => {
+  const data = await postEmailJson<{
+    success?: boolean
+    errors?: string[]
+    responses?: { success?: boolean; message_ids?: string[]; errors?: string[] }[]
+  }>(
     'Mailtrap Batch',
     batchUrl,
     { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
     { requests: reqs.map(buildMailtrapPayload) },
     20_000
   )
+  if (data.success === false) {
+    throw new Error(`Mailtrap batch rejected: ${data.errors?.join('; ') || 'unknown error'}`)
+  }
   const items = Array.isArray(data.responses) ? data.responses : []
-  return { externalIds: reqs.map((r, idx) => items[idx]?.message_ids?.[0] || `mt_${r.emailId}`) }
+  const itemErrors = reqs.map((_, idx) => {
+    const item = items[idx]
+    if (!item) return 'Missing Mailtrap batch response item'
+    if (item.success === false) {
+      return item.errors?.join('; ') || 'Mailtrap batch delivery failed'
+    }
+    return undefined
+  })
+  return {
+    externalIds: reqs.map((r, idx) => items[idx]?.message_ids?.[0] || `mt_${r.emailId}`),
+    ...(itemErrors.some(Boolean) ? { itemErrors } : {})
+  }
 }
 
 export const getEmailProviderApiKey = (corge: Corge, provider: EmailProvider): string => {
   const env = corge.env
   const isDev = Boolean(env.isDev)
-  if (provider === 'resend') return env.RESEND_API_KEY?.trim() ?? ''
-  if (provider === 'postmark') {
-    return (isDev && env.POSTMARK_SANDBOX_API_KEY?.trim() ? env.POSTMARK_SANDBOX_API_KEY : env.POSTMARK_API_KEY)?.trim() ?? ''
+  if (provider === 'resend') {
+    return (isDev ? env.RESEND_SANDBOX_API_KEY : env.RESEND_API_KEY)?.trim() ?? ''
   }
-  return (isDev && env.MAILTRAP_SANDBOX_API_KEY?.trim() ? env.MAILTRAP_SANDBOX_API_KEY : env.MAILTRAP_API_KEY)?.trim() ?? ''
+  if (provider === 'postmark') {
+    return (isDev ? env.POSTMARK_SANDBOX_API_KEY : env.POSTMARK_API_KEY)?.trim() ?? ''
+  }
+  return (isDev ? env.MAILTRAP_SANDBOX_API_KEY : env.MAILTRAP_API_KEY)?.trim() ?? ''
 }
 
 export const getMailtrapUrls = (corge: Corge): { sendUrl: string; batchUrl: string } => {
   const env = corge.env
   const mtCfg = corge.config.emails.mailtrap
-  if (Boolean(env.isDev && env.MAILTRAP_SANDBOX_API_KEY?.trim() && mtCfg.sandboxInboxId)) {
+  if (env.isDev) {
+    if (!mtCfg.sandboxInboxId) {
+      return corge.errors.httpError(
+        500,
+        'emails.mailtrap.sandboxInboxId is required when sending via Mailtrap in dev mode',
+        'CONFIG_ERROR'
+      )
+    }
     const sbBase = mtCfg.sandboxBaseUrl.replace(/\/+$/, '')
     return { sendUrl: `${sbBase}/api/send/${mtCfg.sandboxInboxId}`, batchUrl: `${sbBase}/api/batch/${mtCfg.sandboxInboxId}` }
   }
@@ -274,7 +316,7 @@ export const dispatchBatchEmail = (
   corge: Corge,
   provider: EmailProvider | 'dev',
   reqs: NormalizedEmailRequest[]
-): Promise<{ externalIds: string[] }> => {
+): Promise<{ externalIds: string[]; itemErrors?: (string | undefined)[] }> => {
   if (provider === 'dev') return Promise.resolve({ externalIds: reqs.map((r) => `dev_${r.emailId}`) })
   const apiKey = getEmailProviderApiKey(corge, provider)
   const emailsCfg = corge.config.emails

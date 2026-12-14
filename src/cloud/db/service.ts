@@ -25,14 +25,17 @@ interface RegisteredCloudDb {
 
 interface LazySqlDeps {
   Pool: new (config?: PoolConfig) => Pool
-  drizzlePg: (client: Pool, config?: { schema?: Record<string, unknown> }) => NodePgDatabase<any>
+  drizzlePg: <TSchema extends Record<string, unknown>>(
+    client: Pool,
+    config?: { schema?: TSchema }
+  ) => NodePgDatabase<TSchema>
   sql: typeof DrizzleOrm.sql
 }
 
 const cloudDbRegistry = new Map<string, RegisteredCloudDb>()
 const poolCache = new Map<string, Pool>()
-const drizzleCache = new Map<string, NodePgDatabase<any>>()
-const testDbOverrides = new Map<string, NodePgDatabase<any>>()
+const drizzleCache = new Map<string, NodePgDatabase<Record<string, unknown>>>()
+const testDbOverrides = new Map<string, NodePgDatabase<Record<string, unknown>>>()
 let cachedSqlDeps: LazySqlDeps | undefined
 
 const loadSqlDeps = (): LazySqlDeps => {
@@ -74,6 +77,8 @@ const runWithAbortSignal = async <T>(fn: () => Promise<T>, signal?: AbortSignal)
 
 export const registerCloudDbs = (defs: CloudDbsMap, reset = false): void => {
   if (reset) {
+    for (const pool of poolCache.values()) void pool.end().catch(() => {})
+    poolCache.clear()
     cloudDbRegistry.clear()
     drizzleCache.clear()
   }
@@ -165,13 +170,13 @@ export class CloudDbService {
     const { schema } = this.#assertEntry(alias)
     const pool = this.#getPool(alias, isDev)
     const { drizzlePg } = loadSqlDeps()
-    const db = drizzlePg(pool, { schema }) as unknown as NodePgDatabase<TSchema>
+    const db = drizzlePg<TSchema>(pool, { schema: schema as TSchema })
     drizzleCache.set(key, db)
     return db
   }
 
   #advisoryLock = async (
-    tx: { execute: (query: any) => Promise<any> },
+    tx: { execute: (query: DrizzleOrm.SQLWrapper) => Promise<unknown> },
     namespace: string,
     key: string | number
   ): Promise<void> => {
@@ -273,20 +278,26 @@ export class CloudDbService {
       pool: (isDev = Boolean(this.#corge.env.isDev)): Pool => this.#getPool(alias, isDev),
       drizzle: (isDev = Boolean(this.#corge.env.isDev)): NodePgDatabase<TSchema> =>
         this.#getDrizzle<TSchema>(alias, isDev),
-      transaction: (fn, opts) => this.#runTransaction<TSchema, any>(alias, fn, opts),
+      transaction: <TResult>(fn: (tx: CloudDbTx<TSchema>) => Promise<TResult>, opts?: CloudDbTransactionOptions) =>
+        this.#runTransaction<TSchema, TResult>(alias, fn, opts),
       advisoryLock: this.#advisoryLock,
       query: (text, params, opts) => this.#runQuery(alias, text, params, opts),
       health: (isDev = Boolean(this.#corge.env.isDev)) => this.#checkHealth(alias, isDev),
       close: () => this.#closeAlias(alias)
     }
-    this.#handles.set(alias, created)
+    if (alias in CORGE_CONFIG.cloud.db || cloudDbRegistry.has(alias)) {
+      this.#handles.set(alias, created)
+    }
     return created
   }
 
-  createProxy = (): CloudDbProxy =>
-    new Proxy({} as CloudDbProxy, {
-      get: (_target, prop) => {
-        if (typeof prop !== 'string') return undefined
+  createProxy = (): CloudDbProxy => {
+    const ignored = new Set(['then', 'catch', 'finally', 'toJSON', 'inspect', 'prototype'])
+    return new Proxy({} as CloudDbProxy, {
+      get: (target, prop, receiver) => {
+        if (typeof prop !== 'string') return Reflect.get(target, prop, receiver)
+        if (prop in Object.prototype) return Reflect.get(target, prop, receiver)
+        if (ignored.has(prop)) return undefined
         return this.handle(prop)
       },
       ownKeys: () => [...new Set([...Object.keys(CORGE_CONFIG.cloud.db), ...cloudDbRegistry.keys()])],
@@ -295,6 +306,7 @@ export class CloudDbService {
           ? { enumerable: true, configurable: true }
           : undefined
     })
+  }
 
   listDbs = (): string[] =>
     [...new Set([...Object.keys(CORGE_CONFIG.cloud.db), ...cloudDbRegistry.keys()])].filter(

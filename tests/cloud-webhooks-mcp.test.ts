@@ -121,7 +121,9 @@ describe('Corge 4.1.0 — Multi-Alias Cloud DB, Webhooks Bus & Scoped MCP', () =
       resolvePemValue('-----BEGIN PRIVATE KEY-----\\nXYZ\\n-----END PRIVATE KEY-----'),
       '-----BEGIN PRIVATE KEY-----\nXYZ\n-----END PRIVATE KEY-----'
     )
-    assert.equal(buildAdvisoryLockKey('offer', 789), 'offer:789')
+    assert.equal(buildAdvisoryLockKey('offer', 789), '5:offer:789')
+    assert.equal(buildAdvisoryLockKey('offer\0x', '789\0y').includes('\0'), false)
+    assert.notEqual(buildAdvisoryLockKey('a:b', 'c'), buildAdvisoryLockKey('a', 'b:c'))
   })
 
   test('cloud.db.<alias>: zero-collision multi-alias Proxy, prod/dev test injection & advisoryLock tx', async () => {
@@ -152,14 +154,14 @@ describe('Corge 4.1.0 — Multi-Alias Cloud DB, Webhooks Bus & Scoped MCP', () =
     corge.internals.cloud.setTestDb('club', makeFakeDb('dev-club') as any, true)
     corge.internals.cloud.setTestDb('list', makeFakeDb('list-db') as any)
 
-    assert.equal((corge.cloud.db.club.drizzle(false) as any).__label, 'prod-club')
-    assert.equal((corge.cloud.db.club.drizzle(true) as any).__label, 'dev-club')
-    assert.equal((corge.cloud.db.list.drizzle() as any).__label, 'list-db')
+    assert.equal((corge.cloud.db.club!.drizzle(false) as any).__label, 'prod-club')
+    assert.equal((corge.cloud.db.club!.drizzle(true) as any).__label, 'dev-club')
+    assert.equal((corge.cloud.db.list!.drizzle() as any).__label, 'list-db')
     assert.ok(corge.cloud.listDbs().includes('club'))
     assert.ok(corge.cloud.listDbs().includes('list'))
     assert.equal(typeof sqlOps.eq, 'function')
 
-    const txResult = await corge.cloud.db.club.transaction(
+    const txResult = await corge.cloud.db.club!.transaction(
       async (tx) => (tx as any).__label,
       { isDev: true, advisoryLock: { namespace: 'offer', key: 42 } }
     )
@@ -168,18 +170,18 @@ describe('Corge 4.1.0 — Multi-Alias Cloud DB, Webhooks Bus & Scoped MCP', () =
 
     // Unregistered alias fails closed with 503 CLOUD_DB_NOT_CONFIGURED
     assert.throws(
-      () => corge.cloud.db.nonexistent.drizzle(),
+      () => corge.cloud.db.nonexistent!.drizzle(),
       (err: any) => err?.code === 'CLOUD_DB_NOT_CONFIGURED' && err?.status === 503
     )
   })
 
-  test('webhooks: HMAC canonical-request & timestamp-body parity with Client Portal & ERPNext', () => {
+  test('webhooks: HMAC canonical-request & timestamp-body presets sign and verify cleanly', () => {
     const secret = 'super-secret-key-123'
     const nowSec = 1_760_000_000
     const body = JSON.stringify({ unitId: 456, offerId: 789 })
-    const url = 'https://portal.bso.ae/api/bridge/fts/webhook?env=prod'
+    const url = 'https://portal.example/api/bridge/orders/webhook?env=prod'
 
-    // 1. Canonical-request preset (matches fetch-bso-core-api.ts & with-webhook-guard.ts)
+    // 1. Canonical-request preset
     const portalSpec = {
       preset: 'canonical-request' as const,
       secret,
@@ -188,7 +190,7 @@ describe('Corge 4.1.0 — Multi-Alias Cloud DB, Webhooks Bus & Scoped MCP', () =
     }
     const headers = signHmacRequest({ method: 'POST', url, rawBody: body, secret, spec: portalSpec, timestampSec: nowSec })
     const expectedHex = createHmac('sha256', secret)
-      .update(`${nowSec}\nPOST\n/api/bridge/fts/webhook?env=prod\n${body}`)
+      .update(`${nowSec}\nPOST\n/api/bridge/orders/webhook?env=prod\n${body}`)
       .digest('hex')
     assert.equal(headers['X-Webhook-Timestamp'], String(nowSec))
     assert.equal(headers['X-Webhook-Signature'], expectedHex)
@@ -208,29 +210,29 @@ describe('Corge 4.1.0 — Multi-Alias Cloud DB, Webhooks Bus & Scoped MCP', () =
       'TIMESTAMP_EXPIRED'
     )
 
-    // 2. Timestamp-body preset (matches club_bridge.py)
-    const erpSpec = {
+    // 2. Timestamp-body preset (Partner Portal & CRM)
+    const crmSpec = {
       preset: 'timestamp-body' as const,
       secret,
-      timestampHeader: 'X-BSO-Bridge-Timestamp',
-      signatureHeader: 'X-BSO-Bridge-Signature',
+      timestampHeader: 'X-Bridge-Timestamp',
+      signatureHeader: 'X-Bridge-Signature',
       signaturePrefix: 'v1=',
-      versionHeader: 'X-BSO-Bridge-Version',
+      versionHeader: 'X-Bridge-Version',
       version: 'v1'
     }
-    const erpHeaders = signHmacRequest({ method: 'POST', url: 'https://erp.bso.ae/hook', rawBody: body, secret, spec: erpSpec, timestampSec: nowSec })
-    const expectedErpHex = createHmac('sha256', secret).update(`${nowSec}.${body}`).digest('hex')
-    assert.equal(erpHeaders['X-BSO-Bridge-Signature'], `v1=${expectedErpHex}`)
-    assert.equal(erpHeaders['X-BSO-Bridge-Version'], 'v1')
+    const crmHeaders = signHmacRequest({ method: 'POST', url: 'https://crm.example/hook', rawBody: body, secret, spec: crmSpec, timestampSec: nowSec })
+    const expectedCrmHex = createHmac('sha256', secret).update(`${nowSec}.${body}`).digest('hex')
+    assert.equal(crmHeaders['X-Bridge-Signature'], `v1=${expectedCrmHex}`)
+    assert.equal(crmHeaders['X-Bridge-Version'], 'v1')
     assert.equal(
-      verifyHmacRequest({ method: 'POST', url: 'https://erp.bso.ae/hook', rawBody: body, headers: erpHeaders, secret, spec: erpSpec, nowMs: nowSec * 1000 }).valid,
+      verifyHmacRequest({ method: 'POST', url: 'https://crm.example/hook', rawBody: body, headers: crmHeaders, secret, spec: crmSpec, nowMs: nowSec * 1000 }).valid,
       true
     )
   })
 
   test('webhooks: corge.webhooks.emit matches glob patterns, signs targets, and deduplicates by eventId', async () => {
-    assert.equal(matchesEventPattern('fts.offer.confirmed', ['fts.*']), true)
-    assert.equal(matchesEventPattern('fts.viewing.updated', ['fts.offer.confirmed']), false)
+    assert.equal(matchesEventPattern('orders.offer.confirmed', ['orders.*']), true)
+    assert.equal(matchesEventPattern('orders.viewing.updated', ['orders.offer.confirmed']), false)
 
     const sent: Array<{ url: string; headers: Record<string, string>; body: string }> = []
     corge.internals.webhooks.setTestTransport(async (url, init) => {
@@ -241,8 +243,8 @@ describe('Corge 4.1.0 — Multi-Alias Cloud DB, Webhooks Bus & Scoped MCP', () =
     corge.internals.webhooks.registerWebhooks(
       {
         portal: {
-          url: { prod: 'https://portal.example/api/bridge/fts/webhook', dev: 'https://dev-portal.example/api/bridge/fts/webhook' },
-          events: ['fts.*'],
+          url: { prod: 'https://portal.example/api/bridge/orders/webhook', dev: 'https://dev-portal.example/api/bridge/orders/webhook' },
+          events: ['orders.*'],
           hmac: {
             preset: 'canonical-request',
             secret: 'portal-secret',
@@ -250,14 +252,14 @@ describe('Corge 4.1.0 — Multi-Alias Cloud DB, Webhooks Bus & Scoped MCP', () =
             signatureHeader: 'X-Webhook-Signature'
           }
         },
-        erp: {
-          url: 'https://erp.example/api/method/club_bridge.handle_fts_event',
-          events: ['fts.offer.confirmed', 'fts.advertisement.published'],
+        crm: {
+          url: 'https://crm.example/api/webhooks/orders',
+          events: ['orders.offer.confirmed', 'orders.listing.published'],
           hmac: {
             preset: 'timestamp-body',
-            secret: 'erp-secret',
-            timestampHeader: 'X-BSO-Bridge-Timestamp',
-            signatureHeader: 'X-BSO-Bridge-Signature',
+            secret: 'crm-secret',
+            timestampHeader: 'X-Bridge-Timestamp',
+            signatureHeader: 'X-Bridge-Signature',
             signaturePrefix: 'v1='
           },
           headers: () => ({ Authorization: 'token k:s' })
@@ -267,24 +269,24 @@ describe('Corge 4.1.0 — Multi-Alias Cloud DB, Webhooks Bus & Scoped MCP', () =
     )
 
     // Viewing event goes ONLY to portal
-    const viewingRes = await corge.webhooks.emit('fts.viewing.updated', { unitId: 456 }, { eventId: 'evt_view_1', isDev: true })
+    const viewingRes = await corge.webhooks.emit('orders.viewing.updated', { unitId: 456 }, { eventId: 'evt_view_1', isDev: true })
     assert.equal(viewingRes.deliveries.length, 1)
     assert.equal(viewingRes.deliveries[0]?.target, 'portal')
     assert.equal(viewingRes.deliveries[0]?.status, 'delivered')
     assert.equal(sent.length, 1)
-    assert.equal(sent[0]?.url, 'https://dev-portal.example/api/bridge/fts/webhook')
+    assert.equal(sent[0]?.url, 'https://dev-portal.example/api/bridge/orders/webhook')
     assert.ok(sent[0]?.headers['X-Webhook-Signature'])
 
-    // Confirmed offer goes to BOTH portal and erp
-    const confirmRes = await corge.webhooks.emit('fts.offer.confirmed', { unitId: 456, offerId: 789 }, { eventId: 'evt_conf_1', isDev: false })
+    // Confirmed offer goes to BOTH portal and crm
+    const confirmRes = await corge.webhooks.emit('orders.offer.confirmed', { unitId: 456, offerId: 789 }, { eventId: 'evt_conf_1', isDev: false })
     assert.equal(confirmRes.deliveries.length, 2)
     assert.equal(sent.length, 3)
-    const erpCall = sent.find((s) => s.url.includes('erp.example'))
-    assert.ok(erpCall?.headers['X-BSO-Bridge-Signature']?.startsWith('v1='))
-    assert.equal(erpCall?.headers.Authorization, 'token k:s')
+    const crmCall = sent.find((s) => s.url.includes('crm.example'))
+    assert.ok(crmCall?.headers['X-Bridge-Signature']?.startsWith('v1='))
+    assert.equal(crmCall?.headers.Authorization, 'token k:s')
 
     // Replaying same eventId deduplicates cleanly
-    const replayRes = await corge.webhooks.emit('fts.offer.confirmed', { unitId: 456, offerId: 789 }, { eventId: 'evt_conf_1', isDev: false })
+    const replayRes = await corge.webhooks.emit('orders.offer.confirmed', { unitId: 456, offerId: 789 }, { eventId: 'evt_conf_1', isDev: false })
     assert.ok(replayRes.deliveries.every((d) => d.status === 'deduped'))
     assert.equal(sent.length, 3)
   })
@@ -357,9 +359,9 @@ describe('Corge 4.1.0 — Multi-Alias Cloud DB, Webhooks Bus & Scoped MCP', () =
     assert.ok('unitId' in shape)
     assert.ok(!('actor' in shape))
 
-    const split = splitUnifiedToolInput({ offerId: 789, mode: 'fts', unitId: 456 }, unified.paramKeys, unified.queryKeys)
+    const split = splitUnifiedToolInput({ offerId: 789, mode: 'fast', unitId: 456 }, unified.paramKeys, unified.queryKeys)
     assert.deepEqual(split.rawParams, { offerId: 789 })
-    assert.deepEqual(split.rawQuery, { mode: 'fts' })
+    assert.deepEqual(split.rawQuery, { mode: 'fast' })
     assert.deepEqual(split.rawBody, { unitId: 456 })
 
     // 2. Boot app with scoped MCP + SDK_API_KEY
@@ -371,7 +373,7 @@ describe('Corge 4.1.0 — Multi-Alias Cloud DB, Webhooks Bus & Scoped MCP', () =
     })
 
     // 3. Test S2S HMAC HTTP call + structured 409 with currentOffer
-    const reqPath = '/api/offers/789/accept?mode=fts'
+    const reqPath = '/api/offers/789/accept?mode=fast'
     const okBody = JSON.stringify({ unitId: 456, actor: { erpClientId: 'CL-001' } })
     const okHeaders = signHmacRequest({
       method: 'POST',
@@ -389,7 +391,7 @@ describe('Corge 4.1.0 — Multi-Alias Cloud DB, Webhooks Bus & Scoped MCP', () =
     const okJson = (await okRes.json()) as Record<string, unknown>
     assert.equal(okJson.offerId, 789)
     assert.equal(okJson.unitId, 456)
-    assert.equal(okJson.mode, 'fts')
+    assert.equal(okJson.mode, 'fast')
     assert.equal(okJson.callerKind, 'service')
 
     const conflictBody = JSON.stringify({ unitId: 456, simulateConflict: true })

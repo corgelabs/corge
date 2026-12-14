@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import type { FileScanError, UnparseableReason } from '../files'
+import { fileScan, type FileScan, type FileScanError, type UnparseableReason } from '../files'
 import {
   getRegisteredAttachmentTypes,
   processAttachmentsInput,
@@ -12,7 +12,27 @@ export const schemaFor = (
   type: string,
   types: AttachmentTypesMap = getRegisteredAttachmentTypes()
 ): Record<string, unknown> | undefined =>
-  type in types ? (z.toJSONSchema(types[type]!.schema, { io: 'output' }) as Record<string, unknown>) : undefined
+  type in types
+    ? (z.toJSONSchema(types[type]!.schema, { io: 'output', unrepresentable: 'any' }) as Record<string, unknown>)
+    : undefined
+
+export const validateCachedScan = (
+  rawScan: unknown,
+  types: AttachmentTypesMap,
+  requestedType?: string
+): FileScan | undefined => {
+  if (!rawScan) return undefined
+  const parsed = fileScan.safeParse(rawScan)
+  if (!parsed.success) return undefined
+  const scan = parsed.data
+  if (requestedType && scan.type !== requestedType) return undefined
+  const hasTypes = Object.keys(types).length > 0
+  if (scan.type !== 'other') {
+    if (hasTypes && !(scan.type in types)) return undefined
+    if (scan.type in types && !types[scan.type]!.schema.safeParse(scan.fields).success) return undefined
+  }
+  return scan
+}
 
 export const parseFields = (
   type: string,
@@ -50,7 +70,7 @@ const TRANSIENT_TOKENS = ['aborted', 'timed out', 'econnreset', 'etimedout', 'so
 const DEFECT_RULES: ReadonlyArray<{
   reason: UnparseableReason
   hint: string
-  match: (status: number | undefined, lower: string) => boolean
+  match: (status: number | undefined, lower: string, allowRawDefect4xx: boolean) => boolean
 }> = [
   {
     reason: 'PASSWORD_PROTECTED',
@@ -79,9 +99,8 @@ const DEFECT_RULES: ReadonlyArray<{
   {
     reason: 'CORRUPTED_FILE',
     hint: 'This file appears corrupted or malformed and could not be parsed. Please export or re-upload a valid PDF or image file.',
-    match: (status, lower) =>
-      status === 400 ||
-      status === 422 ||
+    match: (status, lower, allowRawDefect4xx) =>
+      (allowRawDefect4xx && (status === 400 || status === 422)) ||
       lower.includes('corrupt') ||
       lower.includes('malformed') ||
       lower.includes('invalid pdf') ||
@@ -91,7 +110,7 @@ const DEFECT_RULES: ReadonlyArray<{
   }
 ]
 
-export const classifyPermanentScanDefect = (err: unknown): FileScanError | null => {
+export const classifyPermanentScanDefect = (err: unknown, allowRawDefect4xx = true): FileScanError | null => {
   if (!err) return null
   const bodyStr =
     typeof err === 'object' && 'body' in err && typeof (err as { body?: unknown }).body === 'string'
@@ -110,6 +129,6 @@ export const classifyPermanentScanDefect = (err: unknown): FileScanError | null 
     return null
   }
 
-  const matched = DEFECT_RULES.find((rule) => rule.match(status, lower))
+  const matched = DEFECT_RULES.find((rule) => rule.match(status, lower, allowRawDefect4xx))
   return matched ? buildScanError(matched.reason, matched.hint, msg) : null
 }

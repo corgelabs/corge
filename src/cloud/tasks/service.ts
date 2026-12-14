@@ -1,43 +1,23 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { getRegisteredRouteRuntime, isRouteCallableInCodeMode } from '../../code'
+import { getCallerScopesResolver, getRegisteredRouteRuntime, isRouteCallableInCodeMode } from '../../code'
 import { CORGE_CONFIG, type DbRole } from '../../config'
-import type { EntryId } from '../../db'
+import { isSafeFirestoreDocId, type EntryId } from '../../db'
 import type { Corge as CorgeClient } from '../../index'
 import type { WorkflowRuntimeEntry } from '../../tasks'
-import { isSafePublicUrl, isScopeMatch } from '../../utils'
+import { intersectScopes, isSafePublicUrl, isScopeMatch, resolveTargetRole, withEnvIsDev } from '../../utils'
 import {
-  scheduleCloudTaskInput,
-  type CloudTaskExecuteResult,
-  type CloudTaskExecutionJob,
-  type CloudTaskHandlerDefinition,
-  type CloudTaskRecord,
-  type CloudTasksMap,
-  type CloudTaskStatus,
-  type ScheduleCloudTaskInput,
-  type ScheduleCloudTaskOptions,
-  type ScheduleCloudTaskResult
+  scheduleCloudTaskInput, type CloudTaskExecuteResult, type CloudTaskExecutionJob,
+  type CloudTaskHandlerDefinition, type CloudTaskRecord, type CloudTasksMap, type CloudTaskStatus,
+  type ScheduleCloudTaskInput, type ScheduleCloudTaskOptions, type ScheduleCloudTaskResult
 } from './schema'
 import {
-  assertWebhookTargetOrigin,
-  claimTaskForExecution,
-  clearTestDispatcher,
-  executeHttpTask,
-  getTestCallerActiveChecker,
-  getTestDispatcher,
-  listTasks,
-  patchTask,
-  readTask,
-  setTestCallerActiveChecker,
-  setTestDispatcher,
-  writeTask
+  assertWebhookTargetOrigin, cancelTaskTx, claimNextHopTx, claimTaskForExecution, clearTestDispatcher, deleteTask,
+  executeHttpTask, getTestCallerActiveChecker, getTestDispatcher, listTasks, patchClaimedTask,
+  patchTask, readTask, revertNextHopTx, setTestCallerActiveChecker, setTestDispatcher, startCloudTaskLeaseTimer, writeTask
 } from './store'
 import {
-  computeHopSchedule,
-  deleteScheduledCloudTaskHttp,
-  enqueueScheduledCloudTask,
-  getScheduledQueueName,
-  isTaskDue,
-  sanitizeCloudTaskId
+  computeHopSchedule, deleteScheduledCloudTaskHttp, enqueueScheduledCloudTask,
+  getScheduledQueueName, isTaskDue, sanitizeCloudTaskId
 } from './utils'
 
 const handlerRegistry = new Map<string, CloudTaskHandlerDefinition<any, any>>()
@@ -69,11 +49,7 @@ export class CloudTasksService {
 
   #enqueue = (taskId: string, isDev: boolean, scheduleTimeIso: string, dedupeName?: string) =>
     enqueueScheduledCloudTask({
-      taskId,
-      isDev,
-      scheduleTimeIso,
-      dedupeName,
-      dispatcher: getTestDispatcher(),
+      taskId, isDev, scheduleTimeIso, dedupeName, dispatcher: getTestDispatcher(),
       getAccessToken: () => this.#corge.internals.registry.getGcpAccessToken()
     })
 
@@ -130,9 +106,16 @@ export class CloudTasksService {
     if (!cfg.enabled) return this.#corge.errors.httpError(503, 'Cloud Tasks scheduler is disabled', 'CLOUD_TASKS_DISABLED')
     const input = scheduleCloudTaskInput.parse(rawInput)
     const userId = opts?.userId ?? this.#corge.userId
-    const role = opts?.role ?? this.#corge.role
+    const role = resolveTargetRole(this.#corge.userId, this.#corge.role, opts?.userId, opts?.role, (uid) =>
+      this.#corge.internals.auth.resolveUserRole(uid)
+    )
+    if (role === 'anon' || !userId) {
+      return this.#corge.errors.httpError(401, 'Authentication required to schedule cloud tasks', 'UNAUTHORIZED')
+    }
     const isDev = opts?.isDev ?? Boolean(this.#corge.env.isDev)
-    const chainDepth = opts?.chainDepth ?? 0
+    const activeDepth = this.#corge.internals.context.getState()?.taskChainDepth
+    const inheritedDepth = activeDepth !== undefined ? activeDepth + 1 : 0
+    const chainDepth = Math.max(opts?.chainDepth ?? 0, inheritedDepth)
     if (chainDepth > cfg.maxChainDepth) {
       return this.#corge.errors.httpError(
         429,
@@ -141,32 +124,42 @@ export class CloudTasksService {
       )
     }
 
-    const scopes = await this.#corge.code.resolveScopes(userId, role, opts?.callerScopes)
+    const scopes = await this.#corge.withState({ env: withEnvIsDev(this.#corge.env, isDev), userId, role }).code.resolveScopes(
+      userId,
+      role,
+      opts?.callerScopes
+    )
     const target = this.#validateTargetPermission(input, role, scopes, isDev)
     const hop = this.#computeHop(input, cfg, opts?.nowMs)
-    const dedupeKey = input.dedupeTaskId ? buildScopedDedupeId(userId, input.dedupeTaskId) : undefined
+    const rawDedupe = input.dedupeTaskId ?? input.idempotencyKey
+    const dedupeKey = rawDedupe ? buildScopedDedupeId(userId, rawDedupe) : undefined
     const taskId = dedupeKey ?? `ct_${randomUUID().replace(/-/g, '')}`
     const queue = getScheduledQueueName(isDev)
     const record: CloudTaskRecord = {
       taskId, userId, userRole: role, kind: input.kind, target, status: 'scheduled',
       executeAt: hop.executeAtIso, scheduledFor: hop.scheduledForIso, hopsRemaining: hop.hopsRemaining,
-      chainDepth, queue, ...(dedupeKey ? { dedupeKey } : {}), payload: input as unknown as Record<string, unknown>
+      chainDepth, queue, ...(dedupeKey ? { dedupeKey } : {}),
+      ...(opts?.callerScopes !== undefined ? { callerScopes: [...opts.callerScopes] } : {}),
+      payload: { ...input }
     }
 
     if (!(await writeTask(this.#corge, record, isDev, Boolean(dedupeKey)))) {
       const existing = await readTask(this.#corge, taskId, isDev)
       return {
-        taskId,
-        status: existing?.status ?? 'scheduled',
-        executeAt: existing?.executeAt ?? hop.executeAtIso,
-        scheduledFor: existing?.scheduledFor ?? hop.scheduledForIso,
-        hopsRemaining: existing?.hopsRemaining ?? hop.hopsRemaining,
-        queue,
-        deduplicated: true
+        taskId, status: existing?.status ?? 'scheduled',
+        executeAt: existing?.executeAt ?? hop.executeAtIso, scheduledFor: existing?.scheduledFor ?? hop.scheduledForIso,
+        hopsRemaining: existing?.hopsRemaining ?? hop.hopsRemaining, queue, deduplicated: true
       }
     }
 
-    const enqueued = await this.#enqueue(taskId, isDev, hop.scheduledForIso, dedupeKey)
+    const gcpDedupeName = dedupeKey ? `${dedupeKey}-${randomUUID().slice(0, 8)}` : undefined
+    let enqueued: { cloudTaskName?: string; deduplicated?: boolean }
+    try {
+      enqueued = await this.#enqueue(taskId, isDev, hop.scheduledForIso, gcpDedupeName)
+    } catch (err) {
+      await deleteTask(this.#corge, taskId, isDev)
+      throw err
+    }
     if (enqueued.cloudTaskName) await patchTask(this.#corge, taskId, isDev, { cloudTaskName: enqueued.cloudTaskName })
     return {
       taskId, status: 'scheduled', executeAt: hop.executeAtIso, scheduledFor: hop.scheduledForIso,
@@ -175,25 +168,35 @@ export class CloudTasksService {
   }
 
   #reauthorizeCaller = async (userId: EntryId, storedRole: DbRole, isDev: boolean): Promise<{ active: boolean; role: DbRole }> => {
-    if (userId === CORGE_CONFIG.auth.adminUserId) return { active: true, role: 'admin' }
+    if (userId === CORGE_CONFIG.auth.adminUserId) return { active: true, role: storedRole === 'admin' ? 'admin' : 'user' }
     const checker = getTestCallerActiveChecker()
     if (checker) return { active: await checker(userId, isDev), role: storedRole }
     if (getTestDispatcher()) return { active: true, role: storedRole }
-    try {
-      const user = (await this.#corge.auth.getUser(userId)) as
-        | { deleted?: boolean; disabled?: boolean; customClaims?: Record<string, unknown> }
-        | undefined
-      if (!user || user.deleted || user.disabled) return { active: false, role: 'user' }
-      return { active: true, role: user.customClaims?.role === 'admin' ? 'admin' : 'user' }
-    } catch {
-      return { active: false, role: 'user' }
-    }
+    const scopedAuth = this.#corge.withState({ env: withEnvIsDev(this.#corge.env, isDev), userId: '', role: 'admin' }).auth
+    const user = (await scopedAuth.getUser(userId)) as
+      | { deleted?: boolean; disabled?: boolean; customClaims?: Record<string, unknown> }
+      | undefined
+    if (!user || user.deleted || user.disabled) return { active: false, role: 'user' }
+    return { active: true, role: storedRole === 'admin' && user.customClaims?.role === 'admin' ? 'admin' : 'user' }
   }
 
-  #failTask = async (taskId: string, isDev: boolean, error: string, errorCode?: string, nowMs = Date.now()): Promise<CloudTaskExecuteResult> => {
-    await patchTask(this.#corge, taskId, isDev, {
-      status: 'failed', error, ...(errorCode ? { errorCode } : {}), executedAt: new Date(nowMs).toISOString()
-    })
+  #failTask = async (
+    taskId: string,
+    isDev: boolean,
+    error: string,
+    errorCode?: string,
+    nowMs = Date.now(),
+    leaseId?: string
+  ): Promise<CloudTaskExecuteResult> => {
+    const patch = {
+      status: 'failed' as const,
+      error,
+      ...(errorCode ? { errorCode } : {}),
+      executedAt: new Date(nowMs).toISOString(),
+      leaseUntilMs: 0
+    }
+    if (leaseId) await patchClaimedTask(this.#corge, taskId, isDev, leaseId, patch)
+    else await patchTask(this.#corge, taskId, isDev, patch)
     return { taskId, status: 'failed', error, ...(errorCode ? { errorCode } : {}) }
   }
 
@@ -204,13 +207,31 @@ export class CloudTasksService {
       maxHorizonDays: CORGE_CONFIG.cloud.tasks.maxHorizonDays,
       nowMs
     })
-    const enqueued = await this.#enqueue(record.taskId, isDev, nextHop.scheduledForIso)
-    await patchTask(this.#corge, record.taskId, isDev, {
-      status: 'hopping',
-      scheduledFor: nextHop.scheduledForIso,
-      hopsRemaining: nextHop.hopsRemaining,
-      ...(enqueued.cloudTaskName ? { cloudTaskName: enqueued.cloudTaskName } : {})
-    })
+    const claimed = await claimNextHopTx(
+      this.#corge,
+      record.taskId,
+      isDev,
+      record.scheduledFor,
+      nextHop.scheduledForIso,
+      nextHop.hopsRemaining,
+      nowMs
+    )
+    if (!claimed) return { taskId: record.taskId, status: record.status, skipped: true }
+    const hopDedupeName = `${record.taskId}-hop-${nextHop.hopsRemaining}-${Date.parse(nextHop.scheduledForIso)}`
+    let enqueued: { cloudTaskName?: string; deduplicated?: boolean }
+    try {
+      enqueued = await this.#enqueue(record.taskId, isDev, nextHop.scheduledForIso, hopDedupeName)
+    } catch (err) {
+      await revertNextHopTx(this.#corge, record.taskId, isDev, nextHop.scheduledForIso, {
+        status: record.status,
+        scheduledFor: record.scheduledFor,
+        hopsRemaining: record.hopsRemaining
+      }).catch(() => {})
+      throw err
+    }
+    if (enqueued.cloudTaskName) {
+      await patchTask(this.#corge, record.taskId, isDev, { cloudTaskName: enqueued.cloudTaskName })
+    }
     return { taskId: record.taskId, status: 'hopping', hopped: true, nextScheduledFor: nextHop.scheduledForIso }
   }
 
@@ -223,16 +244,19 @@ export class CloudTasksService {
     const signal = opts?.signal ?? new AbortController().signal
     const initial = await readTask(this.#corge, job.taskId, isDev)
     if (!initial) return { taskId: job.taskId, status: 'failed', skipped: true, error: 'Task not found' }
-    if (initial.status === 'cancelled' || initial.status === 'completed') {
+    if (initial.status === 'cancelled' || initial.status === 'completed' || initial.status === 'failed') {
       return { taskId: job.taskId, status: initial.status, skipped: true }
     }
     if (initial.status === 'running' && typeof initial.leaseUntilMs === 'number' && initial.leaseUntilMs > nowMs) {
-      return { taskId: job.taskId, status: 'running', skipped: true }
+      return this.#corge.errors.httpError(503, `Cloud task lease active on ${job.taskId}`, 'CLOUD_TASK_LEASE_ACTIVE')
     }
     if (!isTaskDue(initial.executeAt, nowMs)) return this.#scheduleNextHop(initial, isDev, nowMs)
 
     const claim = await claimTaskForExecution(this.#corge, job.taskId, isDev, nowMs)
     if (claim.outcome === 'missing') return { taskId: job.taskId, status: 'failed', skipped: true, error: 'Task not found' }
+    if (claim.outcome === 'contended') {
+      return this.#corge.errors.httpError(503, `Cloud task lease active on ${job.taskId}`, 'CLOUD_TASK_LEASE_ACTIVE')
+    }
     if (claim.outcome === 'skip') return { taskId: job.taskId, status: claim.status, skipped: true }
     return this.#runClaimedTask(claim.record, isDev, nowMs, signal)
   }
@@ -243,37 +267,64 @@ export class CloudTasksService {
     nowMs: number,
     signal: AbortSignal
   ): Promise<CloudTaskExecuteResult> => {
-    const auth = await this.#reauthorizeCaller(record.userId, record.userRole, isDev)
-    if (!auth.active) {
-      return this.#failTask(record.taskId, isDev, 'Scheduled task aborted: caller account is disabled or deleted', 'CALLER_REVOKED', nowMs)
+    const leaseId = record.leaseId
+    let auth: { active: boolean; role: DbRole }
+    let freshScopes: readonly string[]
+    try {
+      auth = await this.#reauthorizeCaller(record.userId, record.userRole, isDev)
+      if (!auth.active) {
+        return this.#failTask(record.taskId, isDev, 'Scheduled task aborted: caller account is disabled or deleted', 'CALLER_REVOKED', nowMs, leaseId)
+      }
+      const liveScopes = await this.#corge
+        .withState({ env: withEnvIsDev(this.#corge.env, isDev), userId: record.userId, role: auth.role })
+        .code.resolveScopes(record.userId, auth.role, undefined, signal)
+      freshScopes =
+        record.callerScopes !== undefined
+          ? auth.role === 'admin' || getCallerScopesResolver()
+            ? intersectScopes(record.callerScopes, liveScopes)
+            : record.userRole === 'admin'
+              ? []
+              : record.callerScopes
+          : liveScopes
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      await patchClaimedTask(this.#corge, record.taskId, isDev, leaseId, { status: 'scheduled', leaseUntilMs: 0, error: msg }).catch(() => {})
+      throw err
     }
 
     const liveRecord: CloudTaskRecord = { ...record, userRole: auth.role }
-    const freshScopes = await this.#corge.code.resolveScopes(liveRecord.userId, auth.role, undefined, signal)
-    const parsedInput = scheduleCloudTaskInput.parse(liveRecord.payload)
+    let parsedInput: ScheduleCloudTaskInput
+    try {
+      parsedInput = scheduleCloudTaskInput.parse(liveRecord.payload)
+    } catch (parseErr) {
+      return this.#failTask(liveRecord.taskId, isDev, parseErr instanceof Error ? parseErr.message : String(parseErr), 'INVALID_PAYLOAD', nowMs, leaseId)
+    }
     try {
       this.#validateTargetPermission(parsedInput, auth.role, freshScopes, isDev)
     } catch (permErr) {
-      return this.#failTask(liveRecord.taskId, isDev, permErr instanceof Error ? permErr.message : String(permErr), 'FORBIDDEN', nowMs)
+      return this.#failTask(liveRecord.taskId, isDev, permErr instanceof Error ? permErr.message : String(permErr), 'FORBIDDEN', nowMs, leaseId)
     }
 
+    const stopLeaseTimer = startCloudTaskLeaseTimer(this.#corge, liveRecord.taskId, isDev, leaseId)
     try {
       const result = await this.#corge.internals.context.run(
-        { env: { ...this.#corge.env, isDev }, userId: liveRecord.userId, role: auth.role },
+        { env: withEnvIsDev(this.#corge.env, isDev), userId: liveRecord.userId, role: auth.role, taskChainDepth: liveRecord.chainDepth },
         () => this.#dispatchPayload(parsedInput, liveRecord, freshScopes, isDev, signal)
       )
-      await patchTask(this.#corge, liveRecord.taskId, isDev, {
-        status: 'completed',
-        result: result ?? null,
-        executedAt: new Date().toISOString()
+      await patchClaimedTask(this.#corge, liveRecord.taskId, isDev, leaseId, {
+        status: 'completed', result: result ?? null, executedAt: new Date().toISOString(), leaseUntilMs: 0
       })
       return { taskId: liveRecord.taskId, status: 'completed', result }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       const code = this.#corge.errors.isCorgeHttpException(err) ? err.code : undefined
-      const failed = await this.#failTask(liveRecord.taskId, isDev, msg, code)
-      if (this.#corge.errors.isNonRetryableError(err) || this.#corge.errors.isCorgeHttpException(err)) return failed
+      if (this.#corge.errors.isNonRetryableError(err)) {
+        return this.#failTask(liveRecord.taskId, isDev, msg, code, Date.now(), leaseId)
+      }
+      await patchClaimedTask(this.#corge, liveRecord.taskId, isDev, leaseId, { status: 'scheduled', leaseUntilMs: 0, error: msg }).catch(() => {})
       throw err
+    } finally {
+      stopLeaseTimer()
     }
   }
 
@@ -291,7 +342,16 @@ export class CloudTasksService {
         ...(input.query ?? {}),
         ...(input.input && typeof input.input === 'object' ? (input.input as Record<string, unknown>) : {})
       }
-      return rt.invoke(mergedArgs, record.userId, undefined, record.userRole, { signal, fromTool: true })
+      return rt.invoke(mergedArgs, record.userId, undefined, record.userRole, {
+        signal,
+        callerAuth: {
+          kind: record.userRole === 'admin' ? 'admin' : record.userId ? 'user' : 'anon',
+          userId: record.userId,
+          role: record.userRole,
+          scopes: [...scopes]
+        },
+        fromTool: true
+      })
     }
     if (input.kind === 'handler') {
       const def = handlerRegistry.get(input.handler)!
@@ -303,7 +363,12 @@ export class CloudTasksService {
         scopes,
         isDev,
         chainDepth: record.chainDepth,
-        corge: this.#corge.withState({ env: { ...this.#corge.env, isDev }, userId: record.userId, role: record.userRole }),
+        corge: this.#corge.withState({
+          env: withEnvIsDev(this.#corge.env, isDev),
+          userId: record.userId,
+          role: record.userRole,
+          taskChainDepth: record.chainDepth
+        }),
         signal
       })
     }
@@ -317,6 +382,9 @@ export class CloudTasksService {
   }
 
   status = async (taskId: string, opts?: { isDev?: boolean }): Promise<CloudTaskRecord> => {
+    if (!isSafeFirestoreDocId(taskId)) {
+      return this.#corge.errors.httpError(400, 'Invalid taskId', 'VALIDATION_ERROR')
+    }
     const isDev = opts?.isDev ?? Boolean(this.#corge.env.isDev)
     return this.#assertOwnership(await readTask(this.#corge, taskId, isDev), this.#corge.userId, this.#corge.role)
   }
@@ -326,32 +394,39 @@ export class CloudTasksService {
     kind?: CloudTaskRecord['kind']
     limit?: number
     isDev?: boolean
-  }): Promise<CloudTaskRecord[]> =>
-    listTasks(this.#corge, {
+  }): Promise<CloudTaskRecord[]> => {
+    const isAdmin = this.#corge.role === 'admin' || this.#corge.userId === CORGE_CONFIG.auth.adminUserId
+    if (!isAdmin && !this.#corge.userId) return []
+    return listTasks(this.#corge, {
       userId: this.#corge.userId,
-      isAdmin: this.#corge.role === 'admin' || this.#corge.userId === CORGE_CONFIG.auth.adminUserId,
+      isAdmin,
       isDev: opts?.isDev ?? Boolean(this.#corge.env.isDev),
       ...(opts?.status ? { status: opts.status } : {}),
       ...(opts?.kind ? { kind: opts.kind } : {}),
       limit: Math.min(Math.max(opts?.limit ?? 50, 1), 100)
     })
+  }
 
-  cancel = async (taskId: string, opts?: { isDev?: boolean }): Promise<{ taskId: string; status: 'cancelled' }> => {
-    const isDev = opts?.isDev ?? Boolean(this.#corge.env.isDev)
-    const rec = this.#assertOwnership(await readTask(this.#corge, taskId, isDev), this.#corge.userId, this.#corge.role)
-    if (rec.status === 'completed' || rec.status === 'cancelled') return { taskId, status: 'cancelled' }
-    await patchTask(this.#corge, taskId, isDev, { status: 'cancelled' })
-    if (!getTestDispatcher() && rec.cloudTaskName) {
-      const token = await this.#corge.internals.registry.getGcpAccessToken().catch(() => undefined)
-      if (token) await deleteScheduledCloudTaskHttp(rec.cloudTaskName, token)
+  cancel = async (taskId: string, opts?: { isDev?: boolean }): Promise<{ taskId: string; status: CloudTaskStatus }> => {
+    if (!isSafeFirestoreDocId(taskId)) {
+      return this.#corge.errors.httpError(400, 'Invalid taskId', 'VALIDATION_ERROR')
     }
-    return { taskId, status: 'cancelled' }
+    const isDev = opts?.isDev ?? Boolean(this.#corge.env.isDev)
+    const txRes = await cancelTaskTx(this.#corge, taskId, isDev, this.#corge.userId, this.#corge.role)
+    if (txRes.transitioned && !getTestDispatcher() && txRes.cloudTaskName) {
+      const token = await this.#corge.internals.registry.getGcpAccessToken().catch(() => undefined)
+      if (token) await deleteScheduledCloudTaskHttp(txRes.cloudTaskName, token)
+    }
+    return { taskId, status: txRes.status }
   }
 
   #buildWorkflowEntry = (): WorkflowRuntimeEntry => ({
     mode: 'workflow',
     deadlineSeconds: CORGE_CONFIG.tasks.defaultDeadlineSeconds,
-    runTask: (params) => this.executeTask(params as CloudTaskExecutionJob)
+    runTask: (params) =>
+      this.executeTask(params as CloudTaskExecutionJob, {
+        signal: this.#corge.internals.workflows.getContext().signal
+      })
   })
 
   get internals() {

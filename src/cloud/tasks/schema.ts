@@ -1,6 +1,6 @@
 import { z } from 'zod'
 import type { DbRole, EnvScopedString } from '../../config'
-import type { EntryId } from '../../db'
+import { isSafeFirestoreDocId, type EntryId } from '../../db'
 import type { Corge } from '../../index'
 
 export const MAX_CLOUD_TASK_DELAY_SECONDS = 28 * 24 * 60 * 60
@@ -122,18 +122,20 @@ export const cloudTaskRecordSchema = z.object({
   queue: z.string(),
   cloudTaskName: z.string().optional(),
   dedupeKey: z.string().optional(),
+  callerScopes: z.array(z.string()).optional(),
   payload: z.record(z.string(), z.unknown()),
   result: z.unknown().optional(),
   error: z.string().optional(),
   errorCode: z.string().optional(),
   executedAt: z.string().optional(),
+  leaseId: z.string().optional(),
   leaseUntilMs: z.number().int().nonnegative().optional()
 })
 
 export type CloudTaskRecord = z.infer<typeof cloudTaskRecordSchema>
 
 export const cloudTaskIdParams = z.object({
-  taskId: z.string().trim().min(1).max(128)
+  taskId: z.string().trim().min(1).max(128).refine(isSafeFirestoreDocId, 'Invalid taskId')
 })
 
 export const listCloudTasksQuery = z.object({

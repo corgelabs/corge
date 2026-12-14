@@ -50,6 +50,10 @@
       "types": "./dist/sql.d.ts",
       "default": "./dist/sql.js"
     },
+    "./dpop": {
+      "types": "./dist/dpop.d.ts",
+      "default": "./dist/dpop.js"
+    },
     "./tsconfig.base.json": "./tsconfig.base.json",
     "./spec": "./docs/SPEC.md"
   },
@@ -57,7 +61,8 @@
     "dist",
     "src",
     "infra",
-    "tests",
+    "tests/e2e.test.ts",
+    "tests/e2e",
     "docs/SPEC.md",
     "tsconfig.base.json"
   ],
@@ -65,24 +70,27 @@
     "node": ">=24"
   },
   "scripts": {
-    "build": "rm -rf dist && tsc -p tsconfig.build.json && esbuild src/index.ts --bundle --platform=node --target=node24 --format=esm --packages=external --sourcemap --outfile=dist/index.js && esbuild src/sql.ts --bundle --platform=node --target=node24 --format=esm --packages=external --sourcemap --outfile=dist/sql.js && esbuild bin/corge.ts --bundle --platform=node --target=node24 --format=esm --packages=external --banner:js=\"#!/usr/bin/env node\" --outfile=dist/bin/corge.js && chmod +x dist/bin/corge.js",
+    "build": "rm -rf dist && tsc -p tsconfig.build.json && esbuild src/index.ts --bundle --platform=node --target=node24 --format=esm --packages=external --sourcemap --outfile=dist/index.js && esbuild src/sql.ts --bundle --platform=node --target=node24 --format=esm --packages=external --sourcemap --outfile=dist/sql.js && esbuild src/dpop.ts --bundle --platform=neutral --target=es2022 --format=esm --sourcemap --outfile=dist/dpop.js && esbuild bin/corge.ts --bundle --platform=node --target=node24 --format=esm --packages=external --banner:js=\"#!/usr/bin/env node\" --outfile=dist/bin/corge.js && chmod +x dist/bin/corge.js",
     "check": "tsc --noEmit",
     "test": "node dist/bin/corge.js test",
     "test:providers": "esbuild tests/providers.test.ts --bundle --platform=node --target=node24 --format=esm --packages=external --outfile=.corge/providers.test.js && node --test .corge/providers.test.js && rm -rf .corge",
     "test:v41": "esbuild tests/cloud-webhooks-mcp.test.ts --bundle --platform=node --target=node24 --format=esm --packages=external --outfile=.corge/cloud-webhooks-mcp.test.js && node --test .corge/cloud-webhooks-mcp.test.js && rm -rf .corge",
     "test:code-tasks": "esbuild tests/code-tasks-push.test.ts --bundle --platform=node --target=node24 --format=esm --packages=external --outfile=.corge/code-tasks-push.test.js && node --test .corge/code-tasks-push.test.js && rm -rf .corge",
     "test:security": "esbuild tests/security.test.ts --bundle --platform=node --target=node24 --format=esm --packages=external --outfile=.corge/security.test.js && node --test .corge/security.test.js && rm -rf .corge",
+    "test:hardening": "esbuild tests/hardening.test.ts --bundle --platform=node --target=node24 --format=esm --packages=external --outfile=.corge/hardening.test.js && node --test .corge/hardening.test.js && rm -rf .corge",
+    "test:hardening-v56": "esbuild tests/hardening-v56.test.ts --bundle --platform=node --target=node24 --format=esm --packages=external --outfile=.corge/hardening-v56.test.js && node --test .corge/hardening-v56.test.js && rm -rf .corge",
+    "test:dpop": "esbuild tests/dpop.test.ts --bundle --platform=node --target=node24 --format=esm --packages=external --outfile=.corge/dpop.test.js && node --test .corge/dpop.test.js && rm -rf .corge",
     "test:spec-drift": "esbuild tests/spec-drift.test.ts --bundle --platform=node --target=node24 --format=esm --packages=external --outfile=.corge/spec-drift.test.js && node --test .corge/spec-drift.test.js && rm -rf .corge",
-    "test:offline": "npm run test:providers && npm run test:v41 && npm run test:code-tasks && npm run test:security && npm run test:spec-drift",
-    "prepublishOnly": "npm run check && npm run test:offline && npm run build"
+    "test:offline": "npm run test:providers && npm run test:v41 && npm run test:code-tasks && npm run test:security && npm run test:hardening && npm run test:hardening-v56 && npm run test:dpop && npm run test:spec-drift",
+    "prepublishOnly": "npm run check && npm run build && npm run test:offline"
   },
   "dependencies": {
     "@ai-sdk/anthropic": "^4.0.106",
     "@ai-sdk/google-vertex": "^5.0.121",
     "@ai-sdk/openai": "^4.0.121",
     "@hono/node-server": "^1.19.17",
-    "@jitl/quickjs-wasmfile-release-asyncify": "^0.32.0",
     "@modelcontextprotocol/server": "^2.3.1",
+    "@types/pg": "^8.15.6",
     "ai": "^7.0.150",
     "drizzle-orm": "^0.44.5",
     "esbuild": "^0.25.0",
@@ -90,16 +98,18 @@
     "firebase-functions": "^7.0.0",
     "hono": "^4.13.13",
     "pg": "^8.16.3",
-    "quickjs-emscripten-core": "^0.32.0",
+    "run": "^2.1.14",
     "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
-    "@types/pg": "^8.15.6",
     "typescript": "7.0.2"
   },
   "overrides": {
     "body-parser": "^2.4.0",
+    "run": {
+      "typescript": "$typescript"
+    },
     "uuid": "^11.1.1",
     "zod": "^4.6.7"
   }

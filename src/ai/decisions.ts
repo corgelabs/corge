@@ -17,10 +17,11 @@ import {
   normalizeUsage,
   parseStructuredDecideOutput,
   toGeminiDecisionQuestions,
-  toOpenAiDecisionQuestions
+  toOpenAiDecisionQuestions,
+  withSignalTimeout
 } from './utils'
 
-let geminiDecisionsUnavailableUntil = 0
+const geminiDecisionsUnavailableUntil: [number, number] = [0, 0]
 
 export class AiDecisionsEngine {
   readonly #corge: Corge
@@ -34,7 +35,8 @@ export class AiDecisionsEngine {
   #structuredDecideOnProvider = async (
     provider: AiProvider,
     state: unknown,
-    questions: Record<string, DecisionQuestion>
+    questions: Record<string, DecisionQuestion>,
+    signal?: AbortSignal
   ): Promise<DecideResult> => {
     await this.#corge.internals.resilience.acquireLimit('ai')
     const aiCfg = this.#corge.config.ai
@@ -47,11 +49,12 @@ export class AiDecisionsEngine {
     const { schema, promptBlock } = buildStructuredDecideSpec(questions)
     const stateText = typeof state === 'string' ? state : JSON.stringify(state)
     const res = await generateText({
-      model: this.#providers.languageModel(modelId, provider),
+      model: this.#providers.languageModel(modelId, provider, true),
       system: 'Evaluate every question accurately against the input state and return calibrated probabilities/choices.',
       prompt: `State:\n${stateText.slice(0, 120_000)}\n\nQuestions:\n${promptBlock}`,
+      maxRetries: 0,
       output: Output.object({ schema }),
-      abortSignal: AbortSignal.timeout(15_000)
+      abortSignal: withSignalTimeout(15_000, signal)
     })
     const rawOut = (res.output ?? {}) as Record<string, Record<string, unknown>>
     const answers = parseStructuredDecideOutput(questions, rawOut)
@@ -60,11 +63,16 @@ export class AiDecisionsEngine {
     return { ...envelopeSchema.parse({ model: modelId, answers }), usage }
   }
 
-  #decideViaVertex = async (state: unknown, questions: Record<string, DecisionQuestion>): Promise<DecideResult> => {
+  #decideViaVertex = async (
+    state: unknown,
+    questions: Record<string, DecisionQuestion>,
+    signal?: AbortSignal
+  ): Promise<DecideResult> => {
     const modelId = this.#corge.config.ai.vertex.decisionsModel
     const apiKey = this.#corge.env.GEMINI_API_KEY?.trim()
-    if (!apiKey || Date.now() < geminiDecisionsUnavailableUntil) {
-      return this.#structuredDecideOnProvider('vertex', state, questions)
+    const envSlot = this.#corge.env.isDev ? 1 : 0
+    if (!apiKey || Date.now() < geminiDecisionsUnavailableUntil[envSlot]) {
+      return this.#structuredDecideOnProvider('vertex', state, questions, signal)
     }
 
     return this.#corge.internals.resilience.circuitBreaker(
@@ -88,11 +96,11 @@ export class AiDecisionsEngine {
             input: inputText.slice(0, 500_000),
             questions: wireQuestions
           }),
-          signal: AbortSignal.timeout(12_000)
+          signal: withSignalTimeout(12_000, signal)
         })
         if (res.status === 401 || res.status === 402 || res.status === 403) {
-          geminiDecisionsUnavailableUntil = Date.now() + 5 * 60_000
-          return this.#structuredDecideOnProvider('vertex', state, questions)
+          geminiDecisionsUnavailableUntil[envSlot] = Date.now() + 5 * 60_000
+          return this.#structuredDecideOnProvider('vertex', state, questions, signal)
         }
         if (!res.ok) {
           throw httpStatusError(`Gemini Decisions HTTP ${res.status}: ${(await res.text()).slice(0, 300)}`, res.status)
@@ -111,12 +119,16 @@ export class AiDecisionsEngine {
         await this.#providers.trackUsage(usage, 'decide')
         return { ...parsed.data, usage }
       },
-      () => this.#structuredDecideOnProvider('vertex', state, questions),
+      () => this.#structuredDecideOnProvider('vertex', state, questions, signal),
       { isDev: this.#corge.env.isDev }
     )
   }
 
-  #decideViaOpenAi = async (state: unknown, questions: Record<string, DecisionQuestion>): Promise<DecideResult> => {
+  #decideViaOpenAi = async (
+    state: unknown,
+    questions: Record<string, DecisionQuestion>,
+    signal?: AbortSignal
+  ): Promise<DecideResult> => {
     const oCfg = this.#corge.config.ai.openai
     const modelId = oCfg.decisionsModel
     const apiKey = this.#corge.env.OPENAI_API_KEY?.trim()
@@ -145,7 +157,7 @@ export class AiDecisionsEngine {
             input: [{ role: 'user', content: [{ type: 'input_text', text: inputText }] }],
             questions: wireQuestions
           }),
-          signal: AbortSignal.timeout(12_000)
+          signal: withSignalTimeout(12_000, signal)
         })
         if (!res.ok) {
           throw httpStatusError(`OpenAI Decisions HTTP ${res.status}: ${(await res.text()).slice(0, 300)}`, res.status)
@@ -171,7 +183,11 @@ export class AiDecisionsEngine {
     )
   }
 
-  decide = async (state: unknown, questions: Record<string, DecisionQuestion>): Promise<DecideResult> => {
+  decide = async (
+    state: unknown,
+    questions: Record<string, DecisionQuestion>,
+    signal?: AbortSignal
+  ): Promise<DecideResult> => {
     const aiCfg = this.#corge.config.ai
     if (Object.keys(questions).length === 0) {
       const defaultDecisionModel =
@@ -185,9 +201,9 @@ export class AiDecisionsEngine {
     await this.#corge.internals.payments.enforceAiQuota()
 
     return this.#providers.runWithFailover(undefined, (provider) => {
-      if (provider === 'vertex') return this.#decideViaVertex(state, questions)
-      if (provider === 'openai') return this.#decideViaOpenAi(state, questions)
-      return this.#structuredDecideOnProvider('anthropic', state, questions)
+      if (provider === 'vertex') return this.#decideViaVertex(state, questions, signal)
+      if (provider === 'openai') return this.#decideViaOpenAi(state, questions, signal)
+      return this.#structuredDecideOnProvider('anthropic', state, questions, signal)
     })
   }
 }

@@ -4,6 +4,8 @@ const REGEX_PRECEDERS = new Set([
   '', '(', '[', '{', ',', ';', ':', '=', '!', '?', '&', '|', '^', '~', '+', '-', '*', '%', '<', '>'
 ])
 
+const CONTROL_PAREN_KEYWORDS = new Set(['if', 'while', 'for', 'with'])
+
 const scanQuotedString = (src: string, start: number): number => {
   const quote = src[start]
   let i = start + 1
@@ -161,11 +163,15 @@ const rewriteCorgeImportClause = (clause: string, compact: string): string => {
   return parts.join(' ')
 }
 
+const REGEX_PRECEDER_KEYWORDS = new Set([
+  'return', 'throw', 'case', 'default', 'in', 'of', 'typeof', 'void', 'delete', 'yield', 'await', 'else', 'do', 'new'
+])
+
 const rewriteStaticImport = (rawStmt: string): string => {
   const cleaned = stripCommentsInStmt(rawStmt).trim().replace(/;$/, '').trim()
   const compact = cleaned.replace(/\s+/g, ' ')
   if (/^import\s+type\b/.test(cleaned)) return ''
-  const match = /^import\s+([\s\S]+?)\s+from\s+(['"])([^'"]+)\2$/.exec(cleaned)
+  const match = /^import\s+([\s\S]+?)\s+from\s*([\x27\x22])([^\x27\x22]+)\2$/.exec(cleaned)
   if (!match?.[1] || !match[3] || (match[3] !== '@corgelabs/corge' && match[3] !== 'corge')) {
     throw new Error(`Unsupported import in Code Mode sandbox: "${compact}". Only '@corgelabs/corge' is available.`)
   }
@@ -175,7 +181,7 @@ const rewriteStaticImport = (rawStmt: string): string => {
 const tryRewriteTopLevelKeyword = (
   src: string,
   pos: number
-): { replacement: string; nextPos: number; prevSig: string } | undefined => {
+): { replacement: string; nextPos: number; prevSig: string; prevWord?: string } | undefined => {
   if (src.startsWith('import', pos) && !isIdentChar(src[pos - 1]) && !isIdentChar(src[pos + 6])) {
     const nextCh = src[skipWsAndComments(src, pos + 6)]
     if (nextCh === '(' || nextCh === '.') return undefined
@@ -185,7 +191,7 @@ const tryRewriteTopLevelKeyword = (
   if (src.startsWith('export', pos) && !isIdentChar(src[pos - 1]) && !isIdentChar(src[pos + 6])) {
     const defStart = skipWsAndComments(src, pos + 6)
     if (src.startsWith('default', defStart) && !isIdentChar(src[defStart + 7])) {
-      return { replacement: 'return ', nextPos: skipWsAndComments(src, defStart + 7), prevSig: 'r' }
+      return { replacement: 'return ', nextPos: skipWsAndComments(src, defStart + 7), prevSig: 'r', prevWord: 'return' }
     }
   }
   return undefined
@@ -195,9 +201,11 @@ interface ScanState {
   out: string[]
   braceDepth: { v: number }
   tplStack: number[]
-  parenDepth: number
+  parenStack: boolean[]
   bracketDepth: number
   prevSig: string
+  prevWord: string
+  afterControlParen: boolean
   sawNewline: boolean
   i: number
 }
@@ -208,28 +216,35 @@ const advanceLexicalToken = (src: string, st: ScanState): boolean => {
     const end = scanQuotedString(src, st.i)
     st.out.push(src.slice(st.i, end))
     st.prevSig = ch
+    st.prevWord = ''
     st.sawNewline = false
     st.i = end
     return true
   }
   if (ch === '`') {
     st.out.push('`')
+    const prevTplLen = st.tplStack.length
     st.i = scanTemplateChunk(src, st.i + 1, st.out, st.braceDepth, st.tplStack)
-    st.prevSig = '`'
+    st.prevSig = st.tplStack.length > prevTplLen ? '{' : '`'
+    st.prevWord = ''
     st.sawNewline = false
     return true
   }
   if (ch === '/' && (src[st.i + 1] === '/' || src[st.i + 1] === '*')) {
     const end = scanComment(src, st.i)
-    st.out.push(src.slice(st.i, end))
+    const commentText = src.slice(st.i, end)
+    st.out.push(commentText)
+    if (commentText.includes('\n') || commentText.includes('\r')) st.sawNewline = true
     st.i = end
     return true
   }
-  if (ch === '/' && REGEX_PRECEDERS.has(st.prevSig)) {
+  if (ch === '/' && (REGEX_PRECEDERS.has(st.prevSig) || REGEX_PRECEDER_KEYWORDS.has(st.prevWord) || st.afterControlParen)) {
     const end = scanRegexLiteral(src, st.i)
     if (end !== -1) {
       st.out.push(src.slice(st.i, end))
       st.prevSig = '/'
+      st.prevWord = ''
+      st.afterControlParen = false
       st.sawNewline = false
       st.i = end
       return true
@@ -249,18 +264,55 @@ const advanceLexicalToken = (src: string, st: ScanState): boolean => {
   return false
 }
 
+const makeSyntaxError = (msg: string): Error =>
+  Object.assign(new Error(`Code Mode syntax error: ${msg}`), { code: 'CODE_EXECUTION_ERROR', status: 400 })
+
+const consumeClosingBrace = (rawCode: string, st: ScanState): void => {
+  if (st.braceDepth.v === 0) throw makeSyntaxError('Unexpected "}"')
+  st.out.push('}')
+  st.braceDepth.v -= 1
+  st.i += 1
+  if (st.tplStack.length > 0 && st.tplStack[st.tplStack.length - 1] === st.braceDepth.v) {
+    st.tplStack.pop()
+    const prevTplLen = st.tplStack.length
+    st.i = scanTemplateChunk(rawCode, st.i, st.out, st.braceDepth, st.tplStack)
+    st.prevSig = st.tplStack.length > prevTplLen ? '{' : '`'
+  } else {
+    st.prevSig = '}'
+  }
+  st.prevWord = ''
+  st.afterControlParen = false
+  st.sawNewline = false
+}
+
+const trackDelimiter = (ch: string, st: ScanState): void => {
+  if (ch === '{') st.braceDepth.v += 1
+  else if (ch === '(') st.parenStack.push(CONTROL_PAREN_KEYWORDS.has(st.prevWord))
+  else if (ch === ')') {
+    if (st.parenStack.length === 0) throw makeSyntaxError('Unexpected ")"')
+    st.afterControlParen = st.parenStack.pop() ?? false
+  } else if (ch === '[') st.bracketDepth += 1
+  else if (ch === ']') {
+    if (st.bracketDepth === 0) throw makeSyntaxError('Unexpected "]"')
+    st.bracketDepth -= 1
+  }
+  if (ch !== ')') st.afterControlParen = false
+}
+
 /**
  * Normalizes virtual `@corgelabs/corge` imports and top-level `export default` into an async function body.
- * Tracks strings, template literals, comments, and regex literals; rejects any other static `import` fail-closed.
+ * Tracks strings, template literals, comments, regexes, and balanced delimiters; rejects any other static `import` fail-closed.
  */
 export const prepareSandboxSource = (rawCode: string): string => {
   const st: ScanState = {
     out: [],
     braceDepth: { v: 0 },
     tplStack: [],
-    parenDepth: 0,
+    parenStack: [],
     bracketDepth: 0,
     prevSig: '',
+    prevWord: '',
+    afterControlParen: false,
     sawNewline: false,
     i: 0
   }
@@ -269,28 +321,14 @@ export const prepareSandboxSource = (rawCode: string): string => {
     if (advanceLexicalToken(rawCode, st)) continue
     const ch = rawCode[st.i]!
     if (ch === '}') {
-      st.out.push(ch)
-      st.braceDepth.v = Math.max(0, st.braceDepth.v - 1)
-      st.i += 1
-      if (st.tplStack.length > 0 && st.tplStack[st.tplStack.length - 1] === st.braceDepth.v) {
-        st.tplStack.pop()
-        st.i = scanTemplateChunk(rawCode, st.i, st.out, st.braceDepth, st.tplStack)
-        st.prevSig = '`'
-      } else {
-        st.prevSig = '}'
-      }
-      st.sawNewline = false
+      consumeClosingBrace(rawCode, st)
       continue
     }
-    if (ch === '{') st.braceDepth.v += 1
-    else if (ch === '(') st.parenDepth += 1
-    else if (ch === ')') st.parenDepth = Math.max(0, st.parenDepth - 1)
-    else if (ch === '[') st.bracketDepth += 1
-    else if (ch === ']') st.bracketDepth = Math.max(0, st.bracketDepth - 1)
+    trackDelimiter(ch, st)
 
     const atTop =
       st.braceDepth.v === 0 &&
-      st.parenDepth === 0 &&
+      st.parenStack.length === 0 &&
       st.bracketDepth === 0 &&
       st.prevSig !== '.' &&
       (st.prevSig === '' || st.prevSig === ';' || st.prevSig === '}' || st.sawNewline)
@@ -298,14 +336,30 @@ export const prepareSandboxSource = (rawCode: string): string => {
     if (rewritten) {
       st.out.push(rewritten.replacement)
       st.prevSig = rewritten.prevSig
+      st.prevWord = rewritten.prevWord ?? ''
       st.sawNewline = false
       st.i = rewritten.nextPos
       continue
     }
+    if (isIdentChar(ch)) {
+      let end = st.i + 1
+      while (end < rawCode.length && isIdentChar(rawCode[end])) end += 1
+      const word = rawCode.slice(st.i, end)
+      st.out.push(word)
+      st.prevSig = word[word.length - 1]!
+      st.prevWord = word
+      st.sawNewline = false
+      st.i = end
+      continue
+    }
     st.out.push(ch)
     st.prevSig = ch
+    st.prevWord = ''
     st.sawNewline = false
     st.i += 1
+  }
+  if (st.braceDepth.v !== 0 || st.parenStack.length !== 0 || st.bracketDepth !== 0 || st.tplStack.length !== 0) {
+    throw makeSyntaxError('Unclosed delimiter in Code Mode source')
   }
   return st.out.join('')
 }

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
 import { describe, test } from 'node:test'
 import { corgeCollections } from '../src/db'
 import { corge } from '../src/index'
@@ -128,7 +128,7 @@ describe('Corge v5.0.0 — Offline SPEC & README Drift CI Gate', () => {
 
   test('live CORGE_ROUTE_DEFAULTS count, route IDs, and tool exposure match docs/SPEC.md', () => {
     const routeIds = Object.keys(CORGE_ROUTE_DEFAULTS)
-    assert.equal(routeIds.length, 58, 'Expected 58 built-in routes in CORGE_ROUTE_DEFAULTS')
+    assert.equal(routeIds.length, 65, 'Expected 65 built-in routes in CORGE_ROUTE_DEFAULTS')
     assert.match(specMd, new RegExp(`CORGE_ROUTE_DEFAULTS\` — ${routeIds.length} Endpoints`))
 
     const toolTrue = Object.entries(CORGE_ROUTE_DEFAULTS)
@@ -138,7 +138,7 @@ describe('Corge v5.0.0 — Offline SPEC & README Drift CI Gate', () => {
       .filter(([, cfg]) => cfg.tool === false)
       .map(([id]) => id)
     assert.equal(toolTrue.length, 6)
-    assert.equal(toolFalse.length, 52)
+    assert.equal(toolFalse.length, 59)
 
     const missingRoutes = routeIds.filter((id) => !specMd.includes(`'${id}'`))
     assert.deepEqual(missingRoutes, [], `Built-in routes missing from docs/SPEC.md: ${missingRoutes.join(', ')}`)
@@ -195,10 +195,49 @@ describe('Corge v5.0.0 — Offline SPEC & README Drift CI Gate', () => {
       'auth/users.ts',
       'db/access.ts',
       'BreakerName',
-      'allowUserDb'
+      'allowUserDb',
+      'CODE_DRY_RUN_BLOCKED',
+      'this.#corge.resilience.',
+      'deleteChatMessagesSubcollection',
+      'stateSnapshot',
+      '#findCrossUserByShaSum'
     ]
     const found = forbidden.filter((token) => specMd.includes(token))
     assert.deepEqual(found, [], `Forbidden legacy strings found in docs/SPEC.md: ${found.join(', ')}`)
+    assert.equal(readmeMd.includes('CODE_DRY_RUN_BLOCKED'), false)
+    assert.equal(readmeMd.includes('strict `dryRun'), false)
+  })
+
+  test('dist/**/*.d.ts contains zero undeclared @ai-sdk/provider-utils or unprefixed import("crypto") leaks', () => {
+    const distDir = resolve(ROOT_DIR, 'dist')
+    if (!existsSync(distDir)) {
+      if (process.env.CI) assert.fail('dist/ directory is missing in CI — run npm run build before test:spec-drift')
+      return
+    }
+    const leakedProviderUtils: string[] = []
+    const leakedUnprefixedCrypto: string[] = []
+    const walk = (dir: string) => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full = join(dir, entry.name)
+        if (entry.isDirectory()) walk(full)
+        else if (entry.name.endsWith('.d.ts')) {
+          const content = readFileSync(full, 'utf8')
+          if (content.includes('@ai-sdk/provider-utils')) leakedProviderUtils.push(full)
+          if (content.includes('import("crypto")')) leakedUnprefixedCrypto.push(full)
+        }
+      }
+    }
+    walk(distDir)
+    assert.deepEqual(
+      leakedProviderUtils,
+      [],
+      `Undeclared transitive @ai-sdk/provider-utils leak in .d.ts: ${leakedProviderUtils.join(', ')}`
+    )
+    assert.deepEqual(
+      leakedUnprefixedCrypto,
+      [],
+      `Unprefixed import("crypto") leak in .d.ts: ${leakedUnprefixedCrypto.join(', ')}`
+    )
   })
 
   test('README.md Quickstart and v5.0.0 feature coverage are in sync', () => {
@@ -216,5 +255,160 @@ describe('Corge v5.0.0 — Offline SPEC & README Drift CI Gate', () => {
     for (const required of ['corge.cloud', 'corge.code', 'corge.webhooks', '@corgelabs/corge/sql']) {
       assert.ok(readmeMd.includes(required), `README.md must document ${required}`)
     }
+  })
+
+  test('structural invariants: <= 450 LOC per prod file, <= 75 LOC per prod method, zero as-any/as-never, CORS after env middleware & checkRevoked=true', () => {
+    const maskCode = (src: string): string => {
+      const out = [...src]
+      let i = 0
+      while (i < src.length) {
+        const c = src[i]
+        const n = src[i + 1]
+        if (c === '/' && n === '/') {
+          out[i++] = ' '
+          out[i++] = ' '
+          while (i < src.length && src[i] !== '\n') out[i++] = ' '
+        } else if (c === '/' && n === '*') {
+          out[i++] = ' '
+          out[i++] = ' '
+          while (i < src.length && !(src[i] === '*' && src[i + 1] === '/')) {
+            if (src[i] !== '\n') out[i] = ' '
+            i++
+          }
+          if (i < src.length) {
+            out[i++] = ' '
+            out[i++] = ' '
+          }
+        } else if (c === '"' || c === "'" || c === '`') {
+          const q = c
+          out[i++] = ' '
+          while (i < src.length && src[i] !== q) {
+            if (src[i] === '\\') {
+              out[i++] = ' '
+              if (i < src.length && src[i] !== '\n') out[i] = ' '
+              i++
+              continue
+            }
+            if (src[i] !== '\n') out[i] = ' '
+            i++
+          }
+          if (i < src.length) out[i++] = ' '
+        } else {
+          i++
+        }
+      }
+      return out.join('')
+    }
+
+    const findOversizedMethods = (relPath: string, src: string, maxLoc = 75): string[] => {
+      const lines = maskCode(src).split('\n')
+      const hits: string[] = []
+      let depth = 0
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i]!
+        const trimmed = line.trim()
+        const mTopArrow = depth === 0 && trimmed.match(/^(?:export\s+)?const\s+([A-Za-z_$][A-Za-z0-9_$]*)(?:\s*:\s*[^=]+)?\s*=\s*(?:async\s+)?(?:<|\()/)
+        const mTopFn = depth === 0 && trimmed.match(/^(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<|\()/)
+        const mMemArrow = depth === 1 && trimmed.match(/^(?:readonly\s+|private\s+|public\s+)?(#?[A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s+)?(?:<|\()/)
+        const mMemMethod =
+          depth === 1 &&
+          !/^(?:if|for|while|switch|catch|return|const|let|var|else|case|default)\b/.test(trimmed) &&
+          trimmed.match(/^(?:private\s+|public\s+|async\s+|static\s+|get\s+|set\s+)*(#?[A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>]*>)?\s*\(/)
+        const match = mTopArrow || mTopFn || mMemArrow || mMemMethod
+        if (match) {
+          const name = match[1]!
+          const isArrow = Boolean(mTopArrow || mMemArrow)
+          let pDepth = 0
+          let seenParen = false
+          let seenArrow = !isArrow
+          let bDepth = 0
+          let started = false
+          let aborted = false
+          for (let j = i; j < lines.length && !aborted; j++) {
+            const l = lines[j]!
+            for (let k = j === i ? line.indexOf(name) + name.length : 0; k < l.length; k++) {
+              const ch = l[k]
+              if (!started) {
+                if (!seenParen) {
+                  if (ch === '(') {
+                    pDepth++
+                    seenParen = true
+                  }
+                } else if (pDepth > 0) {
+                  if (ch === '(') pDepth++
+                  else if (ch === ')') pDepth--
+                } else if (!seenArrow) {
+                  if (ch === '=' && l[k + 1] === '>') {
+                    seenArrow = true
+                    k++
+                  }
+                } else {
+                  if (ch === '{') {
+                    started = true
+                    bDepth = 1
+                  } else if (ch !== ' ' && ch !== '\t' && ch !== '\r') {
+                    aborted = true
+                    break
+                  }
+                }
+              } else {
+                if (ch === '{') bDepth++
+                else if (ch === '}') {
+                  bDepth--
+                  if (bDepth === 0) break
+                }
+              }
+            }
+            if (started && bDepth === 0) {
+              const len = j - i + 1
+              if (len > maxLoc) hits.push(`${relPath}:${i + 1}-${j + 1} ${name} (${len} lines)`)
+              break
+            }
+          }
+        }
+        for (const ch of line) {
+          if (ch === '{') depth++
+          else if (ch === '}') depth--
+        }
+      }
+      return hits
+    }
+
+    const prodFiles: string[] = []
+    const walkTs = (dir: string) => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full = join(dir, entry.name)
+        if (entry.isDirectory()) walkTs(full)
+        else if (entry.name.endsWith('.ts')) prodFiles.push(full)
+      }
+    }
+    walkTs(resolve(ROOT_DIR, 'src'))
+    walkTs(resolve(ROOT_DIR, 'bin'))
+
+    const oversized: string[] = []
+    const oversizedMethods: string[] = []
+    const unsafeCasts: string[] = []
+    for (const file of prodFiles) {
+      const rel = file.slice(ROOT_DIR.length + 1)
+      const content = readFileSync(file, 'utf8')
+      const lineCount = content.split('\n').length
+      if (lineCount > 450) oversized.push(`${rel} (${lineCount} lines)`)
+      oversizedMethods.push(...findOversizedMethods(rel, content, 75))
+      if (/\bas\s+(?:any|never)\b|@ts-ignore|@ts-expect-error/.test(content)) {
+        unsafeCasts.push(rel)
+      }
+    }
+    assert.deepEqual(oversized, [], `Prod files exceeding 450 LOC ceiling: ${oversized.join(', ')}`)
+    assert.deepEqual(oversizedMethods, [], `Prod methods exceeding 75 LOC ceiling: ${oversizedMethods.join(', ')}`)
+    assert.deepEqual(unsafeCasts, [], `Prod files with forbidden as any / as never / @ts-ignore: ${unsafeCasts.join(', ')}`)
+
+    const routerSvc = readFileSync(resolve(ROOT_DIR, 'src/router/service.ts'), 'utf8')
+    const envIdx = routerSvc.indexOf('c.env = env')
+    const corsIdx = routerSvc.indexOf('cors({')
+    assert.ok(envIdx > 0 && corsIdx > envIdx, 'cors() must be registered AFTER c.env binding middleware in src/router/service.ts')
+
+    const authSess = readFileSync(resolve(ROOT_DIR, 'src/auth/session.ts'), 'utf8')
+    assert.ok(authSess.includes('verifySessionCookie(token, true)'), 'verifyToken must pass checkRevoked=true to verifySessionCookie')
+    assert.ok(authSess.includes('verifyIdToken(token, true)'), 'verifyToken must pass checkRevoked=true to verifyIdToken')
   })
 })

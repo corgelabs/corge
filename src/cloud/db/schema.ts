@@ -1,3 +1,4 @@
+import type { SQLWrapper } from 'drizzle-orm'
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres'
 import type { Pool, QueryResultRow } from 'pg'
 import type { EnvScopedString } from '../../config'
@@ -95,7 +96,7 @@ export interface CloudDbHandle<TSchema extends Record<string, unknown> = Record<
     fn: (tx: CloudDbTx<TSchema>) => Promise<TResult>,
     opts?: CloudDbTransactionOptions
   ) => Promise<TResult>
-  advisoryLock: (tx: { execute: (query: any) => Promise<any> }, namespace: string, key: string | number) => Promise<void>
+  advisoryLock: (tx: { execute: (query: SQLWrapper) => Promise<unknown> }, namespace: string, key: string | number) => Promise<void>
   query: <TRow extends QueryResultRow = QueryResultRow>(
     text: string,
     params?: readonly unknown[],

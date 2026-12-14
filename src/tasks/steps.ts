@@ -11,14 +11,14 @@ import {
   type WorkflowTargetRef
 } from './schema'
 import {
-  createStaleEpochError, executeCompensateState, isFencedOut, resolveTargetName, runSerializedCompensation,
-  runStepWithRetry, type StepRunnerState
+  abortableSleep, createStaleEpochError, executeCompensateState, isFencedOut, registerStepCommitHook,
+  resolveTargetName, runSerializedCompensation, runStepWithRetry, type StepRunnerState
 } from './utils'
 
 type InvokeChildWorkflowFn = (
   targetName: string,
   input: unknown,
-  options?: { timeout?: Duration; dedupeKey?: string; wait?: boolean }
+  options?: { timeout?: Duration; dedupeKey?: string; wait?: boolean; signal?: AbortSignal }
 ) => Promise<unknown>
 
 export class TaskStepsEngine {
@@ -34,17 +34,21 @@ export class TaskStepsEngine {
     docRef: DocumentReference | undefined, stepId: string, val: unknown, isDev = false, forceOffload = false
   ): Promise<unknown> => maybeOffloadStepValue(this.#corge, docRef, stepId, val, isDev, forceOffload)
 
-  maybeHydrateStepValue = <T>(raw: unknown, isDev = false): Promise<T> =>
-    maybeHydrateStepValue<T>(this.#corge, raw, isDev)
+  maybeHydrateStepValue = <T>(raw: unknown, taskId?: string, isDev = false): Promise<T> =>
+    maybeHydrateStepValue<T>(this.#corge, raw, taskId, isDev)
 
   allWithRollback = async <T extends readonly unknown[]>(
     legs: { [K in keyof T]: RollbackLeg<T[K]> }
   ): Promise<T> => {
-    const settled = await Promise.allSettled(legs.map((l) => l.fn()))
+    const settled = await Promise.allSettled(legs.map((l) => Promise.resolve().then(() => l.fn())))
     const failed = settled.find((s): s is PromiseRejectedResult => s.status === 'rejected')
     if (failed) {
       await Promise.allSettled(
-        settled.map((s, i) => (s.status === 'fulfilled' && legs[i]?.rollback ? legs[i]!.rollback!(s.value) : undefined))
+        settled.map((s, i) =>
+          s.status === 'fulfilled' && legs[i]?.rollback
+            ? Promise.resolve().then(() => legs[i]!.rollback!(s.value))
+            : undefined
+        )
       )
       throw failed.reason
     }
@@ -109,7 +113,8 @@ export class TaskStepsEngine {
   }
 
   #executeSingleStep = async <T>(
-    s: StepRunnerState, flushFn: () => Promise<unknown>, stepId: string, fnOrSpec: StepSpec<T>, options?: StepOptions<T>
+    s: StepRunnerState, flushFn: () => Promise<unknown>, stepId: string, fnOrSpec: StepSpec<T>,
+    options?: StepOptions<T>, signalOverride?: AbortSignal
   ): Promise<T> => {
     this.#assertNotFenced(s)
     const fn = typeof fnOrSpec === 'function' ? fnOrSpec : fnOrSpec.fn
@@ -125,7 +130,7 @@ export class TaskStepsEngine {
     }
 
     if (stepId in s.steps) {
-      const cached = await this.maybeHydrateStepValue<T>(s.steps[stepId], s.isDev)
+      const cached = await this.maybeHydrateStepValue<T>(s.steps[stepId], s.docRef?.id, s.isDev)
       registerRollback(cached)
       return cached
     }
@@ -140,14 +145,16 @@ export class TaskStepsEngine {
     }
     this.#assertNotFenced(s)
 
+    const parentSignal = signalOverride ?? s.wfCtx?.signal
     const val = await (s.mode !== 'rest' || retry !== undefined || timeout !== undefined
       ? runStepWithRetry(
-          fn, retry ?? (s.mode !== 'rest' ? 2 : 0), 1000, stepId, timeout, s.wfCtx?.signal,
+          fn, retry ?? (s.mode !== 'rest' ? 2 : 0), 1000, stepId, timeout, parentSignal,
           this.#corge.errors.parseDuration, this.#corge.errors.isNonRetryableError
         )
-      : fn({ signal: s.wfCtx?.signal ?? new AbortController().signal, attempt: 1, stepId }))
+      : fn({ signal: parentSignal ?? new AbortController().signal, attempt: 1, stepId }))
 
     this.#assertNotFenced(s)
+    registerRollback(val)
     s.steps[stepId] = await this.maybeOffloadStepValue(s.docRef, stepId, val, s.isDev)
     if (s.docRef) {
       try {
@@ -157,8 +164,54 @@ export class TaskStepsEngine {
         throw err
       }
     }
-    registerRollback(val)
     return val
+  }
+
+  #runMapLiveWorkers = async <T, R>(
+    s: StepRunnerState, flushFn: () => Promise<unknown>, stepId: string, items: readonly T[],
+    pendingIndices: readonly number[], results: R[],
+    fn: (item: T, index: number, ctx: StepContext) => Promise<R>, options?: StepMapOptions<T, R>
+  ): Promise<void> => {
+    if (s.wfCtx?.signal) {
+      try { setMaxListeners(Math.max(100, pendingIndices.length + 10), s.wfCtx.signal) } catch {}
+    }
+    const mapAbort = new AbortController()
+    const onParentAbort = () => mapAbort.abort(s.wfCtx?.signal?.reason)
+    if (s.wfCtx?.signal) {
+      if (s.wfCtx.signal.aborted) mapAbort.abort(s.wfCtx.signal.reason)
+      else s.wfCtx.signal.addEventListener('abort', onParentAbort, { once: true })
+    }
+    const concurrency = Math.max(1, options?.concurrency ?? CORGE_CONFIG.tasks.defaultShardsCount)
+    let cursor = 0
+    let firstErr: unknown
+    let hasErr = false
+    const workers = Array.from({ length: Math.min(concurrency, pendingIndices.length) }, async () => {
+      while (!hasErr && cursor < pendingIndices.length) {
+        const idx = pendingIndices[cursor++]!
+        try {
+          results[idx] = await this.#executeSingleStep(
+            s,
+            flushFn,
+            `${stepId}:${idx}`,
+            (ctx) => fn(items[idx]!, idx, ctx),
+            options,
+            mapAbort.signal
+          )
+        } catch (err) {
+          if (!hasErr) {
+            hasErr = true
+            firstErr = err
+            mapAbort.abort(err)
+          }
+        }
+      }
+    })
+    try {
+      await Promise.allSettled(workers)
+    } finally {
+      s.wfCtx?.signal?.removeEventListener('abort', onParentAbort)
+    }
+    if (hasErr) throw firstErr
   }
 
   #mapStep = async <T, R>(
@@ -166,38 +219,61 @@ export class TaskStepsEngine {
     fn: (item: T, index: number, ctx: StepContext) => Promise<R>, options?: StepMapOptions<T, R>
   ): Promise<R[]> => {
     if (items.length === 0) return []
-    if (stepId in s.steps) return this.maybeHydrateStepValue<R[]>(s.steps[stepId], s.isDev)
+    const scKey = `__map_sc:${stepId}`
+    if (stepId in s.steps) {
+      const hydrated = await this.maybeHydrateStepValue<R[]>(s.steps[stepId], s.docRef?.id, s.isDev)
+      const rawSc = await this.maybeHydrateStepValue<unknown>(s.steps[scKey], s.docRef?.id, s.isDev)
+      const scSet = new Set(Array.isArray(rawSc) ? (rawSc as number[]) : [])
+      if (options?.rollback && Array.isArray(hydrated)) {
+        hydrated.forEach((val, idx) => {
+          const itemStepId = `${stepId}:${idx}`
+          if (!scSet.has(idx) && !s.compensatedSteps[itemStepId]) {
+            s.rollbacks.push({ name: itemStepId, run: () => options.rollback!(val) })
+          }
+        })
+      }
+      return hydrated
+    }
 
     const results = new Array<R>(items.length)
     const pendingIndices: number[] = []
-    if (options?.shortCircuit) {
+    const shortCircuited: number[] = []
+    if (options?.shortCircuit && !s.replayOnly) {
       const checks = await Promise.all(items.map((item, idx) => options.shortCircuit!(item, idx)))
       for (let i = 0; i < items.length; i++) {
-        if (checks[i] !== undefined) results[i] = checks[i]!
-        else pendingIndices.push(i)
+        if (checks[i] !== undefined) {
+          results[i] = checks[i]!
+          shortCircuited.push(i)
+        } else pendingIndices.push(i)
       }
     } else {
       for (let i = 0; i < items.length; i++) pendingIndices.push(i)
     }
 
     if (pendingIndices.length > 0) {
-      if (s.wfCtx?.signal) {
-        try {
-          setMaxListeners(Math.max(100, pendingIndices.length + 10), s.wfCtx.signal)
-        } catch {}
-      }
-      const concurrency = Math.max(1, options?.concurrency ?? CORGE_CONFIG.tasks.defaultShardsCount)
-      let cursor = 0
-      const workers = Array.from({ length: Math.min(concurrency, pendingIndices.length) }, async () => {
-        while (cursor < pendingIndices.length) {
-          const idx = pendingIndices[cursor++]!
-          results[idx] = await this.#executeSingleStep(s, flushFn, `${stepId}:${idx}`, (ctx) => fn(items[idx]!, idx, ctx), options)
+      if (s.replayOnly) {
+        let sawIncomplete = false
+        for (const idx of pendingIndices) {
+          const itemStepId = `${stepId}:${idx}`
+          if (itemStepId in s.steps) {
+            results[idx] = await this.#executeSingleStep(s, flushFn, itemStepId, (ctx) => fn(items[idx]!, idx, ctx), options)
+          } else sawIncomplete = true
         }
-      })
-      await Promise.all(workers)
+        if (sawIncomplete) throw new ReplayCompleteSignal()
+      } else {
+        const liveIndices: number[] = []
+        for (const idx of pendingIndices) {
+          const itemStepId = `${stepId}:${idx}`
+          if (itemStepId in s.steps) {
+            results[idx] = await this.#executeSingleStep(s, flushFn, itemStepId, (ctx) => fn(items[idx]!, idx, ctx), options)
+          } else liveIndices.push(idx)
+        }
+        if (liveIndices.length > 0) await this.#runMapLiveWorkers(s, flushFn, stepId, items, liveIndices, results, fn, options)
+      }
     }
 
     for (const idx of pendingIndices) delete s.steps[`${stepId}:${idx}`]
+    if (shortCircuited.length > 0) s.steps[scKey] = shortCircuited
     s.steps[stepId] = await this.maybeOffloadStepValue(s.docRef, stepId, results, s.isDev, items.length > 25)
     if (s.docRef) await this.#persistSteps(s)
     return results
@@ -207,7 +283,7 @@ export class TaskStepsEngine {
     s: StepRunnerState, flushFn: () => Promise<unknown>, stepId: string, signalName: string, options?: { timeout?: Duration }
   ): Promise<T> => {
     this.#assertNotFenced(s)
-    if (stepId in s.steps) return this.maybeHydrateStepValue<T>(s.steps[stepId], s.isDev)
+    if (stepId in s.steps) return this.maybeHydrateStepValue<T>(s.steps[stepId], s.docRef?.id, s.isDev)
     if (s.replayOnly) throw new ReplayCompleteSignal()
     if (signalName in s.signals) {
       const payload = s.signals[signalName] as T
@@ -260,6 +336,7 @@ export class TaskStepsEngine {
       return (await this.#invokeChildWorkflow(workflowName, input, {
         ...(timeout !== undefined ? { timeout } : {}),
         ...(options?.dedupeKey ? { dedupeKey: options.dedupeKey } : {}),
+        ...(s.wfCtx?.signal ? { signal: s.wfCtx.signal } : {}),
         wait
       })) as O
     })
@@ -272,19 +349,18 @@ export class TaskStepsEngine {
     if (s.replayOnly) throw new ReplayCompleteSignal()
     const ms = Math.max(0, this.#corge.errors.parseDuration(duration, 0))
     if (!s.canYield || ms <= 2_000) {
-      if (ms > 0) await new Promise((r) => setTimeout(r, ms))
+      await abortableSleep(ms, s.wfCtx?.signal)
       s.steps[stepId] = true
       if (s.docRef) await this.#persistSteps(s)
       return
     }
-    s.steps[stepId] = true
-    await this.#persistSteps(s)
     await flush()
-    throw new TaskYieldSignal('sleeping', { delaySeconds: Math.ceil(ms / 1000) })
+    throw new TaskYieldSignal('sleeping', { delaySeconds: Math.ceil(ms / 1000), sleepStepId: stepId })
   }
 
   #progressStep = async (s: StepRunnerState, update: TaskProgressUpdate): Promise<void> => {
     this.#assertNotFenced(s)
+    if (s.replayOnly) return
     if (!s.docRef || !s.expiresAt) return
     const ref = s.docRef
     const p = ref.firestore
@@ -306,8 +382,9 @@ export class TaskStepsEngine {
 
   #flushSteps = async (s: StepRunnerState): Promise<PromiseSettledResult<unknown>[]> => {
     this.#assertNotFenced(s)
-    if (s.docRef && s.claimedEpoch !== undefined && s.writes.length === 0) await this.#persistSteps(s)
-    const settled = await Promise.allSettled(s.writes)
+    if (s.docRef && s.claimedEpoch !== undefined && !s.activePersistPromise) await this.#persistSteps(s)
+    const writes = s.writes.splice(0)
+    const settled = await Promise.allSettled(writes)
     for (const item of settled) {
       if (item.status === 'rejected') throw item.reason
     }
@@ -345,7 +422,7 @@ export class TaskStepsEngine {
     const compensate = (): Promise<void> =>
       s.docRef ? runSerializedCompensation(s.docRef.id, () => executeCompensateState(s)) : executeCompensateState(s)
 
-    return Object.assign(step, {
+    const runner: StepRunner = Object.assign(step, {
       map: <T, R>(name: string, items: readonly T[], fn: (item: T, index: number, ctx: StepContext) => Promise<R>, options?: StepMapOptions<T, R>): Promise<R[]> =>
         this.#mapStep(s, flush, nextStepKey(name), items, fn, options),
       invoke: <I = unknown, O = unknown>(name: string, target: string | WorkflowTargetRef<I, O>, input: I, options?: { timeout?: Duration; dedupeKey?: string }): Promise<O> =>
@@ -357,12 +434,15 @@ export class TaskStepsEngine {
         this.#waitForSignalStep(s, flush, nextStepKey(name), signalName, options),
       continueAsNew: async <I = unknown>(newInput: I): Promise<never> => {
         this.#assertNotFenced(s)
+        if (s.replayOnly) throw new ReplayCompleteSignal()
         await flush()
         throw new TaskYieldSignal('continue_as_new', { newInput })
       },
       progress: (update: TaskProgressUpdate) => this.#progressStep(s, update),
       flush,
-      compensate
+      compensate,
+      onCommit: (fn: () => Promise<void>) => registerStepCommitHook(runner, fn)
     })
+    return runner
   }
 }

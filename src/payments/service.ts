@@ -87,9 +87,12 @@ export class PaymentsService {
   ): Promise<PaymentWebhookResult> =>
     verifyAndProcessPaymentWebhook(this.#corge, this.#providers, provider, rawBody, headers)
 
+  #isTargetAdmin = (userId: EntryId): boolean =>
+    userId === this.#corge.config.auth.adminUserId || (userId === this.#corge.userId && this.#corge.role === 'admin')
+
   #enforceAiQuota = async (userId: EntryId = this.#corge.userId, estimatedTokens = 1): Promise<void> => {
     const cfg = this.#corge.config.payments
-    if (!cfg.enabled || !cfg.autoTrackAiTokens || !userId || this.#corge.role === 'admin' || userId === this.#corge.config.auth.adminUserId) return
+    if (!cfg.enabled || !cfg.autoTrackAiTokens || !userId || this.#isTargetAdmin(userId)) return
     await this.checkQuota('ai_tokens', estimatedTokens, userId, true)
   }
 
@@ -99,11 +102,11 @@ export class PaymentsService {
     inputTokens: number
     outputTokens: number
     totalTokens?: number
-    source: 'generate' | 'vision' | 'decide' | 'chat'
+    source: 'generate' | 'vision' | 'decide' | 'chat' | 'embed'
   }): Promise<void> => {
     const cfg = this.#corge.config.payments
     const userId = params.userId ?? this.#corge.userId
-    if (!cfg.enabled || !cfg.autoTrackAiTokens || !userId || this.#corge.role === 'admin' || userId === this.#corge.config.auth.adminUserId) return
+    if (!cfg.enabled || !cfg.autoTrackAiTokens || !userId || this.#isTargetAdmin(userId)) return
     const total = params.totalTokens ?? params.inputTokens + params.outputTokens
     if (total <= 0) return
     await this.recordUsage(

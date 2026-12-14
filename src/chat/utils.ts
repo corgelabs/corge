@@ -1,10 +1,11 @@
+import { setMaxListeners } from 'node:events'
 import { FieldValue, Timestamp, type DocumentReference, type Firestore } from 'firebase-admin/firestore'
 import { createUIMessageStreamResponse, toUIMessageStream, type LanguageModelUsage, type ModelMessage, type streamText } from 'ai'
 import { z } from 'zod'
 import type { ProcessedAttachment } from '../attachments'
 import type { EntryId } from '../db'
 import type { FileRef } from '../files'
-import { assertSafePublicUrl, isSafePublicUrl, normalizeDate } from '../utils'
+import { normalizeDate } from '../utils'
 import type {
   ChatMessagePublic,
   ChatMessageRole,
@@ -27,20 +28,29 @@ export const FORBIDDEN_TOOL_SCHEMA_KEYS = new Set([
   'session'
 ])
 
-export const sanitizeToolInputSchema = (schema: z.ZodType<any>): z.ZodType<any> => {
+export const tryBumpMaxListeners = (signal?: AbortSignal): void => {
+  if (!signal) return
+  try {
+    setMaxListeners(100, signal)
+  } catch {}
+}
+
+export const sanitizeToolInputSchema = (
+  schema: z.ZodType<any>,
+  preserveKeys?: readonly string[]
+): z.ZodType<any> => {
   if (schema instanceof z.ZodObject) {
     const shape = schema.shape as Record<string, z.ZodType<any>>
+    const preserve = preserveKeys?.length ? new Set(preserveKeys) : undefined
     const keysToOmit: Record<string, true> = {}
     let hasForbidden = false
     for (const key of Object.keys(shape)) {
-      if (FORBIDDEN_TOOL_SCHEMA_KEYS.has(key)) {
+      if (FORBIDDEN_TOOL_SCHEMA_KEYS.has(key) && !preserve?.has(key)) {
         keysToOmit[key] = true
         hasForbidden = true
       }
     }
-    if (hasForbidden) {
-      return schema.omit(keysToOmit)
-    }
+    if (hasForbidden) return schema.omit(keysToOmit)
   }
   return schema
 }
@@ -56,39 +66,44 @@ export const formatAttachmentLine = (filename: string, item: ProcessedAttachment
     ? `[attached ${filename} (ref: ${item.ref}) (error: ${item.error})]\n`
     : `[attached ${filename} (ref: ${item.ref}) (type: ${item.scan.type}) (fields: ${JSON.stringify(item.scan.fields ?? {})}) (markdown: ${item.scan.markdown ?? ''})]\n`
 
-export { assertSafePublicUrl, isSafePublicUrl }
+const FILE_REF_URL_RE = /^\/api\/files\/([A-Za-z0-9_-]+_[a-f0-9]{24})$/
 
-export const readTruncatedBody = async (res: Response, maxChars: number): Promise<string> => {
-  const reader = res.body?.getReader()
-  if (!reader) return ''
-  const decoder = new TextDecoder()
-  let text = ''
-  while (text.length < maxChars + 256) {
-    const { done, value } = await reader.read()
-    if (done) break
-    text += decoder.decode(value, { stream: true })
-  }
-  await reader.cancel().catch(() => {})
-  return text.slice(0, maxChars).replace(/\s+\S*$/, '')
+const collectPartMediaStrings = (p: Record<string, unknown>): string[] => {
+  const imgUrl = p.image_url && typeof p.image_url === 'object' ? (p.image_url as { url?: unknown }).url : undefined
+  const fileData = p.file && typeof p.file === 'object' ? (p.file as { file_data?: unknown }).file_data : undefined
+  return [p.url, p.data, p.image, p.file_data, imgUrl, fileData].filter((v): v is string => typeof v === 'string' && v.length > 0)
 }
 
 export const extractPart = (p: Record<string, unknown>): RawAttachmentPart | undefined => {
-  if (!p || typeof p !== 'object' || (p.type !== 'file' && !('url' in p))) return undefined
-  const url = String(p.url ?? '')
-  const dataUrl = url.startsWith('data:') ? url : undefined
-  const ref = url.match(/^\/api\/files\/([A-Za-z0-9_-]+_[a-f0-9]{24})$/)?.[1]
+  if (!p || typeof p !== 'object') return undefined
+  const urls = collectPartMediaStrings(p)
+  const dataUrl = urls.find((u) => /^data:/i.test(u))
+  const ref = urls.map((u) => u.match(FILE_REF_URL_RE)?.[1]).find(Boolean)
   return dataUrl || ref ? { dataUrl, ref, filename: typeof p.filename === 'string' ? p.filename : 'file' } : undefined
 }
 
 export const extractTurnAttachmentParts = (msg: z.infer<typeof streamChatBody>['message']): RawAttachmentPart[] => {
-  const fromParts = (msg.parts ?? [])
-    .map((p) => extractPart(p))
-    .filter((p): p is RawAttachmentPart => Boolean(p))
+  const fromParts = (msg.parts ?? []).map(extractPart).filter((p): p is RawAttachmentPart => Boolean(p))
   const seenRefs = new Set(fromParts.map((p) => p.ref).filter(Boolean))
-  const fromRefs: RawAttachmentPart[] = (msg.attachments ?? [])
-    .filter((ref) => !seenRefs.has(ref))
-    .map((ref) => ({ ref, filename: ref }))
+  const fromRefs: RawAttachmentPart[] = (msg.attachments ?? []).filter((ref) => !seenRefs.has(ref)).map((ref) => ({ ref, filename: ref }))
   return [...fromParts, ...fromRefs]
+}
+
+export const sanitizeUserPartsForStorage = (
+  parts: readonly Record<string, unknown>[] | undefined,
+  rawUserText: string,
+  stagedRefs: readonly FileRef[]
+): unknown[] => {
+  if (!parts?.length) return [{ type: 'text', text: rawUserText }]
+  let stagedIdx = 0
+  return parts.map((p) => {
+    const extracted = extractPart(p)
+    if (!extracted) return p
+    const ref = stagedRefs[stagedIdx++] ?? extracted.ref
+    const { url: _u, data: _d, image: _i, file_data: _f, image_url: _iu, file: _fl, ...rest } = p
+    if (extracted.dataUrl || ref) return ref ? { ...rest, url: `/api/files/${ref}`, ref } : rest
+    return p
+  })
 }
 
 export const mergePriorMessagesWithAttachments = (
@@ -332,18 +347,25 @@ export const buildUIMessageResponse = (
 
   void (async () => {
     const reader = monitorBranch.getReader()
+    const processLine = (line: string): void => {
+      if (!line.startsWith('data: ')) return
+      try {
+        const payload = JSON.parse(line.slice(6)) as { type?: string; delta?: string }
+        if (payload.type === 'text-delta') onDelta(payload.delta ?? '')
+      } catch {}
+    }
+    let lineBuf = ''
     try {
       while (true) {
         const { done, value } = await reader.read()
         if (done) break
-        for (const line of decoder.decode(value, { stream: true }).split('\n')) {
-          if (!line.startsWith('data: ')) continue
-          try {
-            const payload = JSON.parse(line.slice(6)) as { type?: string; delta?: string }
-            if (payload.type === 'text-delta') onDelta(payload.delta ?? '')
-          } catch {}
-        }
+        lineBuf += decoder.decode(value, { stream: true })
+        const lines = lineBuf.split('\n')
+        lineBuf = lines.pop() ?? ''
+        for (const line of lines) processLine(line)
       }
+      lineBuf += decoder.decode()
+      if (lineBuf) processLine(lineBuf)
     } catch {
     } finally {
       reader.releaseLock()
@@ -415,7 +437,6 @@ export const buildCompletedTurnWriteBatch = (
   batch.update(opts.chatDocRef, {
     title: opts.title,
     model: opts.selectedModel,
-    activeGenerationId: null,
     messageCount: FieldValue.increment(2),
     ...(opts.stagedRefs.length > 0 ? { attachmentRefs: FieldValue.arrayUnion(...opts.stagedRefs) } : {}),
     updatedAt: FieldValue.serverTimestamp()

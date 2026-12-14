@@ -4,13 +4,10 @@ import { CORGE_CONFIG, type DbRole } from '../config'
 import type { EntryId } from '../db'
 import type { RouteMode } from '../router'
 import type { Duration } from '../utils'
-import { isClaimCheckPointer } from './claim-check'
 import {
   StaleWorkerEpochError, TaskWaitDetachedSignal, TaskYieldSignal, type StepContext,
-  type StepRetryPolicy, type TaskRecord, type WorkflowContext, type WorkflowTaskPayload
+  type StepRetryPolicy, type StepRunner, type TaskRecord, type WorkflowContext, type WorkflowTaskPayload
 } from './schema'
-
-export { isClaimCheckPointer }
 
 export interface StepRunnerState {
   mode: RouteMode
@@ -104,6 +101,36 @@ export const createStaleEpochError = (
   )
 
 const compensationLocks = new Map<string, Promise<void>>()
+const stepCommitHooks = new WeakMap<StepRunner, Array<() => Promise<void>>>()
+
+export const registerStepCommitHook = (step: StepRunner, fn: () => Promise<void>): void => {
+  const list = stepCommitHooks.get(step)
+  if (list) list.push(fn)
+  else stepCommitHooks.set(step, [fn])
+}
+
+export const drainStepCommitHooks = async (step: StepRunner): Promise<void> => {
+  const hooks = stepCommitHooks.get(step)
+  if (!hooks?.length) return
+  stepCommitHooks.delete(step)
+  await Promise.allSettled(hooks.map((fn) => Promise.resolve().then(fn)))
+}
+
+export const abortableSleep = (ms: number, signal?: AbortSignal): Promise<void> => {
+  if (ms <= 0) return Promise.resolve()
+  if (signal?.aborted) return Promise.reject(signal.reason ?? new Error('Sleep aborted'))
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(signal?.reason ?? new Error('Sleep aborted'))
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
 
 export const runSerializedCompensation = async (taskId: string, fn: () => Promise<void>): Promise<void> => {
   const prev = compensationLocks.get(taskId) ?? Promise.resolve()
@@ -124,24 +151,31 @@ export const executeCompensateState = async (s: StepRunnerState): Promise<void> 
     const remoteComp = snap?.data()?.compensatedSteps as Record<string, boolean> | undefined
     if (remoteComp && typeof remoteComp === 'object') Object.assign(s.compensatedSteps, remoteComp)
   }
+  const errors: unknown[] = []
   for (const item of [...s.rollbacks].reverse()) {
     if (s.compensatedSteps[item.name]) {
       delete s.steps[item.name]
       continue
     }
-    await item.run()
-    s.compensatedSteps[item.name] = true
-    delete s.steps[item.name]
-    if (s.docRef) {
-      const patch: Record<string, unknown> = {
-        compensatedSteps: { ...s.compensatedSteps },
-        steps: { ...s.steps },
-        updatedAt: new Date().toISOString(),
-        ...(s.expiresAt ? { expiresAt: s.expiresAt } : {})
+    try {
+      await item.run()
+      s.compensatedSteps[item.name] = true
+      delete s.steps[item.name]
+      if (s.docRef) {
+        const patch: Record<string, unknown> = {
+          compensatedSteps: { ...s.compensatedSteps },
+          steps: { ...s.steps },
+          updatedAt: new Date().toISOString(),
+          ...(s.expiresAt ? { expiresAt: s.expiresAt } : {})
+        }
+        await s.docRef.set(patch, { mergeFields: Object.keys(patch) })
       }
-      await s.docRef.set(patch, { mergeFields: Object.keys(patch) })
+    } catch (err) {
+      errors.push(err)
     }
   }
+  if (errors.length === 1) throw errors[0]
+  if (errors.length > 1) throw new AggregateError(errors, `${errors.length} compensation steps failed`)
 }
 
 export const runStepWithRetry = async <T>(
@@ -192,7 +226,18 @@ export const runStepWithRetry = async <T>(
       if (attempt < maxAttempts) {
         const rawWait = Math.min(maxIntervalMs, initialMs * Math.pow(backoff, attempt - 1))
         const waitMs = useJitter ? Math.round(rawWait * (0.75 + Math.random() * 0.5)) : Math.round(rawWait)
-        await new Promise((r) => setTimeout(r, waitMs))
+        if (parentSignal?.aborted) throw parentSignal.reason ?? err
+        await new Promise<void>((resolve, reject) => {
+          const t = setTimeout(() => {
+            parentSignal?.removeEventListener('abort', onAbort)
+            resolve()
+          }, waitMs)
+          const onAbort = () => {
+            clearTimeout(t)
+            reject(parentSignal?.reason ?? err)
+          }
+          parentSignal?.addEventListener('abort', onAbort, { once: true })
+        })
       }
     }
   }
@@ -212,21 +257,44 @@ export const claimTaskEpochTx = (
   db: Firestore,
   docRef: DocumentReference,
   payload: WorkflowTaskPayload,
-  attempt: number,
+  expectedEpoch: number | undefined,
   resolveRole: (userId?: EntryId, explicitRole?: DbRole) => DbRole
 ) =>
   db.runTransaction(async (tx) => {
     const data = (await tx.get(docRef)).data()
     if (['completed', 'errored', 'cancelled', 'compensating'].includes(String(data?.status))) return { aborted: true as const }
-    const currentEpoch = typeof data?.epoch === 'number' ? data.epoch : 0
-    if (attempt === 0 && payload.expectedEpoch !== undefined && currentEpoch !== payload.expectedEpoch) {
+    const now = Date.now()
+    if (data?.status === 'sleeping' && typeof data.wakeAtMs === 'number' && now < data.wakeAtMs - 1_000) {
       return { aborted: true as const }
+    }
+    if (data?.status === 'waiting_signal') {
+      const sigName = typeof data.waitingSignal === 'string' ? data.waitingSignal : ''
+      const sigs = (data.signals as Record<string, unknown> | undefined) ?? {}
+      const deadlineMs = typeof data.signalDeadlineMs === 'number' ? data.signalDeadlineMs : 0
+      if (sigName && !(sigName in sigs) && (!deadlineMs || now < deadlineMs - 1_000)) {
+        return { aborted: true as const }
+      }
+    }
+    const currentEpoch = typeof data?.epoch === 'number' ? data.epoch : 0
+    const lastHeartbeatAt = typeof data?.lastHeartbeatAt === 'number' ? data.lastHeartbeatAt : 0
+    const heartbeatStale = !lastHeartbeatAt || now - lastHeartbeatAt > CORGE_CONFIG.tasks.heartbeatStaleMs
+    if (
+      data?.status === 'running' &&
+      !heartbeatStale &&
+      ((expectedEpoch !== undefined && currentEpoch !== expectedEpoch) ||
+        (expectedEpoch === undefined && Boolean(data?.activeRunId)))
+    ) {
+      const maxDelta = Math.max(1, CORGE_CONFIG.tasks.maxAttempts)
+      const leaseContended =
+        Boolean(data?.activeRunId) &&
+        (expectedEpoch === undefined || (currentEpoch >= expectedEpoch && currentEpoch <= expectedEpoch + maxDelta))
+      return { aborted: true as const, ...(leaseContended ? { leaseContended: true as const } : {}) }
     }
     const claimedEpoch = currentEpoch + 1
     const startedAt = Date.now()
     const expiresAt = Timestamp.fromMillis(startedAt + CORGE_CONFIG.tasks.ttlMs)
     const effectiveParams = (data?.params as Record<string, unknown> | undefined) ?? payload.params
-    const userId: EntryId = typeof data?.userId === 'string' ? data.userId : CORGE_CONFIG.auth.adminUserId
+    const userId: EntryId = typeof data?.userId === 'string' ? data.userId : ''
     const userRole = resolveRole(userId, data?.userRole as DbRole | undefined)
     const steps: Record<string, unknown> = { ...((data?.steps as Record<string, unknown> | undefined) ?? {}) }
     const signals: Record<string, unknown> = { ...((data?.signals as Record<string, unknown> | undefined) ?? {}) }
@@ -278,19 +346,71 @@ export const commitTaskCompletionTx = (
     tx.set(docRef, patch, { mergeFields: Object.keys(patch).filter((k) => patch[k] !== undefined) })
   })
 
+export const releaseTaskLeaseTx = (
+  db: Firestore, docRef: DocumentReference, claimedEpoch: number, expiresAt: Timestamp
+): Promise<void> =>
+  db.runTransaction(async (tx) => {
+    const data = (await tx.get(docRef)).data()
+    if (data?.epoch !== claimedEpoch || data?.status !== 'running') return
+    const patch = { activeRunId: null, lastHeartbeatAt: 0, updatedAt: new Date().toISOString(), expiresAt }
+    tx.set(docRef, patch, { mergeFields: Object.keys(patch) })
+  })
+
+export const revertTaskYieldTx = (
+  db: Firestore, docRef: DocumentReference, expectedEpoch: number, expiresAt: Timestamp, sleepStepId?: string
+): Promise<void> =>
+  db.runTransaction(async (tx) => {
+    const data = (await tx.get(docRef)).data()
+    if (data?.epoch !== expectedEpoch) return
+    if (data?.status !== 'sleeping' && data?.status !== 'waiting_signal' && data?.status !== 'running') return
+    const patch: Record<string, unknown> = {
+      status: 'running', activeRunId: null, lastHeartbeatAt: 0, wakeAtMs: null,
+      waitingSignal: null, signalDeadlineMs: null, updatedAt: new Date().toISOString(), expiresAt
+    }
+    if (sleepStepId && data?.steps && typeof data.steps === 'object') {
+      const nextSteps = { ...(data.steps as Record<string, unknown>) }
+      delete nextSteps[sleepStepId]
+      patch.steps = nextSteps
+    }
+    tx.set(docRef, patch, { mergeFields: Object.keys(patch) })
+  })
+
 export const commitTaskYieldTx = async (
   db: Firestore, docRef: DocumentReference, baseMeta: Record<string, unknown>, taskId: string, claimedEpoch: number,
   err: TaskYieldSignal, nextEpoch: number, nextParams: Record<string, unknown>, nextSteps: Record<string, unknown>,
   nextStatus: string, expiresAt: Timestamp
-): Promise<void> =>
+): Promise<{ alreadySignaled: boolean }> =>
   db.runTransaction(async (tx) => {
-    assertFencedState((await tx.get(docRef)).data(), taskId, claimedEpoch, 'running', 'Yield')
+    const data = (await tx.get(docRef)).data()
+    assertFencedState(data, taskId, claimedEpoch, 'running', 'Yield')
+    const sigName = err.reason === 'waiting_signal' ? err.meta.signalName : undefined
+    const existingSignals = (data?.signals as Record<string, unknown> | undefined) ?? {}
+    const alreadySignaled = Boolean(sigName && sigName in existingSignals)
+    const now = Date.now()
+    const committedSteps =
+      err.reason === 'sleeping' && err.meta.sleepStepId
+        ? { ...nextSteps, [err.meta.sleepStepId]: true }
+        : nextSteps
     const patch: Record<string, unknown> = {
-      ...baseMeta, status: nextStatus, epoch: nextEpoch, activeRunId: null, params: nextParams, steps: nextSteps,
-      ...(err.reason === 'waiting_signal' ? { waitingSignal: err.meta.signalName ?? null } : {}),
-      updatedAt: new Date().toISOString(), expiresAt
+      ...baseMeta,
+      status: alreadySignaled ? 'running' : nextStatus,
+      epoch: nextEpoch,
+      activeRunId: null,
+      params: nextParams,
+      steps: committedSteps,
+      ...(err.reason === 'continue_as_new' ? { signals: {}, waitingSignal: null, signalDeadlineMs: null } : {}),
+      ...(err.reason === 'sleeping' ? { wakeAtMs: now + Math.max(1, err.meta.delaySeconds ?? 1) * 1000 } : { wakeAtMs: null }),
+      ...(err.reason === 'waiting_signal'
+        ? {
+            waitingSignal: alreadySignaled ? null : (sigName ?? null),
+            signalDeadlineMs: !alreadySignaled && err.meta.timeoutMs ? now + err.meta.timeoutMs : null
+          }
+        : {}),
+      updatedAt: new Date(now).toISOString(),
+      expiresAt
     }
     tx.set(docRef, patch, { mergeFields: Object.keys(patch).filter((k) => patch[k] !== undefined) })
+    return { alreadySignaled }
   })
 
 export const commitTaskCompensatingTx = async (

@@ -7,7 +7,9 @@ export interface CodeModeConfig {
   enabled: boolean
   memoryLimitBytes: number
   timeoutMs: number
+  cpuTimeoutMs: number
   maxRpcCalls: number
+  maxInFlightRpcCalls: number
   maxCodeBytes: number
   maxResultBytes: number
   maxLogs: number
@@ -31,7 +33,6 @@ export type CodeSearchInput = z.infer<typeof codeSearchInput>
 export const codeExecuteInput = z.object({
   code: z.string().min(1).max(65_536),
   input: z.unknown().optional(),
-  dryRun: z.boolean().optional(),
   timeoutMs: z.coerce.number().int().min(100).max(60_000).optional()
 })
 
@@ -70,7 +71,6 @@ export interface CodeExecuteOptions {
   signal?: AbortSignal
   taskId?: string
   chainDepth?: number
-  dryRun?: boolean
   timeoutMs?: number
 }
 
@@ -91,7 +91,6 @@ export interface CodeSandboxContext {
   scopes: readonly string[]
   isDev: boolean
   input: unknown
-  dryRun: boolean
   chainDepth: number
   taskId?: string
   now: string

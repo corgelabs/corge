@@ -1,12 +1,12 @@
 import type { EntryId, SelectModel } from '../db'
 import type { Corge } from '../index'
+import { resolveEnvScopedKey } from '../utils'
 import {
   buildPaddleItem,
   buildStripeLineItem,
-  currentPeriodKey,
   idempotencyPaymentKey,
+  paymentIdemDocId,
   paymentUsageDocId,
-  resolveEnvScopedValue,
   type PaymentProviderClient
 } from './providers'
 import {
@@ -26,7 +26,15 @@ import {
   type SubscribeResult,
   type SubscriptionRecord
 } from './schema'
-import { resolveAllowedPaymentUrl, resolvePurchaseItem } from './utils'
+import {
+  applyProductGrantsTx,
+  isPlanUpgrade,
+  resolveActivePeriodKey,
+  resolveAllowedPaymentUrl,
+  resolvePurchaseItem
+} from './utils'
+
+const ACTIVE_SUB_STATUSES = new Set(['active', 'trialing', 'past_due', 'on_hold'])
 
 export class PaymentsSubscriptionsEngine {
   readonly #corge: Corge
@@ -49,7 +57,10 @@ export class PaymentsSubscriptionsEngine {
     let providerCustomerId = `cus_dev_${provider}_${userId}`
     if (this.#providers.getCreds(provider).isSyntheticDev) return providerCustomerId
 
-    const authUser = !doc.email || !doc.name ? await this.#corge.auth.getUser(userId).catch(() => undefined) : undefined
+    const authUser =
+      (!doc.email || !doc.name) && this.#corge.config.gcpProject
+        ? await this.#corge.auth.getUser(userId).catch(() => undefined)
+        : undefined
     const resolvedEmail = doc.email ?? authUser?.email ?? undefined
     const resolvedName = doc.name ?? authUser?.name ?? undefined
     const fallbackEmail = resolvedEmail ?? `${userId}@customer.local`
@@ -77,10 +88,18 @@ export class PaymentsSubscriptionsEngine {
       return String(created.id ?? providerCustomerId)
     } catch (err) {
       if ((typeof err === 'object' && err ? (err as { status?: number }).status : undefined) !== 409) throw err
-      const existingList = await this.#providers.paddleCall<Record<string, any>[]>('GET', `/customers?email=${encodeURIComponent(fallbackEmail)}`)
-      const firstId = Array.isArray(existingList) ? existingList[0]?.id : undefined
-      if (!firstId) throw err
-      return String(firstId)
+      const existingList = await this.#providers.paddleCall<Record<string, unknown>[]>(
+        'GET',
+        `/customers?email=${encodeURIComponent(fallbackEmail)}`
+      )
+      const matched = Array.isArray(existingList)
+        ? existingList.find((c) => {
+            const cd = c?.custom_data as Record<string, unknown> | undefined
+            return typeof cd?.userId === 'string' && cd.userId === userId
+          })
+        : undefined
+      if (!matched?.id) throw err
+      return String(matched.id)
     }
   }
 
@@ -90,83 +109,108 @@ export class PaymentsSubscriptionsEngine {
     this.#corge.internals.resilience.singleflight(
       `pay_cust:${provider}:${userId}`,
       async () => {
-        let doc = await this.#corge.db.read('payment_customer', userId, false, { bypassRbac: true })
-        if (!doc) {
-          doc = await this.#corge.db.create(
-            'payment_customer',
-            {
-              id: userId, userId, planId: this.#corge.config.payments.defaultPlanId,
-              subscriptionStatus: 'none', cancelAtPeriodEnd: false, bonusAiTokens: 0, credits: 0, bonusMetrics: {}
-            },
-            { bypassRbac: true }
-          )
+        const db = this.#corge.db.firestore()
+        const custRef = db.collection('payment_customer').doc(userId)
+        const custField =
+          provider === 'stripe' ? 'stripeCustomerId' : provider === 'dodo' ? 'dodoCustomerId' : 'paddleCustomerId'
+        const readOrInitDoc = async (): Promise<SelectModel<'payment_customer'>> => {
+          const existing = await this.#corge.db.read('payment_customer', userId, false, { bypassRbac: true })
+          if (existing) return existing
+          const now = new Date()
+          const defaults = {
+            id: userId, userId, planId: this.#corge.config.payments.defaultPlanId,
+            subscriptionStatus: 'none' as const, cancelAtPeriodEnd: false,
+            bonusAiTokens: 0, credits: 0, bonusMetrics: {}, deleted: false, createdAt: now, updatedAt: now
+          }
+          await this.#corge.internals.resilience.acquireLimit('firestore')
+          await db.runTransaction(async (tx) => {
+            const snap = await tx.get(custRef)
+            if (!snap.exists || snap.data()?.deleted === true) tx.set(custRef, defaults)
+          })
+          return (await this.#corge.db.read('payment_customer', userId, false, { bypassRbac: true })) ?? defaults
         }
-        const existingCusId =
-          provider === 'stripe' ? doc.stripeCustomerId : provider === 'dodo' ? doc.dodoCustomerId : doc.paddleCustomerId
+
+        const doc = await readOrInitDoc()
+        const existingCusId = doc[custField]
         if (existingCusId) return { doc, providerCustomerId: existingCusId }
 
         const providerCustomerId = await this.#createProviderCustomer(userId, provider, doc)
-        const patch =
-          provider === 'stripe'
-            ? { stripeCustomerId: providerCustomerId, activeProvider: provider }
-            : provider === 'dodo'
-              ? { dodoCustomerId: providerCustomerId, activeProvider: provider }
-              : { paddleCustomerId: providerCustomerId, activeProvider: provider }
-        await this.#corge.db.update('payment_customer', userId, patch, { bypassRbac: true })
-        return { doc: { ...doc, ...patch }, providerCustomerId }
+        await this.#corge.internals.resilience.acquireLimit('firestore')
+        const updated = await db.runTransaction(async (tx) => {
+          const snap = await tx.get(custRef)
+          const cur = (snap.exists ? snap.data() : doc) as Record<string, unknown>
+          const keepProvider = Boolean(
+            typeof cur.activeProvider === 'string' &&
+              typeof cur.subscriptionId === 'string' &&
+              !cur.subscriptionId.startsWith('sub_dev_') &&
+              ACTIVE_SUB_STATUSES.has(String(cur.subscriptionStatus ?? ''))
+          )
+          const patch: Record<string, unknown> = {
+            [custField]: providerCustomerId,
+            ...(keepProvider ? {} : { activeProvider: provider }),
+            updatedAt: new Date()
+          }
+          tx.set(custRef, patch, { merge: true })
+          return { ...doc, ...patch } as SelectModel<'payment_customer'>
+        })
+        return { doc: updated, providerCustomerId }
       },
       { scope: 'tenant' }
     )
 
-  applyProductGrants = async (userId: EntryId, productId?: string, grantKey?: string): Promise<void> => {
+  applyProductGrants = async (userId: EntryId, productId?: string, grantKey?: string, quantity = 1): Promise<void> => {
     const prod = productId ? getProductDefinition(productId) : undefined
     if (!prod?.grants) return
     const db = this.#corge.db.firestore()
     const custRef = db.collection('payment_customer').doc(userId)
-    const grantRef = grantKey
-      ? db.collection('_idempotency').doc(`pay_grant_${userId}_${grantKey.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 96)}`)
-      : undefined
+    const grantRef = grantKey ? db.collection('_idempotency').doc(paymentIdemDocId('pay_grant', userId, grantKey)) : undefined
     await this.#corge.internals.resilience.acquireLimit('firestore')
     await db.runTransaction(async (tx) => {
       const [custSnap, grantSnap] = await Promise.all([tx.get(custRef), grantRef ? tx.get(grantRef) : Promise.resolve(undefined)])
       if (grantSnap?.exists) return
-      const data = custSnap.data() ?? {}
-      const bonusMetrics: Record<string, number> = { ...(data.bonusMetrics ?? {}) }
-      for (const [m, delta] of Object.entries(prod.grants?.metrics ?? {})) bonusMetrics[m] = (bonusMetrics[m] ?? 0) + delta
-      const now = new Date()
-      if (grantRef) tx.set(grantRef, { key: grantRef.id, userId, productId, createdAt: now, expiresAt: new Date(now.getTime() + 86_400_000) })
-      tx.set(
-        custRef,
-        {
-          id: userId, userId,
-          planId: data.planId ?? this.#corge.config.payments.defaultPlanId,
-          subscriptionStatus: data.subscriptionStatus ?? 'none',
-          cancelAtPeriodEnd: Boolean(data.cancelAtPeriodEnd),
-          bonusAiTokens: Number(data.bonusAiTokens ?? 0) + (prod.grants?.aiTokens ?? 0),
-          credits: Number(data.credits ?? 0) + (prod.grants?.credits ?? 0),
-          bonusMetrics, deleted: false, createdAt: data.createdAt ?? now, updatedAt: now
-        },
-        { merge: true }
-      )
+      applyProductGrantsTx({
+        tx, custRef, custData: custSnap.data() ?? {}, grantRef, userId, productId: prod.id,
+        grants: prod.grants!, quantity, defaultPlanId: this.#corge.config.payments.defaultPlanId, now: new Date()
+      })
     })
   }
 
   #createProviderSubscription = async (
     provider: PaymentProvider, userId: EntryId, providerCustomerId: string,
+    existingDoc: SelectModel<'payment_customer'>,
     plan: PlanDefinition & { id: string; quota: PlanQuotaSpec },
     item: ResolvedPurchaseItem, returnUrl: string, idemKey?: string
   ): Promise<SubscribeResult> => {
+    const keepExistingActive = existingDoc.subscriptionStatus === 'active' || existingDoc.subscriptionStatus === 'trialing'
     if (provider === 'paddle') {
       const { txnId, url, subscriptionId: pSubId } = await this.#providers.createPaddleCheckoutTransaction(providerCustomerId, item, returnUrl, idemKey)
-      const subscriptionId = pSubId ?? txnId
-      await this.#corge.db.update('payment_customer', userId, { subscriptionId, subscriptionStatus: 'none', activeProvider: 'paddle' }, { bypassRbac: true })
-      return { subscriptionId, planId: plan.id, status: 'requires_action', provider: 'paddle', checkoutUrl: url }
+      if (!keepExistingActive && pSubId) {
+        await this.#corge.db.update('payment_customer', userId, { subscriptionId: pSubId, subscriptionStatus: 'none', activeProvider: 'paddle' }, { bypassRbac: true })
+      }
+      return { subscriptionId: pSubId ?? txnId, planId: plan.id, status: 'requires_action', provider: 'paddle', checkoutUrl: url }
+    }
+    if (provider === 'stripe' && !item.stripePriceId) {
+      const session = await this.#providers.stripeCall(
+        'POST', '/checkout/sessions',
+        {
+          mode: 'subscription', customer: providerCustomerId, success_url: returnUrl, cancel_url: returnUrl,
+          line_items: [buildStripeLineItem(item)], metadata: item.metadata, subscription_data: { metadata: item.metadata }
+        },
+        idemKey
+      )
+      return {
+        subscriptionId: String(session.id ?? `cs_${Date.now()}`), planId: plan.id, status: 'requires_action',
+        provider: 'stripe', ...(session.url ? { checkoutUrl: String(session.url) } : {})
+      }
     }
     const res =
       provider === 'stripe'
         ? await this.#providers.stripeCall(
             'POST', '/subscriptions',
-            { customer: providerCustomerId, items: [{ ...(item.stripePriceId ? { price: item.stripePriceId } : buildStripeLineItem(item)) }], payment_behavior: 'default_incomplete', metadata: item.metadata },
+            {
+              customer: providerCustomerId, items: [{ price: item.stripePriceId }],
+              payment_behavior: 'default_incomplete', expand: ['latest_invoice.payment_intent'], metadata: item.metadata
+            },
             idemKey
           )
         : await this.#providers.dodoCall(
@@ -176,13 +220,22 @@ export class PaymentsSubscriptionsEngine {
           )
     const subscriptionId = String(res.subscription_id ?? res.id ?? `sub_${Date.now()}`)
     const status = res.status === 'active' ? 'active' : res.status === 'trialing' ? 'trialing' : 'requires_action'
-    const checkoutUrl = res.payment_link ?? res.checkout_url
-    await this.#corge.db.update(
-      'payment_customer', userId,
-      { ...(status === 'requires_action' ? {} : { planId: plan.id }), subscriptionId, subscriptionStatus: status === 'requires_action' ? 'none' : status, activeProvider: provider },
-      { bypassRbac: true }
-    )
-    return { subscriptionId, planId: plan.id, status, provider, ...(checkoutUrl ? { checkoutUrl: String(checkoutUrl) } : {}) }
+    const latestInv = res.latest_invoice && typeof res.latest_invoice === 'object' ? (res.latest_invoice as Record<string, unknown>) : undefined
+    const latestPi = latestInv?.payment_intent && typeof latestInv.payment_intent === 'object' ? (latestInv.payment_intent as Record<string, unknown>) : undefined
+    const checkoutUrl = res.payment_link ?? res.checkout_url ?? latestInv?.hosted_invoice_url
+    const clientSecret = typeof latestPi?.client_secret === 'string' ? latestPi.client_secret : undefined
+    if (status !== 'requires_action' || !keepExistingActive) {
+      await this.#corge.db.update(
+        'payment_customer', userId,
+        { ...(status === 'requires_action' ? {} : { planId: plan.id }), subscriptionId, subscriptionStatus: status === 'requires_action' ? 'none' : status, activeProvider: provider },
+        { bypassRbac: true }
+      )
+    }
+    return {
+      subscriptionId, planId: plan.id, status, provider,
+      ...(checkoutUrl ? { checkoutUrl: String(checkoutUrl) } : {}),
+      ...(clientSecret ? { clientSecret } : {})
+    }
   }
 
   subscribe = async (rawInput: SubscribeInput, opts?: PaymentCallOptions): Promise<SubscribeResult> => {
@@ -192,56 +245,99 @@ export class PaymentsSubscriptionsEngine {
     if (!plan) return this.#corge.errors.httpError(400, `Unknown plan alias: ${parsed.plan}`, 'INVALID_PLAN')
 
     const returnUrl = resolveAllowedPaymentUrl(this.#corge, parsed.returnUrl, this.#corge.config.payments.urls.returnUrl, 'https://localhost/billing')
-    const idemKey = idempotencyPaymentKey('sub', parsed.idempotencyKey)
+    const idemKey = idempotencyPaymentKey('sub', parsed.idempotencyKey, userId)
 
-    return this.#providers.runWithFailover(opts?.provider, async (provider) => {
-      const { providerCustomerId } = await this.ensureCustomer(userId, provider)
-      if (plan.interval === 'free' || plan.amount === 0 || this.#providers.getCreds(provider).isSyntheticDev) {
-        const subscriptionId = `sub_dev_${plan.id}_${userId}`
-        await this.#corge.db.update(
-          'payment_customer', userId,
-          { planId: plan.id, subscriptionId, subscriptionStatus: 'active', activeProvider: provider, cancelAtPeriodEnd: false },
-          { bypassRbac: true }
+    return this.#providers.runWithFailover(
+      opts?.provider,
+      async (provider) => {
+        const { doc: existingDoc, providerCustomerId } = await this.ensureCustomer(userId, provider)
+        const existingPlan = existingDoc.planId ? getPlanDefinition(existingDoc.planId) : undefined
+        const hasActivePaidSub = Boolean(
+          existingDoc.subscriptionId &&
+            !existingDoc.subscriptionId.startsWith('sub_dev_') &&
+            ACTIVE_SUB_STATUSES.has(existingDoc.subscriptionStatus) &&
+            (!existingPlan || (existingPlan.interval !== 'free' && existingPlan.amount > 0))
         )
-        return { subscriptionId, planId: plan.id, status: 'active', provider }
-      }
-      const item = this.#resolveItem({ plan: plan.id, metadata: parsed.metadata }, userId)
-      return this.#createProviderSubscription(provider, userId, providerCustomerId, plan, item, returnUrl, idemKey)
-    })
+        if (hasActivePaidSub) {
+          return this.#corge.errors.httpError(
+            409,
+            'Customer already has an active paid subscription; use changeSubscriptionTier or cancelSubscription',
+            'ALREADY_SUBSCRIBED'
+          )
+        }
+        if (plan.interval === 'free' || plan.amount === 0 || this.#providers.getCreds(provider).isSyntheticDev) {
+          const subscriptionId = `sub_dev_${plan.id}_${userId}`
+          await this.#corge.db.update(
+            'payment_customer', userId,
+            { planId: plan.id, subscriptionId, subscriptionStatus: 'active', activeProvider: provider, cancelAtPeriodEnd: false },
+            { bypassRbac: true }
+          )
+          return { subscriptionId, planId: plan.id, status: 'active', provider }
+        }
+        const item = this.#resolveItem({ plan: plan.id, metadata: parsed.metadata }, userId)
+        return this.#createProviderSubscription(provider, userId, providerCustomerId, existingDoc, plan, item, returnUrl, idemKey)
+      },
+      { allowAmbiguousTimeout: false }
+    )
   }
 
   #updateProviderSubscriptionTier = async (
     provider: PaymentProvider, subscriptionId: string, userId: EntryId,
     plan: PlanDefinition & { id: string; quota: PlanQuotaSpec },
-    proration: 'prorated_immediately' | 'next_cycle' | 'none', idemKey?: string
+    proration: 'prorated_immediately' | 'none', idemKey?: string
   ): Promise<void> => {
     const isDev = Boolean(this.#corge.env.isDev)
     if (provider === 'stripe') {
-      const sub = await this.#providers.stripeCall('GET', `/subscriptions/${subscriptionId}`)
+      const sub = await this.#providers.stripeCall<{ items?: { data?: Array<{ id?: string }> } }>('GET', `/subscriptions/${subscriptionId}`)
       const itemId = sub.items?.data?.[0]?.id
-      const priceId = resolveEnvScopedValue(plan.providers?.stripe?.priceId, isDev) ?? plan.id
-      const prorationBehavior = proration === 'prorated_immediately' ? 'always_invoice' : proration === 'next_cycle' ? 'create_prorations' : 'none'
+      const priceId = resolveEnvScopedKey(plan.providers?.stripe?.priceId, isDev) ?? plan.id
+      const prorationBehavior = proration === 'prorated_immediately' ? 'always_invoice' : 'none'
       await this.#providers.stripeCall(
-        'POST', `/subscriptions/${subscriptionId}`,
-        { items: [{ ...(itemId ? { id: itemId } : {}), price: priceId }], proration_behavior: prorationBehavior, metadata: { userId, planId: plan.id } },
+        'POST',
+        `/subscriptions/${subscriptionId}`,
+        {
+          items: [{ ...(itemId ? { id: itemId } : {}), price: priceId }],
+          proration_behavior: prorationBehavior,
+          cancel_at_period_end: false,
+          ...(proration === 'prorated_immediately' ? { payment_behavior: 'error_if_incomplete' } : {}),
+          metadata: { userId, planId: plan.id }
+        },
         idemKey
       )
       return
     }
     if (provider === 'dodo') {
-      const productId = resolveEnvScopedValue(plan.providers?.dodo?.productId, isDev) ?? plan.id
+      const productId = resolveEnvScopedKey(plan.providers?.dodo?.productId, isDev) ?? plan.id
+      const dodoProration = proration === 'none' ? 'do_not_bill' : 'prorated_immediately'
       await this.#providers.dodoCall(
         'POST', `/subscriptions/${subscriptionId}/change-plan`,
-        { product_id: productId, proration_billing_mode: proration, quantity: 1 },
+        {
+          product_id: productId,
+          proration_billing_mode: dodoProration,
+          quantity: 1,
+          ...(proration === 'prorated_immediately' ? { on_payment_failure: 'prevent_change' } : {}),
+          metadata: { userId, planId: plan.id }
+        },
         idemKey
+      )
+      await this.#providers.dodoCall(
+        'PATCH', `/subscriptions/${subscriptionId}`,
+        { cancel_at_next_billing_date: false, metadata: { userId, planId: plan.id } },
+        idemKey ? `${idemKey}:meta` : undefined
       )
       return
     }
     const item = this.#resolveItem({ plan: plan.id }, userId)
-    const prorationMode = proration === 'prorated_immediately' ? 'prorated_immediately' : proration === 'next_cycle' ? 'prorated_next_billing_period' : 'do_not_bill'
+    const prorationMode = proration === 'prorated_immediately' ? 'prorated_immediately' : 'do_not_bill'
     await this.#providers.paddleCall(
       'PATCH', `/subscriptions/${subscriptionId}`,
-      { items: [buildPaddleItem(item, this.#corge.config.payments.paddle.taxCategory)], proration_billing_mode: prorationMode, custom_data: { userId, planId: plan.id } },
+      {
+        items: [buildPaddleItem(item, this.#corge.config.payments.paddle.taxCategory)],
+        proration_billing_mode: prorationMode,
+        scheduled_change: null,
+        ...(proration === 'prorated_immediately' ? { on_payment_failure: 'prevent_change' } : {}),
+        custom_data: { userId, planId: plan.id }
+      },
       idemKey
     )
   }
@@ -258,22 +354,48 @@ export class PaymentsSubscriptionsEngine {
     const isSyntheticDev = this.#providers.getCreds(provider).isSyntheticDev
     const isFreePlan = plan.interval === 'free' || plan.amount === 0
     const isActiveSub = cust.subscriptionStatus === 'active' || cust.subscriptionStatus === 'trialing'
+    if (!isSyntheticDev && cust.subscriptionId.startsWith('sub_dev_') && !isFreePlan) {
+      return this.#corge.errors.httpError(400, 'Cannot upgrade a free or synthetic subscription via changeSubscriptionTier; use subscribe()', 'NO_ACTIVE_SUBSCRIPTION')
+    }
     if (!isActiveSub && !isFreePlan && !isSyntheticDev) {
       return this.#corge.errors.httpError(400, `Cannot change tier while subscription status is "${cust.subscriptionStatus}"`, 'NO_ACTIVE_SUBSCRIPTION')
     }
 
-    const idemKey = idempotencyPaymentKey('tier', parsed.idempotencyKey)
-    if (!isSyntheticDev) {
-      await this.#updateProviderSubscriptionTier(provider, cust.subscriptionId, userId, plan, parsed.proration, idemKey)
+    const isAdmin = this.#corge.role === 'admin' || this.#corge.userId === this.#corge.config.auth.adminUserId
+    const currentPlan = cust.planId ? getPlanDefinition(cust.planId) : undefined
+    const isUpgrade = isPlanUpgrade(plan, currentPlan, this.#corge.config.payments.defaultCurrency)
+    if (!isAdmin && (parsed.proration === 'none' || (parsed.proration === 'next_cycle' && isUpgrade))) {
+      return this.#corge.errors.httpError(403, 'Admin privileges required to skip immediate proration on plan changes', 'FORBIDDEN')
+    }
+    const effectiveProration = !isAdmin && isUpgrade ? 'prorated_immediately' : parsed.proration
+    const isSyntheticSub = isSyntheticDev || cust.subscriptionId.startsWith('sub_dev_')
+    if (!isSyntheticSub && isFreePlan) {
+      return this.cancelSubscription(
+        { immediately: effectiveProration !== 'next_cycle', ...(parsed.idempotencyKey ? { idempotencyKey: parsed.idempotencyKey } : {}) },
+        opts
+      )
+    }
+    if (effectiveProration === 'next_cycle') {
+      return this.#corge.errors.httpError(
+        400,
+        'Deferred next_cycle tier changes are not supported for paid plans; use prorated_immediately, none, or downgrade to free',
+        'UNSUPPORTED_PRORATION'
+      )
     }
 
-    await this.#corge.db.update('payment_customer', userId, { planId: plan.id, subscriptionStatus: 'active', cancelAtPeriodEnd: false }, { bypassRbac: true })
-    const usageId = paymentUsageDocId(userId, currentPeriodKey(cust.currentPeriodStart))
+    const idemKey = idempotencyPaymentKey('tier', parsed.idempotencyKey, userId)
+    if (!isSyntheticSub) {
+      await this.#updateProviderSubscriptionTier(provider, cust.subscriptionId, userId, plan, effectiveProration, idemKey)
+    }
+
+    const nextStatus = cust.subscriptionStatus === 'trialing' ? 'trialing' : 'active'
+    await this.#corge.db.update('payment_customer', userId, { planId: plan.id, subscriptionStatus: nextStatus, cancelAtPeriodEnd: false }, { bypassRbac: true })
+    const usageId = paymentUsageDocId(userId, resolveActivePeriodKey(cust))
     const usageDoc = await this.#corge.db.read('payment_usage', usageId, false, { bypassRbac: true })
     if (usageDoc) await this.#corge.db.update('payment_usage', usageId, { planId: plan.id }, { bypassRbac: true })
 
     return {
-      subscriptionId: cust.subscriptionId, planId: plan.id, status: 'active', provider, cancelAtPeriodEnd: false,
+      subscriptionId: cust.subscriptionId, planId: plan.id, status: nextStatus, provider, cancelAtPeriodEnd: false,
       ...(cust.currentPeriodStart ? { currentPeriodStart: cust.currentPeriodStart } : {}),
       ...(cust.currentPeriodEnd ? { currentPeriodEnd: cust.currentPeriodEnd } : {})
     }
@@ -285,9 +407,9 @@ export class PaymentsSubscriptionsEngine {
     const cust = await this.#corge.db.read('payment_customer', userId, false, { bypassRbac: true })
     if (!cust?.subscriptionId) return this.#corge.errors.httpError(400, 'No active subscription to cancel', 'NO_ACTIVE_SUBSCRIPTION')
     const provider = this.#providers.resolveProvider(opts?.provider ?? cust.activeProvider)
-    const idemKey = idempotencyPaymentKey('can', parsed.idempotencyKey)
+    const idemKey = idempotencyPaymentKey('can', parsed.idempotencyKey, userId)
 
-    if (!this.#providers.getCreds(provider).isSyntheticDev) {
+    if (!this.#providers.getCreds(provider).isSyntheticDev && !cust.subscriptionId.startsWith('sub_dev_')) {
       if (provider === 'stripe') {
         await (parsed.immediately
           ? this.#providers.stripeCall('DELETE', `/subscriptions/${cust.subscriptionId}`, undefined, idemKey)
@@ -305,17 +427,20 @@ export class PaymentsSubscriptionsEngine {
       }
     }
 
-    const newStatus = parsed.immediately ? 'cancelled' : cust.subscriptionStatus === 'none' ? 'active' : cust.subscriptionStatus
+    const newStatus = parsed.immediately ? 'cancelled' : cust.subscriptionStatus
     const newPlanId = parsed.immediately ? this.#corge.config.payments.defaultPlanId : cust.planId
     await this.#corge.db.update(
       'payment_customer', userId,
-      { planId: newPlanId, subscriptionStatus: newStatus, cancelAtPeriodEnd: !parsed.immediately },
+      {
+        planId: newPlanId, subscriptionStatus: newStatus, cancelAtPeriodEnd: !parsed.immediately,
+        ...(parsed.immediately ? { currentPeriodStart: null, currentPeriodEnd: null } : {})
+      },
       { bypassRbac: true }
     )
     return {
       subscriptionId: cust.subscriptionId, planId: newPlanId, status: newStatus, provider, cancelAtPeriodEnd: !parsed.immediately,
-      ...(cust.currentPeriodStart ? { currentPeriodStart: cust.currentPeriodStart } : {}),
-      ...(cust.currentPeriodEnd ? { currentPeriodEnd: cust.currentPeriodEnd } : {})
+      ...(!parsed.immediately && cust.currentPeriodStart ? { currentPeriodStart: cust.currentPeriodStart } : {}),
+      ...(!parsed.immediately && cust.currentPeriodEnd ? { currentPeriodEnd: cust.currentPeriodEnd } : {})
     }
   }
 }

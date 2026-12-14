@@ -9,7 +9,7 @@ export const registerRoutesMcpSuite = (): void => {
 
       for (const route of state.discoveredDomainRoutes) {
         const localCfg = CUSTOM_ROUTES[route.id]
-        assert.ok(localCfg, `Discovered route ${route.id} should exist in @config/routes`)
+        assert.ok(localCfg, `Discovered route ${route.id} should exist in registered custom routes`)
         assert.ok(route.path.startsWith('/api/'))
 
         if (localCfg.auth !== 'public' && localCfg.auth !== 'none' && localCfg.auth !== false) {

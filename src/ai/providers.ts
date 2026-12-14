@@ -4,7 +4,7 @@ import { createVertexAnthropic } from '@ai-sdk/google-vertex/anthropic'
 import { createOpenAI } from '@ai-sdk/openai'
 import { embed } from 'ai'
 import type { Corge } from '../index'
-import { isTransientProviderError } from '../utils'
+import { isTransientProviderError, runProviderFailover } from '../utils'
 import type {
   AiProvider,
   AiUsageSource,
@@ -12,7 +12,7 @@ import type {
   CorgeLanguageModel,
   JinaEmbeddingsWireResponse
 } from './schema'
-import { httpStatusError, isAiFailoverEligible, resolveModelForProvider } from './utils'
+import { estimatePromptTokens, httpStatusError, isAiFailoverEligible, normalizeUsage, resolveModelForProvider, withSignalTimeout } from './utils'
 
 let cachedVertexKey = ''
 let cachedVertexAnthropic: ReturnType<typeof createVertexAnthropic> | undefined
@@ -88,23 +88,15 @@ export class AiProvidersEngine {
     return ready.length > 0 ? ready : [aiCfg.provider]
   }
 
-  runWithFailover = async <T>(
+  runWithFailover = <T>(
     override: AiProvider | undefined,
     fn: (provider: AiProvider) => Promise<T>
-  ): Promise<T> => {
-    const chain = this.#resolveProviderChain(override)
-    let lastErr: unknown
-    for (let i = 0; i < chain.length; i++) {
-      const provider = chain[i]!
-      try {
-        return await fn(provider)
-      } catch (err) {
-        lastErr = err
-        if (i === chain.length - 1 || (!isTransientProviderError(err) && !isAiFailoverEligible(err))) throw err
-      }
-    }
-    throw lastErr
-  }
+  ): Promise<T> =>
+    runProviderFailover(
+      this.#resolveProviderChain(override),
+      (err) => isTransientProviderError(err) || isAiFailoverEligible(err),
+      fn
+    )
 
   trackUsage = async (usage: AiUsageSummary, source: AiUsageSource): Promise<void> => {
     await this.#corge.internals.payments.trackAiUsage({
@@ -128,7 +120,82 @@ export class AiProvidersEngine {
     return this.#openAiProvider()(resolvedId)
   }
 
-  languageModel = (modelOrTier?: string, providerOverride?: AiProvider): CorgeLanguageModel => {
+  #wrapMeteredStream = <S extends ReadableStream<unknown>>(
+    stream: S,
+    initialModelId: string,
+    billingCorge: Corge,
+    estimatedInputTokens: number
+  ): S => {
+    let usedModelId = initialModelId
+    let outputChars = 0
+    let metered = false
+    const record = async (inTok: number, outTok: number): Promise<void> => {
+      if (metered) return
+      metered = true
+      const finalIn = inTok > 0 ? inTok : estimatedInputTokens
+      const finalOut = outTok > 0 ? outTok : outputChars > 0 ? Math.max(1, Math.ceil(outputChars / 4)) : 0
+      if (finalIn + finalOut > 0) {
+        const usage = normalizeUsage(usedModelId, { inputTokens: finalIn, outputTokens: finalOut })
+        await billingCorge.internals.payments
+          .trackAiUsage({
+            userId: billingCorge.userId,
+            model: usage.model,
+            inputTokens: usage.inputTokens,
+            outputTokens: usage.outputTokens,
+            totalTokens: usage.totalTokens,
+            source: 'generate'
+          })
+          .catch(() => {})
+      }
+    }
+    const reader = stream.getReader()
+    return new ReadableStream({
+      pull: async (controller) => {
+        let chunk: ReadableStreamReadResult<unknown>
+        try {
+          chunk = await reader.read()
+        } catch (err) {
+          await record(0, 0)
+          controller.error(err)
+          return
+        }
+        if (chunk.done) {
+          await record(0, 0)
+          controller.close()
+          return
+        }
+        const value = chunk.value
+        if (value && typeof value === 'object') {
+          const part = value as Record<string, unknown>
+          if (part.type === 'response-metadata' && typeof part.modelId === 'string' && part.modelId) {
+            usedModelId = part.modelId
+          } else if (part.type === 'text-delta' || part.type === 'reasoning-delta' || part.type === 'tool-input-delta') {
+            const txt =
+              typeof part.delta === 'string'
+                ? part.delta
+                : typeof part.text === 'string'
+                  ? part.text
+                  : typeof part.argsTextDelta === 'string'
+                    ? part.argsTextDelta
+                    : ''
+            outputChars += txt.length
+          } else if (part.type === 'finish' && part.usage && typeof part.usage === 'object') {
+            const u = part.usage as { inputTokens?: { total?: number } | number; outputTokens?: { total?: number } | number }
+            const inTok = typeof u.inputTokens === 'number' ? u.inputTokens : (u.inputTokens?.total ?? 0)
+            const outTok = typeof u.outputTokens === 'number' ? u.outputTokens : (u.outputTokens?.total ?? 0)
+            await record(inTok, outTok)
+          }
+        }
+        controller.enqueue(value)
+      },
+      cancel: async (reason) => {
+        await record(0, 0)
+        await reader.cancel(reason).catch(() => {})
+      }
+    }) as S
+  }
+
+  languageModel = (modelOrTier?: string, providerOverride?: AiProvider, meteredByCaller = false): CorgeLanguageModel => {
     const chain = this.#resolveProviderChain(providerOverride)
     const primary = chain[0]!
     const primaryModelId = resolveModelForProvider(primary, modelOrTier, this.#corge.config.ai)
@@ -138,28 +205,65 @@ export class AiProvidersEngine {
       provider: `corge.${primary}`,
       modelId: primaryModelId,
       supportedUrls: {},
-      doGenerate: (options) =>
-        this.runWithFailover(providerOverride, (prov) =>
+      doGenerate: async (options) => {
+        if (!meteredByCaller) {
+          await this.#corge.internals.payments.enforceAiQuota()
+          await this.#corge.internals.resilience.acquireLimit('ai')
+        }
+        let usedModelId = primaryModelId
+        const res = await this.runWithFailover(providerOverride, (prov) =>
           this.#corge.internals.resilience.circuitBreaker(
             `ai-${prov}`,
-            () => Promise.resolve(this.#rawLanguageModel(prov, modelOrTier).doGenerate(options)),
-            undefined,
-            { isDev: this.#corge.env.isDev }
-          )
-        ),
-      doStream: (options) =>
-        this.runWithFailover(providerOverride, (prov) =>
-          this.#corge.internals.resilience.circuitBreaker(
-            `ai-${prov}`,
-            () => Promise.resolve(this.#rawLanguageModel(prov, modelOrTier).doStream(options)),
+            () => {
+              const rawModel = this.#rawLanguageModel(prov, modelOrTier)
+              usedModelId = rawModel.modelId || primaryModelId
+              return Promise.resolve(rawModel.doGenerate(options))
+            },
             undefined,
             { isDev: this.#corge.env.isDev }
           )
         )
+        if (!meteredByCaller && res && typeof res === 'object' && 'usage' in res) {
+          const u = res.usage as { inputTokens?: { total?: number } | number; outputTokens?: { total?: number } | number } | undefined
+          const inTok = typeof u?.inputTokens === 'number' ? u.inputTokens : (u?.inputTokens?.total ?? 0)
+          const outTok = typeof u?.outputTokens === 'number' ? u.outputTokens : (u?.outputTokens?.total ?? 0)
+          if (inTok + outTok > 0) {
+            await this.trackUsage(normalizeUsage(usedModelId, { inputTokens: inTok, outputTokens: outTok }), 'generate')
+          }
+        }
+        return res
+      },
+      doStream: async (options) => {
+        const billingCorge = !meteredByCaller
+          ? this.#corge.withState({ env: this.#corge.env, userId: this.#corge.userId, role: this.#corge.role })
+          : undefined
+        if (!meteredByCaller) {
+          await this.#corge.internals.payments.enforceAiQuota()
+          await this.#corge.internals.resilience.acquireLimit('ai')
+        }
+        let usedModelId = primaryModelId
+        const res = await this.runWithFailover(providerOverride, (prov) =>
+          this.#corge.internals.resilience.circuitBreaker(
+            `ai-${prov}`,
+            () => {
+              const rawModel = this.#rawLanguageModel(prov, modelOrTier)
+              usedModelId = rawModel.modelId || primaryModelId
+              return Promise.resolve(rawModel.doStream(options))
+            },
+            undefined,
+            { isDev: this.#corge.env.isDev }
+          )
+        )
+        if (!meteredByCaller && res?.stream) {
+          const estIn = estimatePromptTokens((options as { prompt?: unknown } | undefined)?.prompt)
+          return { ...res, stream: this.#wrapMeteredStream(res.stream, usedModelId, billingCorge!, estIn) }
+        }
+        return res
+      }
     }
   }
 
-  #embedViaJina = async (text: string): Promise<number[] | null> => {
+  #embedViaJina = async (text: string, signal?: AbortSignal): Promise<number[] | null> => {
     const jinaKey = this.#corge.env.JINA_API_KEY?.trim()
     if (!jinaKey) return null
     const jCfg = this.#corge.config.ai.jina
@@ -179,7 +283,7 @@ export class AiProvidersEngine {
             task: 'retrieval.passage',
             input: [text]
           }),
-          signal: AbortSignal.timeout(15_000)
+          signal: withSignalTimeout(15_000, signal)
         })
         if (!res.ok) {
           throw httpStatusError(`Jina Embeddings HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`, res.status)
@@ -193,9 +297,9 @@ export class AiProvidersEngine {
     )
   }
 
-  #embedOnSlot = async (provider: AiProvider, text: string): Promise<number[] | null> => {
+  #embedOnSlot = async (provider: AiProvider, text: string, signal?: AbortSignal): Promise<number[] | null> => {
     const aiCfg = this.#corge.config.ai
-    if (provider === 'anthropic') return this.#embedViaJina(text)
+    if (provider === 'anthropic') return this.#embedViaJina(text, signal)
     if (provider === 'openai') {
       if (!this.#corge.env.OPENAI_API_KEY?.trim()) return null
       return this.#corge.internals.resilience.circuitBreaker(
@@ -207,7 +311,7 @@ export class AiProvidersEngine {
             value: text,
             dimensions: 768,
             maxRetries: 0,
-            abortSignal: AbortSignal.timeout(15_000),
+            abortSignal: withSignalTimeout(15_000, signal),
             providerOptions: { openai: { dimensions: 768 } }
           })
           return Array.isArray(embedding) && embedding.length === 768 ? embedding : null
@@ -229,7 +333,7 @@ export class AiProvidersEngine {
           value: text,
           dimensions: 768,
           maxRetries: 0,
-          abortSignal: AbortSignal.timeout(15_000),
+          abortSignal: withSignalTimeout(15_000, signal),
           providerOptions: { vertex: { outputDimensionality: 768 } }
         })
         return Array.isArray(embedding) && embedding.length === 768 ? embedding : null
@@ -239,17 +343,32 @@ export class AiProvidersEngine {
     )
   }
 
-  embed = async (text: string): Promise<number[] | null> => {
+  embed = async (text: string, signal?: AbortSignal): Promise<number[] | null> => {
     const normalized = text.trim()
     if (normalized.length < 15) return null
+    await this.#corge.internals.payments.enforceAiQuota()
     const sliced = normalized.slice(0, 8000)
     const aiCfg = this.#corge.config.ai
     const ordered = [...new Set<AiProvider>([aiCfg.provider, ...(aiCfg.fallbackProviders ?? []).slice(0, 2)])]
 
     for (let i = 0; i < ordered.length; i++) {
+      const provider = ordered[i]!
       try {
-        const vec = await this.#embedOnSlot(ordered[i]!, sliced)
-        if (vec) return vec
+        const vec = await this.#embedOnSlot(provider, sliced, signal)
+        if (vec) {
+          const embedModel =
+            provider === 'anthropic'
+              ? aiCfg.jina.embeddingModel
+              : provider === 'openai'
+                ? aiCfg.openai.embeddingModel
+                : aiCfg.vertex.embeddingModel
+          const estTokens = Math.max(1, Math.ceil(sliced.length / 4))
+          await this.trackUsage(
+            normalizeUsage(embedModel, { inputTokens: estTokens, outputTokens: 0, totalTokens: estTokens }),
+            'embed'
+          ).catch(() => {})
+          return vec
+        }
       } catch (err) {
         if (i === ordered.length - 1 || (!isTransientProviderError(err) && !isAiFailoverEligible(err))) return null
       }

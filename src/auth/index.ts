@@ -1,3 +1,5 @@
 export * from './schema'
 export { AuthService } from './service'
 export { corgeAuthRoutes } from './routes'
+export { parseAuthorizationHeader, hashTokenBase64Url } from './utils'
+export { resolveTrustedRequestHtu } from './dpop-crypto'

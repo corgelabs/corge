@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import type { z } from 'zod'
 import type { Corge } from '../index'
 import type {
@@ -16,30 +16,6 @@ import type {
   sendEmailInputSchema
 } from './schema'
 
-export {
-  buildMailtrapPayload,
-  buildPostmarkPayload,
-  buildResendPayload,
-  isEmailFailoverEligible,
-  postMailtrapBatch,
-  postMailtrapEmail,
-  postPostmarkBatch,
-  postPostmarkEmail,
-  postResendBatch,
-  postResendEmail
-} from './providers'
-
-export {
-  MAILTRAP_STATUS_MAP,
-  POSTMARK_STATUS_MAP,
-  RESEND_STATUS_MAP,
-  parseAndVerifyEmailWebhook,
-  verifyMailtrapWebhookHmac,
-  verifyPostmarkWebhookAuth,
-  verifyResendWebhookHmac,
-  type NormalizedWebhookUpdate
-} from './webhooks'
-
 const EMAIL_IDEM_LEASE_MS = 60_000
 
 export const normalizeEmail = (email: string): string => email.trim().toLowerCase()
@@ -47,8 +23,8 @@ export const normalizeEmail = (email: string): string => email.trim().toLowerCas
 export const suppressionDocId = (email: string): string =>
   createHash('sha256').update(normalizeEmail(email)).digest('hex')
 
-export const idempotencyEmailDocId = (idempotencyKey: string): string =>
-  `em_${createHash('sha256').update(idempotencyKey.trim()).digest('hex').slice(0, 40)}`
+export const idempotencyEmailDocId = (idempotencyKey: string, userId = ''): string =>
+  `em_${createHash('sha256').update(`${userId}\0${idempotencyKey.trim()}`).digest('hex').slice(0, 40)}`
 
 export const summarizeBatchEmailResults = (results: SendEmailResult[]): SendBatchEmailResult => ({
   total: results.length,
@@ -58,13 +34,24 @@ export const summarizeBatchEmailResults = (results: SendEmailResult[]): SendBatc
   results
 })
 
+export const sanitizeHeaderValue = (val: string): string => val.replace(/[\r\n\x00-\x1f\x7f]+/g, ' ').trim()
+
+export const formatEmailFromHeader = (fromEmail: string, fromName?: string): string => {
+  const cleanEmail = sanitizeHeaderValue(fromEmail)
+  const cleanName = fromName ? sanitizeHeaderValue(fromName) : ''
+  if (!cleanName) return cleanEmail
+  const needsQuote = /["\\,;<>()@:\[\]]/.test(cleanName)
+  const display = needsQuote ? `"${cleanName.replace(/["\\]/g, '\\$&')}"` : cleanName
+  return `${display} <${cleanEmail}>`
+}
+
 const escapeHtmlEntities = (str: string): string =>
   str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;')
 
 const lookupVarPath = (vars: Record<string, unknown>, rawPath: string): string => {
   let cur: unknown = vars
   for (const part of rawPath.trim().split('.')) {
-    if (cur === null || cur === undefined || typeof cur !== 'object') return ''
+    if (cur === null || cur === undefined || typeof cur !== 'object' || !Object.hasOwn(cur, part)) return ''
     cur = (cur as Record<string, unknown>)[part]
   }
   return cur === null || cur === undefined ? '' : String(cur)
@@ -77,11 +64,14 @@ export const interpolateEmailTemplate = (
 ): string | undefined => {
   if (template === undefined) return undefined
   if (typeof template === 'function') return template(vars)
-  const withRaw = template.replace(/\{\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}\}/g, (_, key: string) => lookupVarPath(vars, key))
-  return withRaw.replace(/\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}/g, (_, key: string) => {
-    const val = lookupVarPath(vars, key)
-    return escapeHtml ? escapeHtmlEntities(val) : val
-  })
+  return template.replace(
+    /\{\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}\}|\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}/g,
+    (_, rawKey: string | undefined, escapedKey: string | undefined) => {
+      if (rawKey !== undefined) return lookupVarPath(vars, rawKey)
+      const val = lookupVarPath(vars, escapedKey!)
+      return escapeHtml ? escapeHtmlEntities(val) : val
+    }
+  )
 }
 
 export const resolveTemplateFields = (
@@ -89,15 +79,19 @@ export const resolveTemplateFields = (
   tmpl: EmailTemplateDefinition<any> | undefined,
   vars: Record<string, unknown>,
   emailsCfg: EmailsConfig
-) => ({
-  subject: parsed.subject ?? interpolateEmailTemplate(tmpl?.subject, vars, false),
-  html: parsed.html ?? interpolateEmailTemplate(tmpl?.html, vars, true),
-  text: parsed.text ?? interpolateEmailTemplate(tmpl?.text, vars, false),
-  fromEmail: parsed.fromEmail ?? tmpl?.fromEmail ?? emailsCfg.fromEmail,
-  fromName: parsed.fromName ?? tmpl?.fromName ?? emailsCfg.fromName,
-  replyTo: parsed.replyTo ?? tmpl?.replyTo ?? emailsCfg.replyTo,
-  category: tmpl?.category ?? parsed.template ?? parsed.purpose
-})
+) => {
+  const rawSubject = parsed.subject ?? interpolateEmailTemplate(tmpl?.subject, vars, false)
+  const rawFromName = parsed.fromName ?? tmpl?.fromName ?? emailsCfg.fromName
+  return {
+    subject: rawSubject !== undefined ? sanitizeHeaderValue(rawSubject) : undefined,
+    html: parsed.html ?? interpolateEmailTemplate(tmpl?.html, vars, true),
+    text: parsed.text ?? interpolateEmailTemplate(tmpl?.text, vars, false),
+    fromEmail: sanitizeHeaderValue(parsed.fromEmail ?? tmpl?.fromEmail ?? emailsCfg.fromEmail),
+    fromName: rawFromName ? sanitizeHeaderValue(rawFromName) : '',
+    replyTo: parsed.replyTo ?? tmpl?.replyTo ?? emailsCfg.replyTo,
+    category: tmpl?.category ?? parsed.template ?? parsed.purpose
+  }
+}
 
 export const buildNormalizedEmailRequest = (
   emailId: string,
@@ -175,15 +169,15 @@ export const claimIdempotentEmail = async (
   parsed: z.infer<typeof sendEmailInputSchema>,
   defaultProvider: EmailProvider | 'dev',
   opts?: EmailCallOptions
-): Promise<{ deduplicated: true; result: SendEmailResult } | { deduplicated: false; emailId: string }> => {
-  const emailId = idempotencyEmailDocId(parsed.idempotencyKey!)
+): Promise<{ deduplicated: true; result: SendEmailResult } | { deduplicated: false; emailId: string; leaseId: string }> => {
+  const userId = opts?.userId ?? (corge.userId || undefined)
+  const emailId = idempotencyEmailDocId(parsed.idempotencyKey!, userId ?? '')
   const db = corge.db.firestore()
   const docRef = db.collection('email_log').doc(emailId)
   const firstTo = normalizeEmail(Array.isArray(parsed.to) ? parsed.to[0]! : parsed.to)
   const emailsCfg = corge.config.emails
   const fromEmail = parsed.fromEmail ?? emailsCfg.fromEmail
   const fromName = parsed.fromName ?? emailsCfg.fromName
-  const userId = opts?.userId ?? (corge.userId || undefined)
 
   await corge.internals.resilience.acquireLimit('firestore')
   return db.runTransaction(async (tx) => {
@@ -208,39 +202,48 @@ export const claimIdempotentEmail = async (
       return corge.errors.httpError(409, 'Email with this idempotencyKey is already in progress', 'IDEMPOTENCY_CONFLICT')
     }
 
+    const leaseId = randomUUID()
     const nowDate = new Date(now)
     tx.set(docRef, {
       id: emailId,
       ...(userId ? { userId } : {}),
       provider: defaultProvider,
       to: firstTo,
-      from: fromName ? `${fromName} <${fromEmail}>` : fromEmail,
-      ...(parsed.subject ? { subject: parsed.subject } : {}),
+      from: formatEmailFromHeader(fromEmail, fromName),
+      ...(parsed.subject ? { subject: sanitizeHeaderValue(parsed.subject) } : {}),
       ...(parsed.template ? { template: parsed.template } : {}),
       ...(parsed.purpose ? { purpose: parsed.purpose } : {}),
       status: 'queued',
+      leaseId,
       leaseUntilMs: now + EMAIL_IDEM_LEASE_MS,
       sentAt: nowDate.toISOString(),
       deleted: false,
       createdAt: existing?.createdAt ?? nowDate,
       updatedAt: nowDate
     })
-    return { deduplicated: false as const, emailId }
+    return { deduplicated: false as const, emailId, leaseId }
   })
 }
 
 export const patchFailedEmailLease = async (
   corge: Corge,
   emailId: string,
-  errorMessage?: string
+  errorMessage?: string,
+  leaseId?: string
 ): Promise<void> => {
-  await corge.db
-    .firestore()
-    .collection('email_log')
-    .doc(emailId)
-    .set(
-      { status: 'failed', leaseUntilMs: 0, ...(errorMessage ? { errorMessage } : {}), updatedAt: new Date() },
-      { merge: true }
-    )
+  const db = corge.db.firestore()
+  const docRef = db.collection('email_log').doc(emailId)
+  await db
+    .runTransaction(async (tx) => {
+      const snap = await tx.get(docRef)
+      const existing = snap.exists ? (snap.data() as Record<string, unknown> | undefined) : undefined
+      if (existing && existing.status !== 'queued') return
+      if (leaseId && existing?.leaseId && existing.leaseId !== leaseId) return
+      tx.set(
+        docRef,
+        { status: 'failed', leaseUntilMs: 0, ...(errorMessage ? { errorMessage } : {}), updatedAt: new Date() },
+        { merge: true }
+      )
+    })
     .catch(() => {})
 }

@@ -75,7 +75,8 @@ export const webhookDeliveryJobSchema = z.object({
   eventType: z.string().min(1),
   target: z.string().min(1),
   payload: z.record(z.string(), z.unknown()),
-  isDev: z.boolean().optional()
+  isDev: z.boolean().optional(),
+  leaseId: z.string().optional()
 })
 
 export type WebhookDeliveryJob = z.infer<typeof webhookDeliveryJobSchema>

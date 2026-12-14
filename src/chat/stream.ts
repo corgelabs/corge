@@ -1,5 +1,4 @@
-import { setMaxListeners } from 'node:events'
-import type { ModelMessage } from 'ai'
+import type { ModelMessage, streamText } from 'ai'
 import type { Context } from 'hono'
 import type { z } from 'zod'
 import type { AttachmentTypesMap, ProcessedAttachment } from '../attachments'
@@ -7,7 +6,7 @@ import { CORGE_CONFIG, type AppEnv, type DbRole } from '../config'
 import { entryId, type EntryId, type SelectModel } from '../db'
 import type { FileRef, FileType } from '../files'
 import type { Corge } from '../index'
-import { normalizeDate } from '../utils'
+import { normalizeDate, parseBoundedDataUrl, resolveTargetRole } from '../utils'
 import { ChatHistoryEngine } from './history'
 import {
   saveChatBody, streamChatBody, type AgentConfig, type ChatMessagePublic,
@@ -15,7 +14,7 @@ import {
 } from './schema'
 import {
   buildUIMessageResponse, deriveTitle, extractMessageText, extractTurnAttachmentParts,
-  formatAttachmentLine, mergePriorMessagesWithAttachments
+  formatAttachmentLine, mergePriorMessagesWithAttachments, tryBumpMaxListeners
 } from './utils'
 
 interface ActiveGenerationEntry {
@@ -27,13 +26,6 @@ interface ActiveGenerationEntry {
 
 const activeGenerations = new Map<string, ActiveGenerationEntry>()
 const genKey = (isDev: boolean, chatId: string): string => `${isDev ? 'dev' : 'prod'}:${chatId}`
-
-const tryBumpMaxListeners = (signal?: AbortSignal): void => {
-  if (!signal) return
-  try {
-    setMaxListeners(100, signal)
-  } catch {}
-}
 
 export class ChatStreamEngine {
   readonly #corge: Corge
@@ -47,7 +39,9 @@ export class ChatStreamEngine {
   }
 
   enforceAgentAccess = async (c: Context<AppEnv>, agent: AgentConfig, scopeKey: string): Promise<void> => {
-    if (agent.auth) await this.#corge.internals.context.authenticateRequest(c, agent.auth)
+    if (agent.auth && !(agent.auth === 'public' && c.get('userId'))) {
+      await this.#corge.internals.context.authenticateRequest(c, agent.auth)
+    }
     if (agent.rateLimit !== undefined) {
       this.#corge.internals.context.applyRateLimit(c, agent.rateLimit, `${scopeKey}:${agent.name ?? 'agent'}`)
     }
@@ -67,27 +61,34 @@ export class ChatStreamEngine {
         'TOO_MANY_ATTACHMENTS'
       )
     }
+    const effectiveRole = resolveTargetRole(
+      this.#corge.userId,
+      this.#corge.role,
+      userId,
+      role,
+      this.#corge.internals.auth.resolveUserRole
+    )
+    const scoped = this.#corge.withState({ env: this.#corge.env, userId, role: effectiveRole })
     const staged = await Promise.all(
       parts.map(async (part) => {
         if (part.ref) {
-          if (!this.#corge.files.canAccess(part.ref, userId, role)) {
+          if (!scoped.files.canAccess(part.ref, userId, effectiveRole)) {
             this.#corge.errors.httpError(403, 'Forbidden', 'FORBIDDEN')
           }
           return { ref: part.ref, filename: part.filename }
         }
-        if ((part.dataUrl?.length ?? 0) > 28 * 1024 * 1024) {
-          this.#corge.errors.httpError(413, 'Attachment exceeds 20MiB limit', 'PAYLOAD_TOO_LARGE')
-        }
-        const match = /^data:([^;,]+);base64,(.+)$/.exec(part.dataUrl ?? '')
-        if (!match?.[1] || !match[2]) {
+        const parsed = parseBoundedDataUrl(part.dataUrl ?? '', CORGE_CONFIG.limits.maxFileBytes)
+        if (!parsed) {
           return this.#corge.errors.httpError(400, 'Invalid base64 data URL for attachment', 'INVALID_FILE')
         }
-        const bytes = new Uint8Array(Buffer.from(match[2], 'base64'))
-        const { ref } = await this.#corge.files.upload({ type: match[1] as FileType, name: part.filename, bytes }, userId)
+        const { ref } = await scoped.files.upload(
+          { type: parsed.mediaType as FileType, name: part.filename, bytes: parsed.bytes },
+          userId
+        )
         return { ref, filename: part.filename }
       })
     )
-    const { attachments } = await this.#corge.attachments.process({ refs: staged.map((s) => s.ref) }, { types })
+    const { attachments } = await scoped.attachments.process({ refs: staged.map((s) => s.ref) }, { types })
     return { staged, attachments }
   }
 
@@ -98,42 +99,63 @@ export class ChatStreamEngine {
     userId?: EntryId
     input: z.infer<typeof saveChatBody>
   }): Promise<SelectModel<'chat'>> => {
-    const targetId = input.id
-    const existing = targetId ? await this.#corge.db.read('chat', targetId, true, { bypassRbac: true }) : undefined
-    if (existing && this.#corge.role !== 'admin' && userId !== CORGE_CONFIG.auth.adminUserId && existing.userId !== userId) {
-      return this.#corge.errors.httpError(403, 'Forbidden', 'FORBIDDEN')
-    }
+    const role = resolveTargetRole(this.#corge.userId, this.#corge.role, userId, undefined, this.#corge.internals.auth.resolveUserRole)
+    const isAdmin = role === 'admin' || userId === CORGE_CONFIG.auth.adminUserId
     const defaultAgentId = this.#agentRegistry.keys().next().value ?? 'chat'
-    if (existing && input.agentId && input.agentId !== existing.agentId) {
-      return this.#corge.errors.httpError(400, 'Cannot switch agentId on an existing chat', 'AGENT_IMMUTABLE')
-    }
-    const title = input.title ?? existing?.title ?? 'New Chat'
-    const agentId = existing ? existing.agentId : (input.agentId ?? defaultAgentId)
-    if (!this.#agentRegistry.has(agentId)) {
-      return this.#corge.errors.httpError(404, `Unknown agent: ${agentId}`, 'NOT_FOUND')
-    }
-    const model = input.model ?? existing?.model ?? 'default'
+    const targetId = input.id
 
-    if (existing && targetId) {
-      const patch = { title, model, ...(input.summary !== undefined ? { summary: input.summary } : {}), deleted: false }
-      await this.#corge.db.update('chat', targetId, patch, { bypassRbac: true })
-      return { ...existing, ...patch, updatedAt: new Date() }
+    if (!targetId) {
+      const agentId = input.agentId ?? defaultAgentId
+      const agent = this.#agentRegistry.get(agentId)
+      if (!agent) return this.#corge.errors.httpError(404, `Unknown agent: ${agentId}`, 'NOT_FOUND')
+      if (agent.auth === 'admin' && !isAdmin) return this.#corge.errors.httpError(403, 'Forbidden', 'FORBIDDEN')
+      return this.#corge.db.create(
+        'chat',
+        {
+          userId, agentId, title: input.title ?? 'New Chat', model: input.model ?? 'default',
+          messageCount: 0, summary: input.summary ?? null, activeGenerationId: null
+        },
+        { bypassRbac: true }
+      )
     }
 
-    return this.#corge.db.create(
-      'chat',
-      {
-        ...(targetId ? { id: targetId } : {}),
-        userId,
-        agentId,
-        title,
-        model,
-        messageCount: 0,
-        summary: input.summary ?? null,
-        activeGenerationId: null
-      },
-      { bypassRbac: true }
-    )
+    const db = this.#corge.db.firestore()
+    const chatRef = db.collection('chat').doc(targetId)
+    await this.#corge.internals.resilience.acquireLimit('firestore')
+    return db.runTransaction(async (tx) => {
+      const snap = await tx.get(chatRef)
+      const now = new Date()
+      if (snap.exists) {
+        const existing = snap.data() as SelectModel<'chat'>
+        if (!isAdmin && existing.userId !== userId) return this.#corge.errors.httpError(403, 'Forbidden', 'FORBIDDEN')
+        if (input.agentId && input.agentId !== existing.agentId) {
+          return this.#corge.errors.httpError(400, 'Cannot switch agentId on an existing chat', 'AGENT_IMMUTABLE')
+        }
+        const agent = this.#agentRegistry.get(existing.agentId)
+        if (!agent) return this.#corge.errors.httpError(404, `Unknown agent: ${existing.agentId}`, 'NOT_FOUND')
+        if (agent.auth === 'admin' && !isAdmin) return this.#corge.errors.httpError(403, 'Forbidden', 'FORBIDDEN')
+        const patch = {
+          title: input.title ?? existing.title ?? 'New Chat',
+          model: input.model ?? existing.model ?? 'default',
+          ...(input.summary !== undefined ? { summary: input.summary } : {}),
+          deleted: false,
+          updatedAt: now
+        }
+        tx.update(chatRef, patch)
+        return { ...existing, ...patch, id: targetId, createdAt: normalizeDate(existing.createdAt) }
+      }
+      const agentId = input.agentId ?? defaultAgentId
+      const agent = this.#agentRegistry.get(agentId)
+      if (!agent) return this.#corge.errors.httpError(404, `Unknown agent: ${agentId}`, 'NOT_FOUND')
+      if (agent.auth === 'admin' && !isAdmin) return this.#corge.errors.httpError(403, 'Forbidden', 'FORBIDDEN')
+      const doc: SelectModel<'chat'> = {
+        id: targetId, userId, agentId, title: input.title ?? 'New Chat', model: input.model ?? 'default',
+        messageCount: 0, summary: input.summary ?? null, activeGenerationId: null, deleted: false,
+        createdAt: now, updatedAt: now
+      }
+      tx.set(chatRef, doc)
+      return doc
+    })
   }
 
   messages = (chatId: EntryId, opts?: ListChatMessagesOptions): Promise<ChatMessagePublic[]> =>
@@ -149,7 +171,18 @@ export class ChatStreamEngine {
     if (localGen) {
       localGen.controller.abort(new Error('Cancelled by user'))
       if (localGen.completionPromise) {
-        await Promise.race([localGen.completionPromise, new Promise((r) => setTimeout(r, 2_500))])
+        let timer: ReturnType<typeof setTimeout> | undefined
+        try {
+          await Promise.race([
+            localGen.completionPromise,
+            new Promise<void>((r) => {
+              timer = setTimeout(r, 2_500)
+              timer.unref?.()
+            })
+          ])
+        } finally {
+          if (timer !== undefined) clearTimeout(timer)
+        }
       }
     }
     return { chatId, cancelled: true }
@@ -162,13 +195,7 @@ export class ChatStreamEngine {
     }
     const chatId = parsedChatId.data
     const defaultAgentId = this.#agentRegistry.keys().next().value ?? 'chat'
-    const isAdmin =
-      this.#corge.role === 'admin' || c.get('userRole') === 'admin' || userId === CORGE_CONFIG.auth.adminUserId
-
     const existing = await this.#corge.db.read('chat', chatId, true, { bypassRbac: true })
-    if (existing && !isAdmin && existing.userId !== userId) {
-      this.#corge.errors.httpError(403, 'Forbidden', 'FORBIDDEN')
-    }
     if (existing && body.agentId && body.agentId !== existing.agentId) {
       this.#corge.errors.httpError(400, 'Cannot switch agentId on an existing chat', 'AGENT_IMMUTABLE')
     }
@@ -176,6 +203,19 @@ export class ChatStreamEngine {
     const agent = this.#agentRegistry.get(resolvedAgentId)
     if (!agent) return this.#corge.errors.httpError(404, `Unknown agent: ${resolvedAgentId}`, 'NOT_FOUND')
     await this.enforceAgentAccess(c, agent, 'chat.stream')
+
+    const effectiveUserId = (c.get('userId') as EntryId | undefined) ?? userId
+    const effectiveRole = resolveTargetRole(
+      this.#corge.userId,
+      this.#corge.role,
+      effectiveUserId,
+      c.get('userRole') as DbRole | undefined,
+      this.#corge.internals.auth.resolveUserRole
+    )
+    const isAdmin = effectiveRole === 'admin' || effectiveUserId === CORGE_CONFIG.auth.adminUserId
+    if (existing && !isAdmin && existing.userId !== effectiveUserId) {
+      this.#corge.errors.httpError(403, 'Forbidden', 'FORBIDDEN')
+    }
 
     const attachmentParts = extractTurnAttachmentParts(body.message)
     const rawUserText = extractMessageText(body.message)
@@ -192,7 +232,7 @@ export class ChatStreamEngine {
     if (activeGenerations.has(key) || hasFreshRemoteLock) {
       this.#corge.errors.httpError(409, 'A generation is already in progress for this chat', 'GENERATION_IN_PROGRESS')
     }
-    return { chatId, existing, isAdmin, resolvedAgentId, agent, attachmentParts, rawUserText, key }
+    return { chatId, existing, effectiveUserId, effectiveRole, isAdmin, resolvedAgentId, agent, attachmentParts, rawUserText, key }
   }
 
   #upsertChatTurnLock = async (opts: TurnLockParams): Promise<() => void> => {
@@ -252,12 +292,18 @@ export class ChatStreamEngine {
     chatAttachmentRefs?: readonly FileRef[]
     selectedModel?: string
     priorMessages?: ModelMessage[]
-  }) => {
+  }): Promise<{
+    turn: ReturnType<typeof streamText>
+    stagedRefs: FileRef[]
+    stagedAttachmentSummaries: string[]
+    userCreatedAtMs: number
+  }> => {
     const { userId, role, agent, attachmentParts, rawUserText, signal, chatId, messageCount, chatAttachmentRefs, selectedModel, priorMessages } = opts
     tryBumpMaxListeners(signal)
+    const scopedCore = this.#corge.withState({ env: this.#corge.env, userId, role })
     const [{ staged, attachments }, hybrid] = await Promise.all([
       this.stageAndScanAttachments(userId, attachmentParts, agent.attachmentTypes ?? {}, role),
-      this.#corge.chat.retrieveContext({
+      scopedCore.chat.retrieveContext({
         userId,
         ...(chatId ? { chatId } : {}),
         ...(messageCount !== undefined ? { messageCount } : {}),
@@ -286,11 +332,11 @@ export class ChatStreamEngine {
           }
         ]
 
-    const turn = await this.#corge.chat.stream(agent, messagesForTurn, userId, {
+    const turn = await scopedCore.chat.stream(agent, messagesForTurn, userId, {
       ...(selectedModel ? { modelOverride: selectedModel } : {}),
       ...(chatId ? { chatId } : {}),
       abortSignal: signal,
-      corge: this.#corge.withState({ env: this.#corge.env, userId, role }),
+      corge: scopedCore,
       dynamicContext: {
         currentTimeIso: new Date(userCreatedAtMs).toISOString(),
         recalledMemories: hybrid.recalledMemories,
@@ -311,19 +357,19 @@ export class ChatStreamEngine {
     userId?: EntryId
     input: z.infer<typeof streamChatBody>
   }): Promise<Response> => {
-    const { chatId, existing, isAdmin, resolvedAgentId, agent, attachmentParts, rawUserText, key } =
-      await this.#resolveStreamTurnTarget(c, userId, body)
+    const {
+      chatId, existing, effectiveUserId, effectiveRole, isAdmin, resolvedAgentId, agent, attachmentParts, rawUserText, key
+    } = await this.#resolveStreamTurnTarget(c, userId, body)
 
     const generationId = `gen_${crypto.randomUUID().replace(/-/g, '').slice(0, 20)}`
     const generationController = new AbortController()
-    setMaxListeners(100, generationController.signal)
+    tryBumpMaxListeners(generationController.signal)
     let accumulatedText = ''
     const activeEntry: ActiveGenerationEntry = {
       generationId,
       controller: generationController,
       partialText: () => accumulatedText
     }
-    activeGenerations.set(key, activeEntry)
 
     const title = body.title ?? existing?.title ?? deriveTitle(body.message)
     const selectedModel = body.model ?? existing?.model ?? agent.model ?? 'default'
@@ -333,24 +379,25 @@ export class ChatStreamEngine {
 
     try {
       unsubCancelWatch = await this.#upsertChatTurnLock({
-        chatDocRef, chatId, userId, isAdmin, resolvedAgentId,
+        chatDocRef, chatId, userId: effectiveUserId, isAdmin, resolvedAgentId,
         ...(body.agentId ? { requestedAgentId: body.agentId } : {}),
         title, selectedModel, generationId, generationController
       })
       lockAcquired = true
+      activeGenerations.set(key, activeEntry)
 
-      const role = this.#corge.internals.auth.resolveUserRole(userId, c.get('userRole'))
       const started = await this.startChatStreamTurn({
-        userId, role, chatId,
+        userId: effectiveUserId, role: effectiveRole, chatId,
         messageCount: existing?.messageCount ?? 0,
         ...(existing?.attachmentRefs?.length ? { chatAttachmentRefs: existing.attachmentRefs } : {}),
         agent, selectedModel, attachmentParts, rawUserText,
         signal: generationController.signal
       })
 
+      const persistCore = this.#corge.withState({ env: this.#corge.env, userId: effectiveUserId, role: effectiveRole })
       const completionPromise = this.#history.persistStreamTurn({
-        ...started, body, rawUserText, chatDocRef, chatId, userId, resolvedAgentId, title, selectedModel,
-        signal: generationController.signal, unsubCancelWatch, key,
+        ...started, body, rawUserText, chatDocRef, chatId, userId: effectiveUserId, resolvedAgentId, title, selectedModel,
+        generationId, signal: generationController.signal, unsubCancelWatch, key, corge: persistCore,
         getAccumulatedText: () => accumulatedText,
         onFinally: () => {
           if (activeGenerations.get(key) === activeEntry) activeGenerations.delete(key)

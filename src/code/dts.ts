@@ -1,10 +1,8 @@
 import { z } from 'zod'
-import type { DbRole } from '../config'
+import { CORGE_CONFIG, type DbRole } from '../config'
 import { buildUnifiedToolSchema } from '../router'
 import { isScopeMatch } from '../utils'
 import type { CodeSearchInput, CodeSearchResult, CodeSearchRouteItem, RegisteredRouteRuntime } from './schema'
-
-export { isScopeMatch }
 
 const jsonSchemaToTs = (schema: Record<string, unknown> | undefined, depth = 0): string => {
   if (!schema || depth > 4) return 'unknown'
@@ -58,9 +56,12 @@ export const isRouteCallableInCodeMode = (
 ): boolean => {
   if (rt.key === 'code.search' || rt.key === 'code.execute') return false
   if (rt.cfg.codeMode === false) return false
+  if (rt.key.startsWith('cloud.tasks.') && role !== 'admin' && !CORGE_CONFIG.codeMode.allowUserCloudTasks) return false
+  if (rt.cfg.auth === 'strict' && role !== 'admin') return false
   const allowedBySurface = rt.cfg.codeMode === true || rt.cfg.mcp === true || role === 'admin'
   if (!allowedBySurface) return false
   if (rt.cfg.auth === 'admin' && role !== 'admin') return false
+  if ((rt.cfg.auth ?? 'user') !== 'public' && role === 'anon') return false
   return isScopeMatch(rt.cfg.scopes, callerScopes)
 }
 
@@ -132,7 +133,7 @@ const renderScopedDts = (
     (r) => `    /** ${r.description.replace(/\*\//g, '* /').slice(0, 180)} */\n    ${r.signature}`
   )
   const blocks: string[] = [
-    'declare const ctx: { userId: string; role: "admin" | "user" | "anon"; scopes: string[]; isDev: boolean; input: unknown; dryRun: boolean; chainDepth: number; taskId?: string; now: string }',
+    'declare const ctx: { userId: string; role: "admin" | "user" | "anon"; scopes: string[]; isDev: boolean; input: unknown; chainDepth: number; taskId?: string; now: string }',
     'declare const corge: {',
     '  call(routeName: string, input?: Record<string, unknown>): Promise<unknown>',
     `  routes: {\n${routeLines.join('\n')}\n  }`
@@ -140,7 +141,7 @@ const renderScopedDts = (
 
   if (sdkNamespaces.includes('db')) {
     blocks.push(
-      '  db: { read(col: string, id: string): Promise<unknown>; list(col: string, opts?: Record<string, unknown>): Promise<unknown[]>; listPage(col: string, opts?: Record<string, unknown>): Promise<{ items: unknown[]; nextCursor?: string }>; create(col: string, data: Record<string, unknown>): Promise<unknown>; update(col: string, id: string, patch: Record<string, unknown>): Promise<{ id: string; updated: true }>; delete(col: string, id: string): Promise<{ id: string; deleted: true }> }'
+      '  db: { read(col: string, id: string): Promise<unknown>; list(col: string, opts?: Record<string, unknown>): Promise<unknown[]>; listPage(col: string, opts?: Record<string, unknown>): Promise<{ items: unknown[]; nextCursor: string | null }>; create(col: string, data: Record<string, unknown>): Promise<unknown>; update(col: string, id: string, patch: Record<string, unknown>): Promise<{ id: string; updated: true }>; delete(col: string, id: string): Promise<{ id: string; deleted: true }> }'
     )
   }
   if (sdkNamespaces.includes('files')) {
@@ -157,7 +158,7 @@ const renderScopedDts = (
     const cloudParts: string[] = []
     if (sdkNamespaces.includes('cloud.tasks')) {
       cloudParts.push(
-        'tasks: { schedule(input: { kind: "route" | "handler" | "code" | "http"; route?: string; handler?: string; code?: string; url?: string; params?: Record<string, unknown>; query?: Record<string, unknown>; input?: unknown; executeAt?: string | number; delaySeconds?: number; dedupeTaskId?: string }): Promise<{ taskId: string; status: string; executeAt: string; scheduledFor: string; hopsRemaining: number; deduplicated?: boolean }>; status(taskId: string): Promise<unknown>; list(opts?: { status?: string; limit?: number }): Promise<unknown[]>; cancel(taskId: string): Promise<{ taskId: string; status: "cancelled" }> }'
+        'tasks: { schedule(input: { kind: "route" | "handler" | "code" | "http"; route?: string; handler?: string; code?: string; url?: string; params?: Record<string, unknown>; query?: Record<string, unknown>; input?: unknown; executeAt?: string | number; delaySeconds?: number; dedupeTaskId?: string; idempotencyKey?: string }): Promise<{ taskId: string; status: string; executeAt: string; scheduledFor: string; hopsRemaining: number; queue: string; deduplicated?: boolean }>; status(taskId: string): Promise<unknown>; list(opts?: { status?: string; kind?: "route" | "handler" | "code" | "http"; limit?: number }): Promise<unknown[]>; cancel(taskId: string): Promise<{ taskId: string; status: string }> }'
       )
     }
     if (sdkNamespaces.includes('cloud.push')) {
@@ -185,7 +186,7 @@ const renderScopedDts = (
     }
     if (sdkNamespaces.includes('webhooks')) {
       blocks.push(
-        '  webhooks: { emit(eventType: string, payload: Record<string, unknown>, opts?: { eventId?: string; isDev?: boolean }): Promise<unknown> }'
+        '  webhooks: { emit(eventType: string, payload: Record<string, unknown>, opts?: { eventId?: string; wait?: boolean }): Promise<unknown> }'
       )
     }
   }

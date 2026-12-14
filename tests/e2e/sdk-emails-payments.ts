@@ -260,7 +260,7 @@ export const registerSdkEmailsPaymentsSuite = (): void => {
         assert.equal(sendRes1.data.status, 'sent')
         assert.equal(sendRes1.data.deduplicated, undefined)
 
-        const directDedup = await corge.emails.send(baseEmail, { userId: state.testAuthUserId })
+        const directDedup = await corge.emails.send(baseEmail, { userId: 'admin' })
         assert.equal(directDedup.emailId, sendRes1.data.emailId)
         assert.equal(directDedup.deduplicated, true)
 

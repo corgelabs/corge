@@ -15,11 +15,10 @@ const devBootstrapPlugin = (cwd: string): Plugin => ({
 
     b.onLoad({ filter: /^virtual:corge-dev-entry$/, namespace: 'corge-dev' }, () => ({
       contents: [
-        "import { EventEmitter } from 'node:events'",
         "import { serve } from '@hono/node-server'",
         "import { devApp } from './src/index'",
-        'EventEmitter.defaultMaxListeners = 100',
-        'const port = Number(process.env.PORT ?? 8080)',
+        'const rawPort = Number(process.env.PORT)',
+        'const port = Number.isFinite(rawPort) && rawPort > 0 ? rawPort : 8080',
         'serve({ fetch: devApp.fetch, port })'
       ].join('\n'),
       loader: 'ts',
@@ -55,9 +54,27 @@ export const runDevServer = async (cwd = process.cwd()): Promise<void> => {
     stdio: 'inherit'
   })
 
+  let shuttingDown = false
   const cleanup = async (code: number) => {
+    if (shuttingDown) return
+    shuttingDown = true
     try {
-      child.kill('SIGTERM')
+      if (child.exitCode === null && !child.killed) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(() => {
+            try {
+              child.kill('SIGKILL')
+            } catch {}
+            resolve()
+          }, 3_000)
+          timer.unref?.()
+          child.once('close', () => {
+            clearTimeout(timer)
+            resolve()
+          })
+          child.kill('SIGTERM')
+        })
+      }
       await ctx.dispose()
     } catch {}
     process.exit(code)

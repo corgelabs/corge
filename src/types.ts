@@ -7,14 +7,27 @@ export type {
   AuthEmailVariables,
   AuthFlowConfigSpec,
   AuthFlowEmailHook,
+  AuthorizationDetail,
   CorgeConfig,
+  CsrfConfig,
   DbAction,
   DbRole,
+  DpopConfig,
+  DpopJtiReplayStore,
+  DpopMode,
+  DpopNoncePolicy,
+  DpopOidcNonceBinding,
+  DpopRoutePolicy,
+  DpopSigningAlg,
+  DpopTokenTransport,
   EmailProvider,
   EmailsConfig,
   McpConfig,
   McpMode,
-  PaymentsConfig
+  OidcProviderConfig,
+  PaymentsConfig,
+  StepUpConfig,
+  StepUpRequirement
 } from './config'
 export type { CorgeInternals, CorgeRuntimeState } from './index'
 export type {
@@ -105,7 +118,22 @@ export type {
   SignedUploadInput,
   SignedUploadUrlResult
 } from './files'
-export type { AuthUser } from './auth'
+export type {
+  AuthUser,
+  BackchannelLogoutResult,
+  CreateDpopProofOptions,
+  DpopNonceIssueResult,
+  OidcTestJwk,
+  RefreshTokenResult,
+  SessionIssuanceResult,
+  SocialLinkInput,
+  StepUpTicketInput,
+  StepUpTicketResult,
+  VerifiedDpopJwt,
+  VerifiedDpopProof,
+  VerifyDpopJwtOptions,
+  VerifyDpopProofOptions
+} from './auth'
 export type {
   AgentConfig,
   AskAgentOptions,

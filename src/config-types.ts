@@ -17,19 +17,25 @@ export type RbacConfig = {
 
 export interface AppBindings {
   SDK_API_KEY: string
+  DPOP_NONCE_SECRET?: string
+  AUTH_SIGNING_KEY?: string
   GEMINI_API_KEY: string
   ANTHROPIC_API_KEY: string
   OPENAI_API_KEY: string
   JINA_API_KEY: string
   WEB_API_KEY: string
   RESEND_API_KEY: string
+  RESEND_SANDBOX_API_KEY?: string
   RESEND_WEBHOOK_SECRET: string
+  RESEND_SANDBOX_WEBHOOK_SECRET?: string
   POSTMARK_API_KEY: string
   POSTMARK_SANDBOX_API_KEY?: string
   POSTMARK_WEBHOOK_SECRET: string
+  POSTMARK_SANDBOX_WEBHOOK_SECRET?: string
   MAILTRAP_API_KEY: string
   MAILTRAP_SANDBOX_API_KEY?: string
   MAILTRAP_WEBHOOK_SECRET: string
+  MAILTRAP_SANDBOX_WEBHOOK_SECRET?: string
   STRIPE_API_KEY: string
   STRIPE_SANDBOX_API_KEY: string
   STRIPE_WEBHOOK_SECRET: string
@@ -46,9 +52,81 @@ export interface AppBindings {
   [key: string]: string | boolean | undefined
 }
 
+export interface AuthorizationDetail {
+  type: string
+  locations?: readonly string[]
+  actions?: readonly string[]
+  datatypes?: readonly string[]
+  identifier?: string
+  [key: string]: unknown
+}
+
+export type DpopSigningAlg = 'ES256' | 'ES384' | 'ES512' | 'EdDSA' | 'PS256' | 'RS256'
+export type DpopMode = 'required' | 'optional' | 'off'
+export type DpopRoutePolicy = 'required' | 'optional' | 'exempt'
+export type DpopNoncePolicy = 'required' | 'issuance-and-strict' | 'optional' | 'off'
+export type DpopJtiReplayStore = 'strict-only' | 'all' | 'memory'
+export type DpopOidcNonceBinding = 'optional' | 'required' | 'off'
+export type DpopTokenTransport = 'cookie' | 'dpop' | 'both'
+
+export interface DpopConfig {
+  mode: DpopMode
+  noncePolicy: DpopNoncePolicy
+  jtiReplayStore: DpopJtiReplayStore
+  oidcNonceBinding: DpopOidcNonceBinding
+  allowedAlgs: readonly DpopSigningAlg[]
+  allowMasterKeyWithoutDpop: boolean
+  nonceWindowSeconds: number
+  maxProofAgeSeconds: number
+  clockSkewSeconds: number
+  jtiCacheMaxSize: number
+  publicOrigins?: readonly (string | RegExp)[]
+  htuPathPrefix?: string
+}
+
+export interface CsrfConfig {
+  enforceOrigin: boolean
+  enforceContentType: boolean
+}
+
+export interface StepUpRequirement {
+  maxAgeSeconds?: number
+  acrValues?: readonly string[]
+  singleUseAction?: string
+  authorizationDetail?: {
+    type: string
+    action?: string
+    location?: string
+    identifier?: string
+  }
+}
+
+export interface StepUpConfig {
+  defaultMaxAgeSeconds: number
+  allowedAcrValues: readonly string[]
+  ticketTtlSeconds: number
+}
+
+export interface OidcProviderConfig {
+  issuer: string
+  jwksUrl: string
+  clientIds: readonly string[]
+  allowedAlgs?: readonly ('RS256' | 'ES256' | 'ES384' | 'PS256' | 'EdDSA')[]
+}
+
 export interface AppEnv {
   Bindings: AppBindings
-  Variables: { userId: string; userRole: DbRole }
+  Variables: {
+    userId: string
+    userRole: DbRole
+    dpopJkt?: string
+    authTime?: number
+    acr?: string
+    sid?: string
+    familyId?: string
+    tokenType?: 'DPoP' | 'Bearer' | 'Cookie' | 'MasterKey'
+    authorizationDetails?: readonly AuthorizationDetail[]
+  }
 }
 
 export interface RateLimitSpec {
@@ -300,6 +378,10 @@ export interface CorgeConfig {
   mcp: McpConfig
   auth: {
     sessionCookie: string
+    refreshCookie: string
+    accessTokenTtlMs: number
+    refreshTokenTtlMs: number
+    refreshGracePeriodMs: number
     sessionExpiresInMs: number
     tokenCacheTtlMs: number
     tokenCacheMaxSize: number
@@ -308,7 +390,12 @@ export interface CorgeConfig {
     oauth?: {
       googleClientIds?: string[]
       appleClientIds?: string[]
+      autoLinkVerifiedEmail?: boolean
+      providers?: Record<string, OidcProviderConfig>
     }
+    dpop: DpopConfig
+    csrf: CsrfConfig
+    stepUp: StepUpConfig
   }
   emails: EmailsConfig
   payments: PaymentsConfig

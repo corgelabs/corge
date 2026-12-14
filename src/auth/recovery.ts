@@ -2,6 +2,7 @@ import { randomBytes, randomInt } from 'node:crypto'
 import type { UserRecord } from 'firebase-admin/auth'
 import type { EntryId } from '../db'
 import type { Corge } from '../index'
+import { constantTimeEqual, normalizeDate } from '../utils'
 import {
   completeAccountRecoveryBody,
   forgotPasswordBody,
@@ -16,13 +17,14 @@ import {
   type ForgotPasswordInput,
   type InitiateAccountRecoveryInput,
   type ResetPasswordInput,
+  type SessionIssuanceResult,
   type SetRecoveryEmailInput,
   type TransactionalEmailPayload,
   type VerifyEmailInput,
   type VerifyRecoveryEmailInput
 } from './schema'
-import type { AuthSessionEngine } from './session'
-import { hashToken, normalizeDate, safeEqualHex } from './utils'
+import type { AuthSessionEngine, SessionIssuanceOpts } from './session'
+import { hashToken } from './utils'
 
 export class AuthRecoveryEngine {
   readonly #corge: Corge
@@ -83,7 +85,8 @@ export class AuthRecoveryEngine {
     userId: EntryId,
     purpose: AuthTokenPurpose,
     expectedTargetEmail: string,
-    codeOrToken: string
+    codeOrToken: string,
+    hideDetails = false
   ): Promise<void> => {
     const db = this.#corge.db.firestore()
     const docRef = db.collection('auth_tokens').doc(`${userId}_${purpose}`)
@@ -113,8 +116,8 @@ export class AuthRecoveryEngine {
       const urlTokenHash = typeof data.urlTokenHash === 'string' ? data.urlTokenHash : ''
       const matches =
         targetEmail === normalizedExpected &&
-        (safeEqualHex(candidateHash, tokenHash) ||
-          (Boolean(urlTokenHash) && safeEqualHex(candidateHash, urlTokenHash)))
+        (constantTimeEqual(candidateHash, tokenHash) ||
+          (Boolean(urlTokenHash) && constantTimeEqual(candidateHash, urlTokenHash)))
 
       if (!matches) {
         const nextAttempts = attempts + 1
@@ -132,6 +135,9 @@ export class AuthRecoveryEngine {
     })
 
     if (outcome === 'valid') return
+    if (hideDetails) {
+      this.#corge.errors.httpError(400, 'Invalid or expired verification code', 'INVALID_OR_EXPIRED_TOKEN')
+    }
     if (outcome === 'expired') this.#corge.errors.httpError(400, 'Verification token has expired', 'TOKEN_EXPIRED')
     if (outcome === 'max_attempts') {
       this.#corge.errors.httpError(
@@ -140,13 +146,20 @@ export class AuthRecoveryEngine {
         'TOKEN_MAX_ATTEMPTS_EXCEEDED'
       )
     }
-    this.#corge.errors.httpError(400, 'Invalid or expired verification code', 'INVALID_TOKEN')
+    this.#corge.errors.httpError(400, 'Invalid or expired verification code', 'INVALID_OR_EXPIRED_TOKEN')
+  }
+
+  #unconsumeAuthToken = async (userId: EntryId, purpose: AuthTokenPurpose): Promise<void> => {
+    await this.#corge.db
+      .firestore()
+      .collection('auth_tokens')
+      .doc(`${userId}_${purpose}`)
+      .update({ consumedAt: null, deleted: false, updatedAt: new Date() })
+      .catch(() => {})
   }
 
   #requireUserByEmail = async (
     email: string,
-    errMessage: string,
-    errCode: string,
     rejectDisabled = false
   ): Promise<{ user: UserRecord; normalizedEmail: string }> => {
     const normalizedEmail = email.trim().toLowerCase()
@@ -155,20 +168,9 @@ export class AuthRecoveryEngine {
       .getUserByEmail(normalizedEmail)
       .catch(() => undefined)
     if (!user || !user.email || (rejectDisabled && user.disabled)) {
-      return this.#corge.errors.httpError(400, errMessage, errCode)
+      return this.#corge.errors.httpError(400, 'Invalid or expired verification code', 'INVALID_OR_EXPIRED_TOKEN')
     }
     return { user, normalizedEmail }
-  }
-
-  #revokeAllUserSessions = async (uid: EntryId): Promise<void> => {
-    this.#session.evictUserTokens(uid)
-    await Promise.all([
-      this.#session.recordRevocation(uid, this.#corge.env.isDev),
-      this.#session
-        .getAuth()
-        .revokeRefreshTokens(uid)
-        .catch(() => {})
-    ])
   }
 
   sendVerificationEmail = async (
@@ -187,26 +189,16 @@ export class AuthRecoveryEngine {
     return { sent: true, expiresInMinutes }
   }
 
-  #consumeAndUpsertMeta = async (
-    uid: EntryId,
-    purpose: AuthTokenPurpose,
-    targetEmail: string,
-    codeOrToken: string,
-    metaPatch: Parameters<AuthSessionEngine['upsertUserAuthMeta']>[1]
-  ): Promise<void> => {
-    await this.#consumeAuthToken(uid, purpose, targetEmail, codeOrToken)
-    await this.#session.upsertUserAuthMeta(uid, metaPatch, this.#corge.env.isDev)
-  }
-
   verifyEmail = async (raw: VerifyEmailInput): Promise<{ verified: true; userId: string }> => {
     const { email, codeOrToken } = verifyEmailBody.parse(raw)
-    const { user, normalizedEmail } = await this.#requireUserByEmail(
-      email,
-      'Invalid email or verification token',
-      'INVALID_TOKEN'
-    )
-    await this.#consumeAuthToken(user.uid, 'verify_email', user.email!, codeOrToken)
-    await this.#session.getAuth().updateUser(user.uid, { emailVerified: true })
+    const { user, normalizedEmail } = await this.#requireUserByEmail(email, true)
+    await this.#consumeAuthToken(user.uid, 'verify_email', user.email!, codeOrToken, true)
+    try {
+      await this.#session.getAuth().updateUser(user.uid, { emailVerified: true })
+    } catch (err) {
+      await this.#unconsumeAuthToken(user.uid, 'verify_email')
+      throw err
+    }
     await this.#session.upsertUserAuthMeta(
       user.uid,
       { email: normalizedEmail, emailVerified: true },
@@ -231,10 +223,15 @@ export class AuthRecoveryEngine {
 
   resetPassword = async (raw: ResetPasswordInput): Promise<{ reset: true }> => {
     const { email, codeOrToken, newPassword } = resetPasswordBody.parse(raw)
-    const { user } = await this.#requireUserByEmail(email, 'Invalid email or reset token', 'INVALID_TOKEN')
-    await this.#consumeAuthToken(user.uid, 'reset_password', user.email!, codeOrToken)
-    await this.#session.getAuth().updateUser(user.uid, { password: newPassword })
-    await this.#revokeAllUserSessions(user.uid)
+    const { user } = await this.#requireUserByEmail(email, true)
+    await this.#consumeAuthToken(user.uid, 'reset_password', user.email!, codeOrToken, true)
+    try {
+      await this.#session.getAuth().updateUser(user.uid, { password: newPassword })
+    } catch (err) {
+      await this.#unconsumeAuthToken(user.uid, 'reset_password')
+      throw err
+    }
+    await this.#session.revokeUserSessions(user.uid, this.#corge.env.isDev, { throwOnAuthError: true })
     return { reset: true }
   }
 
@@ -250,6 +247,9 @@ export class AuthRecoveryEngine {
       .getUser(userId)
       .catch(() => undefined)
     if (!user) return this.#corge.errors.httpError(404, 'User not found', 'NOT_FOUND')
+    if (!user.emailVerified) {
+      return this.#corge.errors.httpError(403, 'Primary email must be verified before setting a recovery email', 'EMAIL_NOT_VERIFIED')
+    }
 
     const primaryEmail = (user.email ?? '').trim().toLowerCase()
     if (primaryEmail && normalizedRecovery === primaryEmail) {
@@ -284,7 +284,19 @@ export class AuthRecoveryEngine {
   ): Promise<{ recoveryEmail: string; recoveryEmailVerified: true; verified: true }> => {
     if (!userId) return this.#corge.errors.httpError(401, 'Unauthorized', 'UNAUTHORIZED')
     const { codeOrToken } = verifyRecoveryEmailBody.parse(raw)
-    const meta = await this.#session.getUserAuthMeta(userId, this.#corge.env.isDev)
+    const isDev = Boolean(this.#corge.env.isDev)
+    const user = await this.#session
+      .getAuth()
+      .getUser(userId)
+      .catch(() => undefined)
+    if (!user || !user.emailVerified) {
+      return this.#corge.errors.httpError(
+        403,
+        'Primary email must be verified before verifying a recovery email',
+        'EMAIL_NOT_VERIFIED'
+      )
+    }
+    const meta = await this.#session.getUserAuthMeta(userId, isDev)
     if (!meta?.recoveryEmail) {
       return this.#corge.errors.httpError(
         400,
@@ -292,10 +304,19 @@ export class AuthRecoveryEngine {
         'MISSING_RECOVERY_EMAIL'
       )
     }
-    await this.#consumeAndUpsertMeta(userId, 'verify_recovery_email', meta.recoveryEmail, codeOrToken, {
-      recoveryEmailVerified: true
+    const expectedRecovery = meta.recoveryEmail
+    await this.#consumeAuthToken(userId, 'verify_recovery_email', expectedRecovery, codeOrToken)
+    const db = this.#corge.db.firestore(isDev)
+    const metaRef = db.collection('user_auth_meta').doc(userId)
+    await db.runTransaction(async (tx) => {
+      const snap = await tx.get(metaRef)
+      const current = snap.data() as { recoveryEmail?: string } | undefined
+      if (current?.recoveryEmail !== expectedRecovery) {
+        this.#corge.errors.httpError(409, 'Recovery email changed during verification', 'RECOVERY_EMAIL_CHANGED')
+      }
+      tx.set(metaRef, { recoveryEmailVerified: true, updatedAt: new Date() }, { merge: true })
     })
-    return { recoveryEmail: meta.recoveryEmail, recoveryEmailVerified: true, verified: true }
+    return { recoveryEmail: expectedRecovery, recoveryEmailVerified: true, verified: true }
   }
 
   initiateAccountRecovery = async (raw: InitiateAccountRecoveryInput): Promise<{ initiated: true }> => {
@@ -321,46 +342,60 @@ export class AuthRecoveryEngine {
   }
 
   completeAccountRecovery = async (
-    raw: CompleteAccountRecoveryInput
-  ): Promise<{ user: AuthUser; sessionCookie: string }> => {
-    const { primaryEmail, recoveryEmail, codeOrToken, newPrimaryEmail, newPassword } =
+    raw: CompleteAccountRecoveryInput,
+    issuanceOpts?: SessionIssuanceOpts
+  ): Promise<SessionIssuanceResult> => {
+    const { primaryEmail, recoveryEmail, codeOrToken, newPrimaryEmail, newPassword, tokenMode } =
       completeAccountRecoveryBody.parse(raw)
     const normPrimary = primaryEmail.trim().toLowerCase()
     const normRecovery = recoveryEmail.trim().toLowerCase()
     const normNewPrimary = newPrimaryEmail.trim().toLowerCase()
 
-    const { user } = await this.#requireUserByEmail(
-      normPrimary,
-      'Invalid account recovery request or token',
-      'INVALID_RECOVERY_REQUEST',
-      true
-    )
+    const { user } = await this.#requireUserByEmail(normPrimary, true)
     if ((user.email ?? '').trim().toLowerCase() !== normPrimary) {
-      return this.#corge.errors.httpError(400, 'Invalid account recovery request or token', 'INVALID_RECOVERY_REQUEST')
+      return this.#corge.errors.httpError(400, 'Invalid or expired verification code', 'INVALID_OR_EXPIRED_TOKEN')
     }
 
     const meta = await this.#session.getUserAuthMeta(user.uid, this.#corge.env.isDev)
     if (!meta || meta.recoveryEmail !== normRecovery || meta.recoveryEmailVerified !== true) {
-      return this.#corge.errors.httpError(400, 'Invalid account recovery request or token', 'INVALID_RECOVERY_REQUEST')
+      return this.#corge.errors.httpError(400, 'Invalid or expired verification code', 'INVALID_OR_EXPIRED_TOKEN')
     }
 
-    await this.#consumeAuthToken(user.uid, 'account_recovery', normRecovery, codeOrToken)
-    await this.#session.getAuth().updateUser(user.uid, {
-      email: normNewPrimary,
-      emailVerified: false,
-      ...(newPassword ? { password: newPassword } : {})
-    })
+    await this.#consumeAuthToken(user.uid, 'account_recovery', normRecovery, codeOrToken, true)
+    try {
+      await this.#session.getAuth().updateUser(user.uid, {
+        email: normNewPrimary,
+        emailVerified: false,
+        password: newPassword ?? randomBytes(32).toString('base64url')
+      })
+    } catch (err) {
+      await this.#unconsumeAuthToken(user.uid, 'account_recovery')
+      if ((err as { code?: string } | undefined)?.code === 'auth/email-already-exists') {
+        return this.#corge.errors.httpError(409, 'Email address is already in use', 'EMAIL_EXISTS')
+      }
+      throw err
+    }
     await this.#session.upsertUserAuthMeta(
       user.uid,
-      { email: normNewPrimary, emailVerified: false },
+      {
+        email: normNewPrimary,
+        emailVerified: false,
+        linkedProviders: [],
+        providerKeys: [],
+        recoveryEmailVerified: false
+      },
       this.#corge.env.isDev
     )
-    await this.#revokeAllUserSessions(user.uid)
+    await this.#session.revokeUserSessions(user.uid, this.#corge.env.isDev, { throwOnAuthError: true })
     await this.#issueAuthToken(user.uid, 'verify_email', normNewPrimary, this.#corge.config.emails.otpTtlMinutes)
 
-    return this.#session.mintSessionForUid(user.uid, {
-      email: normNewPrimary,
-      emailVerified: false
-    })
+    return this.#session.mintSessionForUid(
+      user.uid,
+      {
+        email: normNewPrimary,
+        emailVerified: false
+      },
+      { ...issuanceOpts, ...(tokenMode ? { tokenMode } : {}), acr: 'pwd' }
+    )
   }
 }

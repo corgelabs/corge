@@ -4,8 +4,6 @@ export {
   buildAdvisoryLockKey,
   collectCloudDbSecrets,
   mergeAliasConfig,
-  readEnvValue,
   resolveCloudDbPoolConfig,
-  resolveEnvScopedKey,
   resolvePemValue
 } from './utils'

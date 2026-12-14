@@ -89,6 +89,14 @@ export const registerAuthSuite = (): void => {
       )
       assert.equal(unblockRes.status, 200)
       assert.deepEqual(unblockRes.data, { userId: state.testAuthUserId, blocked: false })
+
+      const reSignInRes = await postRaw(
+        '/api/auth/sign-in/email',
+        { email: testEmail, password: testPassword },
+        { headers: { origin: BASE_URL }, label: 're-sign-in-after-unblock' }
+      )
+      assert.equal(reSignInRes.status, 200)
+      state.initialEmailCookie = extractCookieHeader(reSignInRes)
     })
 
     test('POST /api/auth/custom-token, POST /api/auth/session & GET /api/auth/session — custom token RBAC, ID token & session cookie', async () => {
@@ -211,7 +219,7 @@ export const registerAuthSuite = (): void => {
             { label: `bad-verify-${attempt}` }
           )
           assert.equal(badVerifyRes.status, 400)
-          if (attempt === 5) assert.equal(badVerifyRes.data.code, 'TOKEN_MAX_ATTEMPTS_EXCEEDED')
+          if (attempt === 5) assert.equal(badVerifyRes.data.code, 'INVALID_OR_EXPIRED_TOKEN')
         }
 
         const exhaustedRes = await postRaw(
@@ -251,6 +259,15 @@ export const registerAuthSuite = (): void => {
         }
 
         let appleCreatedUserId = ''
+        const prevOauth = { ...corge.config.auth.oauth }
+        corge.define.config({
+          auth: {
+            oauth: {
+              googleClientIds: [...(prevOauth.googleClientIds ?? []), 'test-google-client'],
+              appleClientIds: [...(prevOauth.appleClientIds ?? []), 'com.example.capacitor']
+            }
+          }
+        })
         try {
           const googleSub = `google_sub_${Date.now()}`
           const googleIdToken = signTestJwt({
@@ -261,10 +278,27 @@ export const registerAuthSuite = (): void => {
           const googleSignInRes = await postRaw(
             '/api/auth/sign-in/social',
             { provider: 'google', idToken: googleIdToken },
-            { headers: { origin: BASE_URL }, label: 'social-google-link' }
+            { headers: { origin: BASE_URL }, label: 'social-google-collision-409' }
           )
-          assert.equal(googleSignInRes.status, 200)
-          const googleUser = (await googleSignInRes.json()) as {
+          assert.equal(googleSignInRes.status, 409)
+
+          const googleLinkRes = await postRaw(
+            '/api/auth/social/link',
+            { provider: 'google', idToken: googleIdToken },
+            { headers: userHeaders(), label: 'social-google-manual-link' }
+          )
+          assert.equal(googleLinkRes.status, 200)
+          const googleSignInFresh = signTestJwt({
+            iss: 'https://accounts.google.com', sub: googleSub, aud: 'test-google-client',
+            email: testEmail, email_verified: true, name: 'E2E User', picture: 'https://example.com/avatar.png', jti: 'e2e_g_2'
+          })
+          const googleLinkedLogin = await postRaw(
+            '/api/auth/sign-in/social',
+            { provider: 'google', idToken: googleSignInFresh },
+            { headers: { origin: BASE_URL }, label: 'social-google-linked-login' }
+          )
+          assert.equal(googleLinkedLogin.status, 200)
+          const googleUser = (await googleLinkedLogin.json()) as {
             id: string; email: string; emailVerified: boolean
             linkedProviders?: { provider: string; providerUserId: string }[]
           }
@@ -310,6 +344,7 @@ export const registerAuthSuite = (): void => {
           assert.equal(appleUser2.id, appleCreatedUserId)
           assert.equal(appleUser2.name, 'Apple First-Auth Name')
         } finally {
+          corge.config.auth.oauth = prevOauth
           corge.internals.auth.registerTestOidcPublicKey(null)
           if (appleCreatedUserId) {
             await postRaw(

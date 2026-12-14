@@ -40,18 +40,21 @@ const resolveWebUrl = (
   isDev: boolean
 ): URL | undefined => {
   const raw = webLink?.trim() || link?.trim()
-  if (!raw) return undefined
-  if (/^https?:\/\//i.test(raw)) {
+  if (!raw || raw.startsWith('//')) return undefined
+  if (/^https:\/\//i.test(raw)) {
     try {
       return new URL(raw)
     } catch {
       return undefined
     }
   }
+  if (/^[a-z][a-z0-9+.-]*:/i.test(raw)) return undefined
   const base = resolveEnvScopedKey(cfg.webBaseUrl, isDev)
   if (!base) return undefined
   try {
-    return new URL(raw.startsWith('/') ? raw : `/${raw}`, base)
+    const baseUrl = new URL(base)
+    const resolved = new URL(raw.startsWith('/') ? raw : `/${raw}`, baseUrl)
+    return resolved.origin === baseUrl.origin ? resolved : undefined
   } catch {
     return undefined
   }
@@ -75,7 +78,8 @@ export const buildFcmV1Payload = (
       ...(input.data && Object.keys(input.data).length > 0 ? { data: input.data } : {}),
       apns: {
         headers: {
-          'apns-priority': silent ? '5' : '10'
+          'apns-priority': silent ? '5' : '10',
+          'apns-push-type': silent ? 'background' : 'alert'
         },
         payload: {
           aps: {
@@ -111,7 +115,7 @@ export const buildFcmV1Payload = (
                 ...(cfg.defaultBadgeUrl ? { badge: cfg.defaultBadgeUrl } : {})
               },
               fcm_options: { link: webUrl.href },
-              data: { intent_link: `${webUrl.pathname}${webUrl.search}${webUrl.hash}` }
+              data: { ...(input.data ?? {}), intent_link: `${webUrl.pathname}${webUrl.search}${webUrl.hash}` }
             }
           }
         : {})

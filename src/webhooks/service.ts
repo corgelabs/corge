@@ -4,27 +4,21 @@ import type { AppEnv } from '../config'
 import type { DbListOptions, SelectModel } from '../db'
 import type { Corge } from '../index'
 import type { WorkflowRuntimeEntry } from '../tasks'
-import { assertSafePublicUrl, isSafePublicUrl, resolveScopedEnvMap } from '../utils'
 import {
-  WEBHOOK_DELIVER_WORKFLOW,
-  webhookDeliveryJobSchema,
-  type EmitWebhookOptions,
-  type EmitWebhookResult,
-  type EmitWebhookTargetResult,
-  type HmacVerifyResult,
-  type WebhookDeliveryJob,
-  type WebhookHmacSpec,
-  type WebhookHttpTransport,
-  type WebhookTargetDefinition,
-  type WebhookTargetsMap
+  assertSafePublicUrl,
+  isDnsResolutionTransientError,
+  isSafePublicUrl,
+  resolveScopedEnvMap,
+  withEnvIsDev
+} from '../utils'
+import {
+  WEBHOOK_DELIVER_WORKFLOW, webhookDeliveryJobSchema, type EmitWebhookOptions, type EmitWebhookResult,
+  type EmitWebhookTargetResult, type HmacVerifyResult, type WebhookDeliveryJob, type WebhookHmacSpec,
+  type WebhookHttpTransport, type WebhookTargetDefinition, type WebhookTargetsMap
 } from './schema'
 import {
-  buildWebhookDeliveryDocId,
-  matchesEventPattern,
-  resolveHmacSecret,
-  resolveWebhookTargetUrl,
-  signHmacRequest,
-  verifyHmacRequest
+  buildWebhookDeliveryDocId, defaultFetchTransport, extractWebhookHttpStatus, matchesEventPattern,
+  resolveHmacSecret, resolveWebhookTargetUrl, signHmacRequest, testDeliveredKey, verifyHmacRequest
 } from './utils'
 
 const DELIVERY_LEASE_MS = 5 * 60_000
@@ -34,17 +28,10 @@ const testDeliveredIds = new Set<string>()
 
 export const registerWebhooks = (targets: WebhookTargetsMap, reset = false): void => {
   if (reset) webhookTargetsRegistry.clear()
-  for (const [name, def] of Object.entries(targets)) {
-    webhookTargetsRegistry.set(name, def)
-  }
+  for (const [name, def] of Object.entries(targets)) webhookTargetsRegistry.set(name, def)
 }
 
 export const getRegisteredWebhooks = (): WebhookTargetsMap => Object.fromEntries(webhookTargetsRegistry)
-
-const defaultFetchTransport: WebhookHttpTransport = async (url, init) => {
-  const res = await fetch(url, init)
-  return { ok: res.ok, status: res.status, text: () => res.text() }
-}
 
 export class WebhooksService {
   readonly #corge: Corge
@@ -103,7 +90,7 @@ export class WebhooksService {
     envMap: Record<string, string | undefined>
   ): Record<string, string> => {
     const customHeaders = target.headers
-      ? target.headers({ env: this.#corge.env, isDev, eventType, eventId })
+      ? target.headers({ env: withEnvIsDev(this.#corge.env, isDev), isDev, eventType, eventId })
       : {}
     let hmacHeaders: Record<string, string> = {}
     if (target.hmac) {
@@ -123,6 +110,17 @@ export class WebhooksService {
     return { 'Content-Type': 'application/json', ...safeCustom, ...hmacHeaders }
   }
 
+  #assertDeliveryClaimActive = async (job: WebhookDeliveryJob, isDev: boolean): Promise<boolean> => {
+    if (testTransport) return true
+    try {
+      const snap = await this.#corge.db.firestore(isDev).collection('webhook_delivery').doc(job.deliveryId).get()
+      const existing = snap.exists ? snap.data() : undefined
+      if (existing?.status === 'delivered') return false
+      if (job.leaseId && existing?.leaseId && existing.leaseId !== job.leaseId) return false
+    } catch {}
+    return true
+  }
+
   #sendWebhookRequest = async (
     parsed: WebhookDeliveryJob,
     url: string,
@@ -139,17 +137,13 @@ export class WebhooksService {
     if (!res.ok) {
       const errBody = await res.text().catch(() => '')
       const msg = `Webhook ${parsed.target} HTTP ${res.status}${errBody ? `: ${errBody.slice(0, 250)}` : ''}`
-      await this.#updateDeliveryStatus(parsed.deliveryId, isDev, {
-        status: 'failed',
-        httpStatus: res.status,
-        lastError: msg
-      })
-      if (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) {
-        this.#corge.errors.nonRetryableError(msg, `WEBHOOK_HTTP_${res.status}`)
-      }
-      throw new Error(msg)
+      const err =
+        res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429
+          ? new this.#corge.errors.NonRetryableError(msg, `WEBHOOK_HTTP_${res.status}`)
+          : new Error(msg)
+      throw Object.assign(err, { webhookHttpStatus: res.status })
     }
-    await this.#updateDeliveryStatus(parsed.deliveryId, isDev, {
+    await this.#updateDeliveryStatus(parsed, isDev, {
       status: 'delivered',
       httpStatus: res.status,
       deliveredAt: new Date().toISOString()
@@ -164,12 +158,15 @@ export class WebhooksService {
     const target = webhookTargetsRegistry.get(parsed.target)
     const isDev = parsed.isDev ?? Boolean(this.#corge.env.isDev)
     if (!target) {
-      return this.#corge.errors.nonRetryableError(`Unknown webhook target: ${parsed.target}`, 'UNKNOWN_WEBHOOK_TARGET')
+      const msg = `Unknown webhook target: ${parsed.target}`
+      await this.#updateDeliveryStatus(parsed, isDev, { status: 'failed', lastError: msg })
+      return this.#corge.errors.nonRetryableError(msg, 'UNKNOWN_WEBHOOK_TARGET')
     }
+    if (!(await this.#assertDeliveryClaimActive(parsed, isDev))) return { delivered: false, skipped: true }
     const envMap = resolveScopedEnvMap(this.#corge.env)
     const url = resolveWebhookTargetUrl(target, isDev, envMap)
     if (!url) {
-      await this.#updateDeliveryStatus(parsed.deliveryId, isDev, {
+      await this.#updateDeliveryStatus(parsed, isDev, {
         status: 'failed',
         lastError: `Target "${parsed.target}" URL is not configured`
       })
@@ -177,53 +174,82 @@ export class WebhooksService {
     }
     if (!isSafePublicUrl(url)) {
       const msg = `Unsafe or non-public webhook URL rejected: ${url}`
-      await this.#updateDeliveryStatus(parsed.deliveryId, isDev, { status: 'failed', lastError: msg })
+      await this.#updateDeliveryStatus(parsed, isDev, { status: 'failed', lastError: msg })
       return this.#corge.errors.nonRetryableError(msg, 'UNSAFE_WEBHOOK_URL')
     }
+    const isAsyncQueueRetry =
+      !testTransport &&
+      this.#corge.config.tasks.useCloudTasks &&
+      this.#corge.internals.workflows.getActiveWorkflowStore()?.workflow.workflowName === WEBHOOK_DELIVER_WORKFLOW
     try {
       await assertSafePublicUrl(url, { skipDns: Boolean(testTransport) })
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
-      await this.#updateDeliveryStatus(parsed.deliveryId, isDev, { status: 'failed', lastError: msg })
+      const isDnsTransient = isDnsResolutionTransientError(err)
+      await this.#updateDeliveryStatus(parsed, isDev, {
+        status: isDnsTransient && isAsyncQueueRetry ? 'queued' : 'failed',
+        lastError: msg
+      })
+      if (isDnsTransient) throw err
       return this.#corge.errors.nonRetryableError(msg, 'UNSAFE_WEBHOOK_URL')
     }
 
     const rawBody = JSON.stringify(parsed.payload)
-    const headers = this.#buildDeliveryHeaders(
-      target,
-      parsed.target,
-      url,
-      rawBody,
-      isDev,
-      parsed.eventType,
-      parsed.eventId,
-      envMap
-    )
-    await this.#corge.internals.resilience.acquireLimit('webhooks')
-    const breakerKey = target.breakerKey ?? `webhook-${parsed.target}`
-    const exec = () => this.#sendWebhookRequest(parsed, url, headers, rawBody, target, isDev)
-    if (testTransport) return exec()
-    return this.#corge.internals.resilience.circuitBreaker(breakerKey, exec, undefined, { isDev })
+    try {
+      const headers = this.#buildDeliveryHeaders(target, parsed.target, url, rawBody, isDev, parsed.eventType, parsed.eventId, envMap)
+      await this.#corge.internals.resilience.acquireLimit('webhooks')
+      const breakerKey = target.breakerKey ?? `webhook-${parsed.target}`
+      const exec = () => this.#sendWebhookRequest(parsed, url, headers, rawBody, target, isDev)
+      return testTransport ? await exec() : await this.#corge.internals.resilience.circuitBreaker(breakerKey, exec, undefined, { isDev })
+    } catch (err) {
+      if (testTransport) testDeliveredIds.delete(testDeliveredKey(parsed.deliveryId, isDev))
+      const msg = err instanceof Error ? err.message : String(err)
+      const httpStatus = extractWebhookHttpStatus(err)
+      const keepLeaseForRetry = isAsyncQueueRetry && !this.#corge.errors.isNonRetryableError(err)
+      await this.#updateDeliveryStatus(parsed, isDev, {
+        status: keepLeaseForRetry ? 'queued' : 'failed',
+        ...(httpStatus !== undefined ? { httpStatus } : {}),
+        lastError: msg
+      })
+      throw err
+    }
   }
 
   #updateDeliveryStatus = async (
-    deliveryId: string,
+    job: WebhookDeliveryJob,
     isDev: boolean,
     patch: { status: 'queued' | 'delivered' | 'failed'; httpStatus?: number; lastError?: string; deliveredAt?: string }
   ): Promise<void> => {
     if (testTransport) return
     try {
-      const ref = this.#corge.db.firestore(isDev).collection('webhook_delivery').doc(deliveryId)
-      const snap = await ref.get()
-      const prevAttempts = typeof snap.data()?.attempts === 'number' ? (snap.data()!.attempts as number) : 0
-      await ref.set(
-        {
-          attempts: prevAttempts + 1,
-          ...patch,
-          updatedAt: new Date()
-        },
-        { merge: true }
-      )
+      const db = this.#corge.db.firestore(isDev)
+      const ref = db.collection('webhook_delivery').doc(job.deliveryId)
+      await db.runTransaction(async (tx) => {
+        const snap = await tx.get(ref)
+        const existing = snap.exists ? snap.data() : undefined
+        if (existing?.status === 'delivered') return
+        if (job.leaseId && existing?.leaseId && existing.leaseId !== job.leaseId) return
+        const now = new Date()
+        const prevAttempts = typeof existing?.attempts === 'number' ? (existing.attempts as number) : 0
+        tx.set(
+          ref,
+          {
+            id: job.deliveryId,
+            deleted: false,
+            eventId: job.eventId,
+            eventType: job.eventType,
+            target: job.target,
+            attempts: prevAttempts + 1,
+            ...(patch.status === 'failed' ? { leaseUntilMs: 0, leaseId: '' } : {}),
+            ...(patch.status === 'queued' ? { leaseUntilMs: now.getTime() + DELIVERY_LEASE_MS } : {}),
+            ...(patch.status !== 'failed' && job.leaseId ? { leaseId: job.leaseId } : {}),
+            ...patch,
+            createdAt: existing?.createdAt ?? now,
+            updatedAt: now
+          },
+          { merge: true }
+        )
+      })
     } catch {
       // Delivery status audit is best-effort when running without a live Firestore emulator.
     }
@@ -236,12 +262,15 @@ export class WebhooksService {
     target: string,
     isDev: boolean,
     dedupe: boolean
-  ): Promise<'claimed' | 'deduped'> => {
-    if (!dedupe) return 'claimed'
+  ): Promise<{ status: 'claimed'; leaseId: string } | { status: 'deduped' }> => {
+    const leaseId = randomUUID()
     if (testTransport) {
-      if (testDeliveredIds.has(deliveryId)) return 'deduped'
-      testDeliveredIds.add(deliveryId)
-      return 'claimed'
+      const key = testDeliveredKey(deliveryId, isDev)
+      if (dedupe) {
+        if (testDeliveredIds.has(key)) return { status: 'deduped' }
+        testDeliveredIds.add(key)
+      }
+      return { status: 'claimed', leaseId }
     }
     const db = this.#corge.db.firestore(isDev)
     const ref = db.collection('webhook_delivery').doc(deliveryId)
@@ -250,10 +279,11 @@ export class WebhooksService {
       const existing = snap.exists ? snap.data() : undefined
       const nowMs = Date.now()
       if (
-        existing?.status === 'delivered' ||
-        (existing?.status === 'queued' && typeof existing.leaseUntilMs === 'number' && existing.leaseUntilMs > nowMs)
+        dedupe &&
+        (existing?.status === 'delivered' ||
+          (existing?.status === 'queued' && typeof existing.leaseUntilMs === 'number' && existing.leaseUntilMs > nowMs))
       ) {
-        return 'deduped' as const
+        return { status: 'deduped' as const }
       }
       const now = new Date(nowMs)
       tx.set(ref, {
@@ -263,12 +293,13 @@ export class WebhooksService {
         eventType,
         target,
         status: 'queued',
+        leaseId,
         leaseUntilMs: nowMs + DELIVERY_LEASE_MS,
         attempts: typeof existing?.attempts === 'number' ? existing.attempts : 0,
         createdAt: existing?.createdAt ?? now,
         updatedAt: now
       })
-      return 'claimed' as const
+      return { status: 'claimed' as const, leaseId }
     })
   }
 
@@ -285,10 +316,13 @@ export class WebhooksService {
       envMap: Record<string, string | undefined>
     }
   ): Promise<EmitWebhookTargetResult> => {
-    const deliveryId = buildWebhookDeliveryDocId(ctx.eventId, targetName)
+    const deliveryId = ctx.dedupe
+      ? buildWebhookDeliveryDocId(ctx.eventId, targetName)
+      : buildWebhookDeliveryDocId(`${ctx.eventId}:${randomUUID().slice(0, 8)}`, targetName)
+    const scopedEnv = withEnvIsDev(this.#corge.env, ctx.isDev)
     const isEnabled =
       typeof targetDef.enabled === 'function'
-        ? targetDef.enabled({ env: this.#corge.env, isDev: ctx.isDev })
+        ? targetDef.enabled({ env: scopedEnv, isDev: ctx.isDev })
         : targetDef.enabled !== false
     if (!isEnabled) return { target: targetName, status: 'skipped', deliveryId, reason: 'DISABLED' }
 
@@ -296,7 +330,7 @@ export class WebhooksService {
     if (!url) return { target: targetName, status: 'skipped', deliveryId, reason: 'URL_NOT_CONFIGURED' }
 
     const claim = await this.#tryClaimDelivery(deliveryId, ctx.eventId, ctx.eventType, targetName, ctx.isDev, ctx.dedupe)
-    if (claim === 'deduped') return { target: targetName, status: 'deduped', deliveryId }
+    if (claim.status === 'deduped') return { target: targetName, status: 'deduped', deliveryId }
 
     const job: WebhookDeliveryJob = {
       deliveryId,
@@ -304,17 +338,28 @@ export class WebhooksService {
       eventType: ctx.eventType,
       target: targetName,
       payload: ctx.fullPayload,
-      isDev: ctx.isDev
+      isDev: ctx.isDev,
+      leaseId: claim.leaseId
     }
     const useAsyncQueue = !testTransport && this.#corge.config.tasks.useCloudTasks && !ctx.wait
     if (useAsyncQueue) {
-      const queued = (await this.#corge.internals.workflows.dispatch(
-        WEBHOOK_DELIVER_WORKFLOW,
-        (inp) => this.#deliverTarget(inp),
-        job,
-        { mode: 'workflow', dedupeKey: deliveryId, wait: false, userId: this.#corge.config.auth.adminUserId, userRole: 'admin' }
-      )) as { taskId?: string }
-      return { target: targetName, status: 'queued', deliveryId, ...(queued?.taskId ? { taskId: queued.taskId } : {}) }
+      try {
+        const adminId = this.#corge.config.auth.adminUserId
+        const queued = (await this.#corge
+          .withState({ env: scopedEnv, userId: adminId, role: 'admin' })
+          .internals.workflows.dispatch(WEBHOOK_DELIVER_WORKFLOW, (inp) => this.#deliverTarget(inp), job, {
+            mode: 'workflow',
+            dedupeKey: `${deliveryId}:${claim.leaseId}`,
+            wait: false,
+            userId: adminId,
+            userRole: 'admin'
+          })) as { taskId?: string }
+        return { target: targetName, status: 'queued', deliveryId, ...(queued?.taskId ? { taskId: queued.taskId } : {}) }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        await this.#updateDeliveryStatus(job, ctx.isDev, { status: 'failed', lastError: msg })
+        return { target: targetName, status: 'failed', deliveryId, reason: msg }
+      }
     }
     try {
       const res = await this.#deliverTarget(job)

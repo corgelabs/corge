@@ -46,20 +46,66 @@ export interface CorgeRuntimeState {
   userId: EntryId
   role: DbRole
   step?: StepRunner
+  taskChainDepth?: number
 }
 
-const corgeStorage = new AsyncLocalStorage<CorgeRuntimeState>()
+interface InternalCorgeState extends CorgeRuntimeState {
+  readonly __parent?: InternalCorgeState
+  readonly __owner?: Corge
+}
 
-const runWithCorge = <TResult>(state: CorgeRuntimeState, fn: () => Promise<TResult>): Promise<TResult> =>
-  corgeStorage.run(state, fn)
+const corgeStorage = new AsyncLocalStorage<InternalCorgeState>()
 
-const getActiveCorgeState = (): CorgeRuntimeState | undefined => corgeStorage.getStore()
+const pickPublicState = (state: CorgeRuntimeState): CorgeRuntimeState => ({
+  env: state.env,
+  userId: state.userId,
+  role: state.role,
+  ...(state.step !== undefined ? { step: state.step } : {}),
+  ...(state.taskChainDepth !== undefined ? { taskChainDepth: state.taskChainDepth } : {})
+})
+
+const findOwnerOverride = (active: InternalCorgeState, self: Corge): InternalCorgeState | undefined => {
+  let cur: InternalCorgeState | undefined = active
+  while (cur) {
+    if (cur.__owner === self) return cur
+    cur = cur.__parent
+  }
+  return undefined
+}
+
+const runWithCorge = <TResult>(
+  state: CorgeRuntimeState,
+  fn: () => Promise<TResult>,
+  owner?: Corge
+): Promise<TResult> => {
+  const parent = corgeStorage.getStore()
+  const prevDepth = parent?.taskChainDepth
+  const effectiveDepth =
+    state.taskChainDepth !== undefined
+      ? prevDepth !== undefined
+        ? Math.max(state.taskChainDepth, prevDepth)
+        : state.taskChainDepth
+      : prevDepth
+  const next: InternalCorgeState = {
+    ...pickPublicState(state),
+    ...(effectiveDepth !== undefined ? { taskChainDepth: effectiveDepth } : {}),
+    ...(parent ? { __parent: parent } : {}),
+    ...(owner ? { __owner: owner } : {})
+  }
+  return corgeStorage.run(next, fn)
+}
+
+const getActiveCorgeState = (): CorgeRuntimeState | undefined => {
+  const active = corgeStorage.getStore()
+  return active ? pickPublicState(active) : undefined
+}
 
 export class Corge {
   readonly #explicitState?: CorgeRuntimeState
   readonly #resilience: ResilienceService
   readonly #router: RouterService
   readonly #db: DbService
+  readonly #ai: AiService
   readonly #attachments: AttachmentsService
   readonly #auth: AuthService
   readonly #chat: ChatService
@@ -73,7 +119,7 @@ export class Corge {
   readonly errors: ErrorsService
   readonly db: Omit<DbService, 'internals'>
   readonly files: FilesService
-  readonly ai: AiService
+  readonly ai: Omit<AiService, 'internals'>
   readonly attachments: Omit<AttachmentsService, 'internals'>
   readonly auth: Omit<AuthService, 'internals'>
   readonly chat: Omit<ChatService, 'internals'>
@@ -85,13 +131,14 @@ export class Corge {
   readonly webhooks: Omit<WebhooksService, 'internals'>
 
   constructor(state?: CorgeRuntimeState) {
-    this.#explicitState = state
+    this.#explicitState = state ? pickPublicState(state) : undefined
     this.errors = new ErrorsService()
     this.#resilience = new ResilienceService(this)
     this.#db = new DbService(this)
     this.db = this.#db
     this.files = new FilesService(this)
-    this.ai = new AiService(this)
+    this.#ai = new AiService(this)
+    this.ai = this.#ai
     this.#attachments = new AttachmentsService(this)
     this.attachments = this.#attachments
     this.#auth = new AuthService(this)
@@ -116,8 +163,10 @@ export class Corge {
   readonly withState = (state: CorgeRuntimeState): Corge => new Corge(state)
 
   get #state(): CorgeRuntimeState {
-    if (this.#explicitState) return this.#explicitState
     const active = corgeStorage.getStore()
+    if (this.#explicitState) {
+      return (active ? findOwnerOverride(active, this) : undefined) ?? this.#explicitState
+    }
     if (active) return active
     const wfStore = this.#tasks.internals.getActiveWorkflowStore()
     const isDevDefault =
@@ -158,19 +207,21 @@ export class Corge {
     return {
       resilience: this.#resilience,
       context: {
-        run: runWithCorge,
+        run: <TResult>(state: CorgeRuntimeState, fn: () => Promise<TResult>) => runWithCorge(state, fn, this),
         getState: getActiveCorgeState,
         routeDefaults: CORGE_ROUTE_DEFAULTS,
         getMcpTools: this.#chat.internals.getMcpTools,
         authenticateRequest: this.#router.authenticateRequest,
         applyRateLimit: this.#router.applyRateLimit,
+        enforceCookieCsrf: this.#router.enforceCookieCsrf,
         enforceAgentAccess: this.#chat.internals.enforceAgentAccess,
         stageAndScanAttachments: this.#chat.internals.stageAndScanAttachments,
         startChatStreamTurn: this.#chat.internals.startChatStreamTurn,
         saveChat: this.#chat.internals.saveChat,
         streamChatSse: this.#chat.internals.streamChatSse,
         scanShortCircuit: this.#attachments.internals.scanShortCircuit,
-        processShortCircuit: this.#attachments.internals.processShortCircuit
+        processShortCircuit: this.#attachments.internals.processShortCircuit,
+        aiLanguageModel: this.#ai.internals.languageModel
       },
       registry: {
         ...STATIC_REGISTRY_INTERNALS,
@@ -283,6 +334,26 @@ export namespace corge {
     export type SignedUploadInput = T.SignedUploadInput
     export type SignedUploadUrlResult = T.SignedUploadUrlResult
     export type AuthUser = T.AuthUser
+    export type AuthorizationDetail = T.AuthorizationDetail
+    export type DpopConfig = T.DpopConfig
+    export type DpopMode = T.DpopMode
+    export type DpopRoutePolicy = T.DpopRoutePolicy
+    export type DpopSigningAlg = T.DpopSigningAlg
+    export type DpopTokenTransport = T.DpopTokenTransport
+    export type CsrfConfig = T.CsrfConfig
+    export type StepUpConfig = T.StepUpConfig
+    export type StepUpRequirement = T.StepUpRequirement
+    export type OidcProviderConfig = T.OidcProviderConfig
+    export type VerifiedDpopProof = T.VerifiedDpopProof
+    export type VerifyDpopProofOptions = T.VerifyDpopProofOptions
+    export type VerifiedDpopJwt = T.VerifiedDpopJwt
+    export type VerifyDpopJwtOptions = T.VerifyDpopJwtOptions
+    export type CreateDpopProofOptions = T.CreateDpopProofOptions
+    export type DpopNonceIssueResult = T.DpopNonceIssueResult
+    export type RefreshTokenResult = T.RefreshTokenResult
+    export type SessionIssuanceResult = T.SessionIssuanceResult
+    export type StepUpTicketResult = T.StepUpTicketResult
+    export type BackchannelLogoutResult = T.BackchannelLogoutResult
     export type AgentConfig = T.AgentConfig
     export type AskAgentOptions = T.AskAgentOptions
     export type RunAgentOptions = T.RunAgentOptions
@@ -359,7 +430,9 @@ export namespace corge {
   }
 }
 
+export { z } from 'zod'
+
 export const useCorge = (): Corge => {
   const active = corgeStorage.getStore()
-  return active ? new Corge(active) : corge
+  return active ? new Corge(pickPublicState(active)) : corge
 }

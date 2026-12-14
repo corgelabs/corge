@@ -1,10 +1,35 @@
 import { CORGE_CONFIG } from '../config'
 import { fileRef } from '../db'
 
-export const canAccessFile = (userId: string, ref: string, role?: string): boolean =>
-  role === 'admin' ||
-  userId === CORGE_CONFIG.auth.adminUserId ||
-  (fileRef.safeParse(ref).success && ref.slice(0, -25) === userId)
+export const canAccessFile = (userId: string, ref: string, role?: string): boolean => {
+  if (role === 'anon') return false
+  return (
+    role === 'admin' ||
+    userId === CORGE_CONFIG.auth.adminUserId ||
+    (Boolean(userId) && fileRef.safeParse(ref).success && ref.slice(0, -25) === userId)
+  )
+}
+
+export const clampSignedUrlTtlMs = (expiresInMs: number): number => {
+  const safe = typeof expiresInMs === 'number' && Number.isFinite(expiresInMs) ? expiresInMs : 15 * 60_000
+  return Math.min(7 * 86_400_000, Math.max(60_000, safe))
+}
+
+export const formatContentDisposition = (disposition: 'inline' | 'attachment', rawName: string): string => {
+  const cleaned = (rawName || 'file').replace(/[\x00-\x1f\x7f/\\]/g, '_').trim() || 'file'
+  const ascii = cleaned.replace(/[^\x20-\x7e]|["\\;]/g, '_') || 'file'
+  const encoded = encodeURIComponent(cleaned).replace(
+    /[!'()*]/g,
+    (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`
+  )
+  return `${disposition}; filename="${ascii}"; filename*=UTF-8''${encoded}`
+}
+
+export const isGcsNotFoundError = (err: unknown): boolean => {
+  const code = err && typeof err === 'object' ? (err as { code?: unknown }).code : undefined
+  const msg = err instanceof Error ? err.message : String(err)
+  return code === 404 || code === '404' || /not\s*found|no such object/i.test(msg)
+}
 
 export const hasValidMagicBytes = (type: string, bytes: Uint8Array): boolean => {
   switch (type) {

@@ -6,7 +6,7 @@ export type { AiConfig, AiModelTier, AiProvider }
 
 export type CorgeLanguageModel = Extract<LanguageModel, { specificationVersion: 'v4' }>
 
-export type AiUsageSource = 'generate' | 'vision' | 'decide' | 'chat'
+export type AiUsageSource = 'generate' | 'vision' | 'decide' | 'chat' | 'embed'
 
 export type DecisionQuestion =
   | { type: 'noul'; instructions: string; criteria?: { true: string; false: string } }

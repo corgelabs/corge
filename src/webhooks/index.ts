@@ -5,9 +5,7 @@ export {
   buildWebhookDeliveryDocId,
   collectWebhookSecrets,
   matchesEventPattern,
-  readRequestHeader,
   resolveHmacSecret,
-  resolveWebhookEnvScoped,
   resolveWebhookTargetUrl,
   signHmacRequest,
   verifyHmacRequest

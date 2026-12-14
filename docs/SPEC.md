@@ -1,7 +1,7 @@
 # Corge (`@corgelabs/corge`) — Complete Architecture, Methods Map & Per-Function Specification (`SPEC.md`)
 
 > **Version**: 5.0 (Fail-Closed Security Defaults, Multi-Alias Cloud SQL + `@corgelabs/corge/sql`, Dedicated-Queue Cloud Tasks, FCM Push, WASM Code Mode, Universal Webhooks Bus, Scoped MCP & Multi-Auth `authResolver`)  
-> **Runtime Stack**: Node.js 24 LTS (`nodejs24` GA on Cloud Functions 2nd Gen) · Hono · Cloud Tasks · Cloud Firestore Enterprise · Firebase Storage · Cloud SQL / PostgreSQL (`pg` + `drizzle-orm`) · QuickJS WASM Asyncify · Vertex AI / Anthropic / OpenAI · Google Cloud Document AI (`OCR_PROCESSOR`) · Google Gemini Decisions API (`gemini-decision-1`) · Jina Reader (`r.jina.ai`)
+> **Runtime Stack**: Node.js 24 LTS (`nodejs24` GA on Cloud Functions 2nd Gen) · Hono · Cloud Tasks · Cloud Firestore Enterprise · Firebase Storage · Cloud SQL / PostgreSQL (`pg` + `drizzle-orm`) · QuickJS WASM (`run` worker threads) · Vertex AI / Anthropic / OpenAI · Google Cloud Document AI (`OCR_PROCESSOR`) · Google Gemini Decisions API (`gemini-decision-1`) · Jina Reader (`r.jina.ai`)
 
 ---
 
@@ -12,14 +12,14 @@
 3. [Master `Corge`, HTTP Route & Runtime State Lookup Matrices](#3-master-corge-http-route--runtime-state-lookup-matrices)
    - [3.1 Master `Corge` Public Surface Map (`corge.*` & `useCorge()`)](#31-master-corge-public-surface-map-corge--usecorge)
    - [3.2 Master `corge.internals.*` Engine Hooks Map](#32-master-corgeinternals-engine-hooks-map)
-   - [3.3 Master Built-In HTTP Routes (`CORGE_ROUTE_DEFAULTS` — 58 Endpoints)](#33-master-built-in-http-routes-corge_route_defaults--58-endpoints)
+   - [3.3 Master Built-In HTTP Routes (`CORGE_ROUTE_DEFAULTS` — 65 Endpoints)](#33-master-built-in-http-routes-corge_route_defaults--65-endpoints)
    - [3.4 Master In-Memory Registries, Caches & `AsyncLocalStorage` Stores](#34-master-in-memory-registries-caches--asynclocalstorage-stores)
 4. [Subsystem Architecture & Call-Graph Diagrams (Mermaid)](#4-subsystem-architecture--call-graph-diagrams-mermaid)
    - [4.1 Request & Route Execution Pipeline (`rest` vs `workflow`)](#41-request--route-execution-pipeline-rest-vs-workflow)
    - [4.2 Durable Workflow Engine, Epoch Fencing & Saga Compensation](#42-durable-workflow-engine-epoch-fencing--saga-compensation)
    - [4.3 Attachment Scanning & Sharded Fan-Out Pipeline](#43-attachment-scanning--sharded-fan-out-pipeline)
    - [4.4 Declarative AI Agent, Hybrid RAG Context & Streaming Pipeline](#44-declarative-ai-agent-hybrid-rag-context--streaming-pipeline)
-   - [4.5 Authentication, OIDC Social Login, Token Cache & Revocation Sync](#45-authentication-oidc-social-login-token-cache--revocation-sync)
+   - [4.5 Authentication, RFC 9449 DPoP, Rotating Refresh, RFC 9470 Step-Up & Revocation Sync](#45-authentication-rfc-9449-dpop-rotating-refresh-rfc-9470-step-up--revocation-sync)
 5. [Entrypoint, Corge Class & Config Module (`index.ts`, `config.ts`) — Per-Function Spec](#5-entrypoint-corge-class--config-module-indexts-configts--per-function-spec)
 6. [Database & RBAC Module (`src/db/*`) — Per-Function Spec](#6-database--rbac-module-srcdb--per-function-spec)
 7. [Files & Content-Addressed Storage Module (`src/files/*`) — Per-Function Spec](#7-files--content-addressed-storage-module-srcfiles--per-function-spec)
@@ -77,6 +77,7 @@ src/
 ├── index.ts                      # [Entrypoint & Client] Corge class composed from *Service classes, ALS state (corgeStorage), corge singleton, corge.types namespace, useCorge()
 ├── runtime.ts                    # [Runtime Maps] buildDefaultEnvBindings, CORGE_DEFINE (18 pure define* builders), CORGE_SCHEMAS (50 Zod schemas), STATIC_REGISTRY_INTERNALS
 ├── sql.ts                        # [SQL Subpath] @corgelabs/corge/sql barrel re-exporting pgCore (drizzle-orm/pg-core) & sqlOps (drizzle-orm)
+├── dpop.ts                       # [DPoP Client Subpath] @corgelabs/corge/dpop zero-dependency WebCrypto client (generateDpopKeyPair, createDpopProof, createDpopFetch, IndexedDB store)
 ├── config.ts                     # [Config] CORGE_CONFIG, defineConfig(), buildDefaultAllowedOrigins(), SECRET_NAMES
 ├── config-types.ts               # [Config Types] CorgeConfig, AppBindings, AppEnv, RbacConfig, AiConfig, EmailsConfig, PaymentsConfig, McpConfig
 ├── types.ts                      # [Public Types] Re-exported type barrel backing corge.types.*
@@ -95,15 +96,21 @@ src/
 │   ├── service.ts                # [Attachments] AttachmentsService (scan, process, classify, scanShortCircuit, processShortCircuit)
 │   └── routes.ts                 # [Attachments] corgeAttachmentsRoutes ('attachments.scan', 'attachments.process')
 ├── auth/
-│   ├── index.ts                  # [Auth Barrel] Re-exports schema, AuthService, corgeAuthRoutes
-│   ├── schema.ts                 # [Auth] Pure Zod schemas & static types (AuthUser, AuthTokenDoc, LinkedProvider)
-│   ├── utils.ts                  # [Auth] resolveUserRole(), hashToken(), mapUserRecord(), parseJwtSegment()
+│   ├── index.ts                  # [Auth Barrel] Re-exports schema, AuthService, corgeAuthRoutes, parseAuthorizationHeader, resolveTrustedRequestHtu
+│   ├── schema.ts                 # [Auth] Pure Zod schemas & static types (AuthUser, DPoP/Token/Refresh/Step-Up/Logout types)
+│   ├── utils.ts                  # [Auth] resolveUserRole(), hashToken(), hashTokenBase64Url(), parseAuthorizationHeader(), parseJwtParts(), cookie attrs
 │   ├── meta.ts                   # [Auth] user_auth_meta read/upsert helpers
-│   ├── session.ts                # [Auth] AuthSessionEngine (LRU tokenCache, prod/dev revocation watermarks, session cookies, custom tokens)
-│   ├── oidc.ts                   # [Auth] AuthOidcEngine (strict RS256 JWK verification, fail-closed OIDC_NOT_CONFIGURED check, account linking)
+│   ├── dpop-crypto.ts            # [Auth] Pure RFC 7638/9449 JWK validation, JWS ES/EdDSA/PS/RS256 crypto, trusted htu, Ed25519 PKCS#8 & AES-GCM grace helpers
+│   ├── dpop-store.ts             # [Auth] Atomic Firestore stores (_dpop_bindings, _dpop_jti, _oidc_replay, _oidc_identities, _step_up_tickets)
+│   ├── dpop.ts                   # [Auth] AuthDpopEngine (stateless HKDF/HMAC DPoP-Nonce, hybrid LRU+Firestore jti replay, verifyDpopProof, verifyDpopJwt)
+│   ├── tokens.ts                 # [Auth] AuthTokenEngine (15m EdDSA at+jwt + /.well-known/jwks.json + hashed rotating refresh families w/ 10s AES-GCM grace)
+│   ├── revocations.ts            # [Auth] SHA-256 keyed tokenCache & prod/dev user/family/session revocation watermarks (_system/auth_revocations)
+│   ├── session.ts                # [Auth] AuthSessionEngine (EdDSA at+jwt + Firebase verifyToken, refreshSession, custom tokens, DPoP binding)
+│   ├── oidc.ts                   # [Auth] AuthOidcEngine (RS256 JWKS, nbf+azp, _oidc_replay, atomic _oidc_identities, fail-closed autoLinkVerifiedEmail=false, manual link)
+│   ├── step-up.ts                # [Auth] AuthStepUpEngine (RFC 9470 raw auth_time/acr/RAR evaluation, single-use tickets & OIDC Back-Channel Logout)
 │   ├── recovery.ts               # [Auth] AuthRecoveryEngine (OTP/token issuance, email verification, password reset, account recovery with emailVerified: false)
 │   ├── service.ts                # [Auth] AuthService facade + bounded GDPR eraseUser (runChunked 25)
-│   └── routes.ts                 # [Auth] corgeAuthRoutes (18 built-in authentication & user management route handlers)
+│   └── routes.ts                 # [Auth] corgeAuthRoutes (25 built-in authentication, DPoP, refresh, discovery, step-up & back-channel logout handlers)
 ├── chat/
 │   ├── index.ts                  # [Chat Barrel] Re-exports schema, ChatService, corgeChatRoutes, mcpRoute
 │   ├── schema.ts                 # [Chat] Pure Zod schemas & static types (AgentConfig, UserContext, ChatMetadataDoc, ChatMessageDoc)
@@ -147,8 +154,8 @@ src/
 │   ├── schema.ts                 # [Code Mode] CodeModeConfig (allowDbAccess, maxConcurrentExecutions), codeSearchInput, codeExecuteInput, CodeExecuteResult
 │   ├── dts.ts                    # [Code Mode] Compact Zod-to-TypeScript .d.ts generator & scoped route search
 │   ├── scanner.ts                # [Code Mode] Lexical source preprocessor rewriting virtual @corgelabs/corge imports
-│   ├── sandbox.ts                # [Code Mode] WASM QuickJS asyncify isolate (16MiB RAM, CPU interrupt, virtual @corgelabs/corge RPC proxy)
-│   ├── service.ts                # [Code Mode] CodeModeService (search, execute, tiered host RPC capability policy, strict dryRun enforcement)
+│   ├── sandbox.ts                # [Code Mode] Worker-threaded QuickJS-WASI sandbox via `run` (16MiB RAM, CPU/wall limits, virtual @corgelabs/corge RPC proxy)
+│   ├── service.ts                # [Code Mode] CodeModeService (search, execute, tiered host RPC capability policy)
 │   └── routes.ts                 # [Code Mode] corgeCodeRoutes (code.search, code.execute)
 ├── db/
 │   ├── index.ts                  # [DB Barrel] Re-exports schema, DbService
@@ -184,11 +191,12 @@ src/
 │   └── routes.ts                 # [Payments] corgePaymentRoutes (9 built-in routes; admin-only HTTP custom line items)
 ├── router/
 │   ├── index.ts                  # [Router Barrel] Re-exports schema, defaults, RouterService
-│   ├── schema.ts                 # [Router] RouteConfig, RouteExecutionContext, ResourceGuardConfig, CorgeAppInit, defineRoute(s)
-│   ├── defaults.ts               # [Router] CORGE_ROUTE_DEFAULTS (58 built-in endpoints; 52 explicit tool: false, 6 tool: true)
-│   ├── guard.ts                  # [Router] RouterGuardEngine (trustedProxyHops IP extraction, rate limiting, authenticateRequest, enforceGuard, HTTP idempotency, buildUnifiedToolSchema, splitUnifiedToolInput)
+│   ├── schema.ts                 # [Router] RouteConfig (incl. dpop & stepUp), RouteExecutionContext, ResourceGuardConfig, CorgeAppInit, defineRoute(s)
+│   ├── defaults.ts               # [Router] CORGE_ROUTE_DEFAULTS (65 built-in endpoints; 59 explicit tool: false, 6 tool: true)
+│   ├── idempotency.ts            # [Router] RouterIdempotencyEngine (HTTP _idempotency leases) & unified MCP/Agent tool schema helpers
+│   ├── guard.ts                  # [Router] RouterGuardEngine (DPoP & anti-downgrade, cookie CSRF, RFC 9470 step-up, trustedProxyHops IP, rate limiting, guards)
 │   ├── functions.ts              # [Router] Cloud Functions 2nd Gen factory (httpHandler, devHttpHandler, tasksHandler, devTasksHandler) + env-scoped secret collector
-│   └── service.ts                # [Router] RouterService (route invoker with runtime mcpStripFields + FORBIDDEN_TOOL_SCHEMA_KEYS stripping, authResolver, Hono apps, createApp)
+│   └── service.ts                # [Router] RouterService (route invoker, CORS w/ DPoP-Nonce/WWW-Authenticate exposeHeaders + error preservation, Hono apps, createApp)
 ├── tasks/
 │   ├── index.ts                  # [Tasks Barrel] Re-exports schema, TasksService, task/health/introspection route builders
 │   ├── schema.ts                 # [Tasks] Pure types & signal classes (StepRunner, TaskStatusRecord, StaleWorkerEpochError, TaskYieldSignal)
@@ -224,6 +232,7 @@ src/
 | **`Corge`** | `src/index.ts` | `class Corge` | `new Corge(state?: CorgeRuntimeState)` | Context-aware SDK client class composed of domain `*Service` instances. |
 | **`corge`** | `src/index.ts` | `new Corge()` | `const corge: Corge` | Default ambient singleton + merged `corge.types.*` namespace. |
 | **`useCorge()`** | `src/index.ts` | `useCorge` | `() => Corge` | Returns `new Corge(active)` if inside ALS store, else `corge` singleton. |
+| **`z`** | `src/index.ts` | `export { z } from 'zod'` | `import { corge, z } from '@corgelabs/corge'` | Re-exported Zod v4 namespace so consumer apps need only 1 direct dependency (`@corgelabs/corge`). |
 | **`corge.withState`** | `src/index.ts` | `Corge.withState` | `(state: CorgeRuntimeState) => Corge` | Returns an explicit state-bound `Corge` client instance (`env`, `userId`, `role`, `step`). |
 | **`corge.env`** | `src/index.ts` | `Corge.prototype.env` | `get env(): AppBindings` | Active secret bindings & `isDev` flag. |
 | **`corge.userId`** | `src/index.ts` | `Corge.prototype.userId` | `get userId(): EntryId` | Authenticated caller UID (or `'admin'` / `''`). |
@@ -268,21 +277,21 @@ src/
 | **`corge.files.list`** | `src/files/service.ts` | `FilesService.list` | `(options?: DbListOptions<SelectModel<'file'>>) => Promise<SelectModel<'file'>[]>` | Lists `file` metadata records (auto-scoped to `corge.userId` for non-admins). |
 | **`corge.files.download`** | `src/files/service.ts` | `FilesService.download` | `(ref: FileRef) => Promise<Buffer>` | Enforces caller access and downloads raw `Buffer` from Firebase Storage bucket. |
 | **`corge.files.delete`** | `src/files/service.ts` | `FilesService.delete` | `(ref: FileRef) => Promise<{ ref: FileRef; deleted: true }>` | Soft-deletes `file` metadata record in Firestore after access check. |
-| **`corge.files.hardDelete`** | `src/files/service.ts` | `FilesService.hardDelete` | `(ref: FileRef) => Promise<{ ref: FileRef }>` | Permanently deletes file from GCS and Firestore inside a reversible `step` with rollback. |
+| **`corge.files.hardDelete`** | `src/files/service.ts` | `FilesService.hardDelete` | `(ref: FileRef) => Promise<{ ref: FileRef }>` | Permanently deletes file from GCS and Firestore inside a reversible `step` with Saga rollback and post-commit `_trash/` cleanup. |
 | **`corge.files.canAccess`** | `src/files/service.ts` | `FilesService.canAccess` | `(ref: string, userId?: EntryId, role?: DbRole) => boolean` | $O(1)$ prefix check verifying `ref.slice(0, -25) === userId` (or admin). |
 | **`corge.files.bucket`** | `src/files/service.ts` | `FilesService.bucket` | `(isDev?: boolean) => Bucket` | Returns raw Firebase Storage `Bucket` instance for prod or dev. |
 | **`corge.ai.languageModel`** | `src/ai/service.ts` | `AiService.languageModel` | `(modelOrTier?: string, providerOverride?: AiProvider) => LanguageModelV4` | Returns resilient multi-provider `LanguageModelV4` proxy with per-provider circuit breakers and failover. |
-| **`corge.ai.describeImage`** | `src/ai/service.ts` | `AiService.describeImage` | `(dataUrl: string, opts?: VisionOptions) => Promise<VisionResult>` | Multimodal image transcription & optional structured extraction across Vertex / Anthropic / OpenAI. |
+| **`corge.ai.describeImage`** | `src/ai/service.ts` | `AiService.describeImage` | `(imageUrl: string, signal?: AbortSignal) => Promise<string>` | Multimodal image description across Vertex / Anthropic / OpenAI with automatic AI quota enforcement & token metering. |
 | **`corge.ai.vision`** | `src/ai/service.ts` | `AiService.vision` | `(documentUrl: string, opts?: VisionOptions) => Promise<VisionResult>` | Google Cloud Document AI (`OCR_PROCESSOR`) + single-pass Vertex `gemini-3.5-flash-lite` structured extraction + Anthropic/OpenAI multimodal failover. |
-| **`corge.ai.decide`** | `src/ai/service.ts` | `AiService.decide` | `(state: unknown, questions: Record<string, DecisionQuestion>) => Promise<DecideResult>` | Google Gemini Decisions API (`gemini-decision-1`: `noul`, `choice`, `score`) + OpenAI/Anthropic failover under circuit breaker. |
+| **`corge.ai.decide`** | `src/ai/service.ts` | `AiService.decide` | `(state: unknown, questions: Record<string, DecisionQuestion>, signal?: AbortSignal) => Promise<DecideResult>` | Google Gemini Decisions API (`gemini-decision-1`: `noul`, `choice`, `score`) + OpenAI/Anthropic failover under circuit breaker. |
 | **`corge.ai.generate`** | `src/ai/service.ts` | `AiService.generate` | `<O = string>(promptOrMessages: string \| ModelMessage[], opts?: AiGenerateOptions<O>) => Promise<AiGenerateResult<O>>` | Multi-provider Vertex / Anthropic / OpenAI text or structured Zod output generation under circuit breaker. |
-| **`corge.ai.embed`** | `src/ai/service.ts` | `AiService.embed` | `(text: string) => Promise<number[] \| null>` | Generates 768-dim embedding vector via Vertex `text-embedding-005` / OpenAI / Jina (null if `< 15` chars). |
-| **`corge.attachments.scan`** | `src/attachments/service.ts` | `AttachmentsService.scan` | `(raw: ScanAttachmentInput, opts?: { types?: AttachmentTypesMap; step?: StepRunner }) => Promise<FileScan>` | Enforces file RBAC, singleflight + cross-user SHA-256 cache + single-pass OCR → classify → structured extract → persist pipeline. |
+| **`corge.ai.embed`** | `src/ai/service.ts` | `AiService.embed` | `(text: string, signal?: AbortSignal) => Promise<number[] \| null>` | Generates 768-dim embedding vector via Vertex `text-embedding-005` / OpenAI / Jina (null if `< 15` chars). |
+| **`corge.attachments.scan`** | `src/attachments/service.ts` | `AttachmentsService.scan` | `(raw: ScanAttachmentInput, opts?: { types?: AttachmentTypesMap; step?: StepRunner }) => Promise<FileScan>` | Enforces file RBAC, singleflight + tenant-isolated SHA-256 cache (`#findTenantScanByShaSum`) + single-pass OCR → classify → structured extract → persist pipeline. |
 | **`corge.attachments.process`** | `src/attachments/service.ts` | `AttachmentsService.process` | `(raw: ProcessAttachmentsInput, opts?: { types?: AttachmentTypesMap; step?: StepRunner }) => Promise<ProcessAttachmentsOutput>` | Enforces file RBAC, batch preloads `file` docs, and fans out `#scanTask` via `step.map` with `shortCircuit`. |
 | **`corge.attachments.classify`** | `src/attachments/service.ts` | `AttachmentsService.classify` | `(markdown: string, types?: AttachmentTypesMap) => Promise<{ attachmentType: string; confidence: number }>` | Classifies document markdown into a registered `AttachmentTypesMap` key via Gemini Decisions `choice`. |
 | **`corge.tasks.status`** | `src/tasks/service.ts` | `TasksService.status` | `<O = unknown>(taskId: string) => Promise<TaskStatusRecord<O>>` | Reads `_tasks/{taskId}`, enforces task ownership, and hydrates GCS Claim-Check response. |
 | **`corge.tasks.signal`** | `src/tasks/service.ts` | `TasksService.signal` | `(taskId: string, signalName: string, payload?: unknown) => Promise<{ taskId: string; signaled: true }>` | Stores signal in `_tasks/{taskId}.signals`, increments `epoch` if waiting, and wakes workflow. |
-| **`corge.tasks.cancel`** | `src/tasks/service.ts` | `TasksService.cancel` | `(taskId: string) => Promise<{ taskId: string; status: 'cancelled' }>` | Bumps `epoch` to `'compensating'`, aborts local worker or runs replay-only Saga compensation, marks `'cancelled'`. |
+| **`corge.tasks.cancel`** | `src/tasks/service.ts` | `TasksService.cancel` | `(taskId: string) => Promise<{ taskId: string; status: TaskStatus }>` | Bumps `epoch` to `'compensating'`, aborts local worker or runs replay-only Saga compensation, returns final `TaskStatus` (`'cancelled'` or existing terminal status). |
 | **`corge.auth.getUser`** | `src/auth/service.ts` | `AuthService.getUser` | `(uid: EntryId) => Promise<AuthUser \| undefined>` | Fetches Firebase `UserRecord` + `user_auth_meta` doc in parallel and merges into `AuthUser`. |
 | **`corge.auth.listUsers`** | `src/auth/service.ts` | `AuthService.listUsers` | `(opts?: boolean \| { includeDeleted?; limit?; pageToken? }) => Promise<AuthUser[]>` | Lists Firebase Auth users mapped to `AuthUser`. |
 | **`corge.auth.listUsersPage`** | `src/auth/service.ts` | `AuthService.listUsersPage` | `(opts?: { includeDeleted?; limit?; pageToken? }) => Promise<{ users: AuthUser[]; nextPageToken?: string }>` | Paginated listing of Firebase Auth users. |
@@ -315,7 +324,7 @@ src/
 | **`corge.payments.createInvoice`** | `src/payments/service.ts` | `PaymentsService.createInvoice` | `(input: CreateInvoiceInput, opts?: PaymentCallOptions) => Promise<InvoiceResult>` | Creates and finalizes a Stripe / Dodo / Paddle invoice with hosted payment URL and PDF link (`custom` line items are admin-only via HTTP). |
 | **`corge.payments.charge`** | `src/payments/service.ts` | `PaymentsService.charge` | `(input: DirectChargeInput, opts?: PaymentCallOptions) => Promise<ChargeResult>` | Executes a direct one-time charge and automatically applies product `grants` on `status === 'succeeded'` (`custom` line items are admin-only via HTTP). |
 | **`corge.payments.subscribe`** | `src/payments/service.ts` | `PaymentsService.subscribe` | `(input: SubscribeInput, opts?: PaymentCallOptions) => Promise<SubscribeResult>` | Subscribes the caller to a defined free or recurring plan tier (`month` / `year` / `free`). |
-| **`corge.payments.changeSubscriptionTier`** | `src/payments/service.ts` | `PaymentsService.changeSubscriptionTier` | `(input: ChangeTierInput, opts?: PaymentCallOptions) => Promise<SubscriptionRecord>` | Upgrades or downgrades the caller's active subscription tier with proration (`prorated_immediately`, `next_cycle`, `none`). |
+| **`corge.payments.changeSubscriptionTier`** | `src/payments/service.ts` | `PaymentsService.changeSubscriptionTier` | `(input: ChangeTierInput, opts?: PaymentCallOptions) => Promise<SubscriptionRecord>` | Upgrades or downgrades an active subscription tier; non-admins are restricted to `prorated_immediately` (+ Stripe `error_if_incomplete`) on upgrades (`403` on override). |
 | **`corge.payments.cancelSubscription`** | `src/payments/service.ts` | `PaymentsService.cancelSubscription` | `(input?: CancelSubscriptionInput, opts?: PaymentCallOptions) => Promise<SubscriptionRecord>` | Cancels the caller's active subscription immediately or at the end of the current billing period. |
 | **`corge.payments.getSubscription`** | `src/payments/service.ts` | `PaymentsService.getSubscription` | `(userId?: EntryId) => Promise<CustomerBillingSummary>` | Returns the caller's current plan tier, subscription status, and bonus token/credit balances. |
 | **`corge.payments.getUsage`** | `src/payments/service.ts` | `PaymentsService.getUsage` | `(userId?: EntryId) => Promise<UsageStatusResult>` | Returns the caller's current billing period AI token and custom metric usage vs plan limits. |
@@ -333,7 +342,7 @@ src/
 | **`corge.cloud.push.sendBatch`** | `src/cloud/push/service.ts` | `CloudPushService.sendBatch` | `(inputs: readonly SendPushInput[], opts?: SendPushOptions) => Promise<SendBatchPushResult>` | Sends FCM HTTP v1 notifications in bounded 20-way batches under `cloud-push-fcm` circuit breaker. |
 | **`corge.code.resolveScopes`** | `src/code/service.ts` | `CodeModeService.resolveScopes` | `(userId: EntryId, role: DbRole, explicitScopes?: readonly string[], signal?: AbortSignal) => Promise<readonly string[]>` | Resolves caller scopes (`['*']` for admin, else `resolveCallerScopes` or `[]`). |
 | **`corge.code.search`** | `src/code/service.ts` | `CodeModeService.search` | `(input?: CodeSearchInput, opts?) => Promise<CodeSearchResult>` | Discovers permitted routes and SDK namespaces with compact TypeScript (`.d.ts`) signatures for Code Mode. |
-| **`corge.code.execute`** | `src/code/service.ts` | `CodeModeService.execute` | `<T = unknown>(input: CodeExecuteInput, opts?: CodeExecuteOptions) => Promise<CodeExecuteResult<T>>` | Executes JS inside an isolated WASM QuickJS sandbox (`maxConcurrentExecutions`, `allowDbAccess`, strict `dryRun: true`). |
+| **`corge.code.execute`** | `src/code/service.ts` | `CodeModeService.execute` | `<T = unknown>(input: CodeExecuteInput, opts?: CodeExecuteOptions) => Promise<CodeExecuteResult<T>>` | Executes live JS/TS inside a worker-threaded QuickJS-WASI sandbox (`maxConcurrentExecutions`, `cpuTimeoutMs`, opt-in `allowDbAccess`). |
 | **`corge.webhooks.verifyHmac`** | `src/webhooks/service.ts` | `WebhooksService.verifyHmac` | `(c: Context<AppEnv>, rawBody: string, spec: WebhookHmacSpec, opts?) => HmacVerifyResult` | Constant-time `timingSafeEqual` inbound HMAC-SHA256 verification (`canonical-request` or `timestamp-body`) with replay window. |
 | **`corge.webhooks.signRequest`** | `src/webhooks/service.ts` | `WebhooksService.signRequest` | `(url: string, method: string, rawBody: string, spec: WebhookHmacSpec, opts?) => Record<string, string>` | Computes outbound HMAC-SHA256 signing headers for a target request. |
 | **`corge.webhooks.emit`** | `src/webhooks/service.ts` | `WebhooksService.emit` | `(eventType: string, payload: Record<string, unknown>, opts?: EmitWebhookOptions) => Promise<EmitWebhookResult>` | Matches glob targets, deduplicates in `webhook_delivery`, and delivers durably via `_corge.webhook.deliver` (or inline when `wait: true`). |
@@ -345,7 +354,7 @@ src/
 
 ### 3.2 Master `corge.internals.*` Engine Hooks Map
 
-Accessed via the non-enumerable `corge.internals` prototype getter (`src/index.ts`), exposing **106** leaf hooks across **10** groups (`resilience`, `context`, `registry`, `workflows`, `auth`, `emails`, `payments`, `cloud`, `code`, `webhooks`):
+Accessed via the non-enumerable `corge.internals` prototype getter (`src/index.ts`), exposing **117** leaf hooks across **10** groups (`resilience`, `context`, `registry`, `workflows`, `auth`, `emails`, `payments`, `cloud`, `code`, `webhooks`):
 
 | Group | Property Path | Source File | Backing Implementation | Purpose |
 | :--- | :--- | :--- | :--- | :--- |
@@ -360,10 +369,11 @@ Accessed via the non-enumerable `corge.internals` prototype getter (`src/index.t
 | **`resilience`** | `corge.internals.resilience.circuitBreaker` | `src/utils/breaker.ts` | `ResilienceService.circuitBreaker` | Wraps upstream calls in a 3-state (`CLOSED`/`OPEN`/`HALF_OPEN`) Firestore-synced circuit breaker. |
 | **`context`** | `corge.internals.context.run` | `src/index.ts` | `runWithCorge` | Runs an async callback inside `corgeStorage` (`AsyncLocalStorage<CorgeRuntimeState>`). |
 | **`context`** | `corge.internals.context.getState` | `src/index.ts` | `getActiveCorgeState` | Returns the current `CorgeRuntimeState \| undefined` from `corgeStorage`. |
-| **`context`** | `corge.internals.context.routeDefaults` | `src/router/defaults.ts` | `CORGE_ROUTE_DEFAULTS` | Map of all 58 built-in `CorgeRouteId` base route configurations. |
+| **`context`** | `corge.internals.context.routeDefaults` | `src/router/defaults.ts` | `CORGE_ROUTE_DEFAULTS` | Map of all 65 built-in `CorgeRouteId` base route configurations. |
 | **`context`** | `corge.internals.context.getMcpTools` | `src/chat/service.ts` | `ChatService.#getMcpTools` | Returns the filtered `Map<string, WorkflowToolSpec>` of tools with `mcp === true`. |
-| **`context`** | `corge.internals.context.authenticateRequest` | `src/router/guard.ts` | `RouterGuardEngine.authenticateRequest` | Authenticates `SDK_API_KEY`, Bearer ID token, or session cookie and sets Hono context variables. |
+| **`context`** | `corge.internals.context.authenticateRequest` | `src/router/guard.ts` | `RouterGuardEngine.authenticateRequest` | Authenticates `SDK_API_KEY`, `Authorization: DPoP`, Bearer token, or session cookie with RFC 9449 DPoP & CSRF enforcement. |
 | **`context`** | `corge.internals.context.applyRateLimit` | `src/router/guard.ts` | `RouterGuardEngine.applyRateLimit` | Applies route-level or default user/IP HTTP rate limiting using `trustedProxyHops`. |
+| **`context`** | `corge.internals.context.enforceCookieCsrf` | `src/router/guard.ts` | `RouterGuardEngine.enforceCookieCsrf` | Enforces `Origin` / `Sec-Fetch-Site` and `Content-Type` / preflight header checks on cookie-authenticated mutations. |
 | **`context`** | `corge.internals.context.enforceAgentAccess` | `src/chat/stream.ts` | `ChatStreamEngine.enforceAgentAccess` | Enforces agent-level auth/role gates before chat turns or OpenAI completions. |
 | **`context`** | `corge.internals.context.stageAndScanAttachments` | `src/chat/stream.ts` | `ChatStreamEngine.stageAndScanAttachments` | Uploads inline data URLs / verifies `FileRef`s and invokes `attachments.process()` for a chat turn. |
 | **`context`** | `corge.internals.context.startChatStreamTurn` | `src/chat/stream.ts` | `ChatStreamEngine.startChatStreamTurn` | Shared turn starter that stages attachments, retrieves hybrid RAG context, and starts `corge.chat.stream`. |
@@ -371,6 +381,7 @@ Accessed via the non-enumerable `corge.internals` prototype getter (`src/index.t
 | **`context`** | `corge.internals.context.streamChatSse` | `src/chat/stream.ts` | `ChatStreamEngine.streamChatSse` | Tees the AI SDK UI stream to SSE HTTP response while atomically committing messages & embeddings to Firestore. |
 | **`context`** | `corge.internals.context.scanShortCircuit` | `src/attachments/service.ts` | `AttachmentsService.#scanShortCircuit` | Pre-enqueue `attachments.scan` Firestore cache short-circuit (~15ms). |
 | **`context`** | `corge.internals.context.processShortCircuit` | `src/attachments/service.ts` | `AttachmentsService.#processShortCircuit` | Pre-enqueue `attachments.process` batch cache short-circuit when all refs are already scanned. |
+| **`context`** | `corge.internals.context.aiLanguageModel` | `src/ai/service.ts` | `AiService.internals.languageModel` | Internal metered-handoff language model factory (`meteredByCaller = true`) preventing double quota/usage accounting in `ChatService.stream`. |
 | **`registry`** | `corge.internals.registry.registerCollections` | `src/db/schema.ts` | `registerCollections` | Registers custom collections into `collectionRegistry` (preserving all 11 corge collections on reset). |
 | **`registry`** | `corge.internals.registry.unregisterCollections` | `src/db/schema.ts` | `unregisterCollections` | Removes custom collections from `collectionRegistry` (refuses to delete the 11 corge collections). |
 | **`registry`** | `corge.internals.registry.getAttachmentTypes` | `src/attachments/schema.ts` | `getRegisteredAttachmentTypes` | Returns the live `registeredAttachmentTypes` map. |
@@ -415,13 +426,22 @@ Accessed via the non-enumerable `corge.internals` prototype getter (`src/index.t
 | **`auth`** | `corge.internals.auth.syncRevocations` | `src/auth/session.ts` | `AuthSessionEngine.syncRevocations` | Pulls `_system/auth_revocations` (coalesced via global `singleflight`) and evicts revoked tokens. |
 | **`auth`** | `corge.internals.auth.registerTestOidcPublicKey` | `src/auth/oidc.ts` | `AuthOidcEngine.registerTestOidcPublicKey` | Registers an RSA JWK public key for offline OIDC ID token verification in dev/test mode. |
 | **`auth`** | `corge.internals.auth.sessionCookie` | `src/config.ts` | `CORGE_CONFIG.auth.sessionCookie` | Cookie name getter (`'session'`). |
-| **`auth`** | `corge.internals.auth.authWarm` | `src/auth/session.ts` | `AuthSessionEngine.getAuthWarm` | Promise warming Firebase Auth public key caches on cold start. |
-| **`auth`** | `corge.internals.auth.mintCustomToken` | `src/auth/session.ts` | `AuthSessionEngine.mintCustomToken` | Mints a Firebase custom auth token for a UID (backing `POST /api/auth/custom-token`). |
-| **`auth`** | `corge.internals.auth.createSession` | `src/auth/session.ts` | `AuthSessionEngine.createSession` | Exchanges a Firebase ID token for a 14-day HTTP-only session cookie and upserts `user_auth_meta`. |
-| **`auth`** | `corge.internals.auth.signUpEmail` | `src/auth/oidc.ts` | `AuthOidcEngine.signUpEmail` | Creates an email/password account via IdentityToolkit, sends verification OTP, and mints a session. |
-| **`auth`** | `corge.internals.auth.signInEmail` | `src/auth/oidc.ts` | `AuthOidcEngine.signInEmail` | Authenticates email/password credentials via IdentityToolkit and mints a session cookie. |
-| **`auth`** | `corge.internals.auth.revokeSession` | `src/auth/session.ts` | `AuthSessionEngine.revokeSession` | Revokes a session cookie, evicts cached tokens, and updates `_system/auth_revocations`. |
-| **`auth`** | `corge.internals.auth.setSessionCookie` | `src/auth/session.ts` | `AuthSessionEngine.setSessionCookie` | Writes the `HttpOnly`, `SameSite`, `Secure` session cookie onto the Hono response. |
+| **`auth`** | `corge.internals.auth.refreshCookie` | `src/config.ts` | `CORGE_CONFIG.auth.refreshCookie` | Refresh cookie name getter (`'refresh_session'`, `Path=/api/auth/refresh`). |
+| **`auth`** | `corge.internals.auth.warmAuth` | `src/auth/session.ts` | `AuthSessionEngine.getAuthWarm` | Lazy method warming Firebase Auth public key caches (bounded 3s timeout; no-op when `gcpProject` is unset). |
+| **`auth`** | `corge.internals.auth.mintCustomToken` | `src/auth/session.ts` | `AuthSessionEngine.mintCustomToken` | Mints a Firebase custom auth token (and optional DPoP-bound `at+jwt` + refresh pair) for a UID. |
+| **`auth`** | `corge.internals.auth.createSession` | `src/auth/session.ts` | `AuthSessionEngine.createSession` | Exchanges a Firebase ID token for a short-lived Ed25519 `at+jwt` + hashed rotating refresh token + bound session cookie. |
+| **`auth`** | `corge.internals.auth.signUpEmail` | `src/auth/oidc.ts` | `AuthOidcEngine.signUpEmail` | Creates an email/password account via IdentityToolkit, sends verification OTP, and mints a DPoP-bound session pair. |
+| **`auth`** | `corge.internals.auth.signInEmail` | `src/auth/oidc.ts` | `AuthOidcEngine.signInEmail` | Authenticates email/password credentials via IdentityToolkit and mints a DPoP-bound session pair. |
+| **`auth`** | `corge.internals.auth.revokeSession` | `src/auth/session.ts` | `AuthSessionEngine.revokeSession` | Revokes session/refresh family/DPoP binding, evicts cached tokens, and updates `_system/auth_revocations`. |
+| **`auth`** | `corge.internals.auth.setSessionCookie` | `src/auth/session.ts` | `AuthSessionEngine.setSessionCookie` | Writes the `HttpOnly`, `SameSite=Lax`, `Secure`, `Path=/` session cookie onto the Hono response. |
+| **`auth`** | `corge.internals.auth.setRefreshCookie` | `src/auth/tokens.ts` | `AuthTokenEngine.setRefreshCookie` | Writes the `HttpOnly`, `SameSite=Lax`, `Secure`, `Path=/api/auth/refresh` refresh cookie onto the Hono response. |
+| **`auth`** | `corge.internals.auth.verifyRequestDpop` | `src/auth/dpop.ts` | `AuthDpopEngine.verifyRequestProof` | Verifies an incoming HTTP request's `DPoP` header (`typ`, `alg`, JWK, `htm`, trusted `htu`, `iat`, `ath`, `DPoP-Nonce`, `jti`) and refreshes `DPoP-Nonce`. |
+| **`auth`** | `corge.internals.auth.dpopChallengeError` | `src/auth/dpop.ts` | `AuthDpopEngine.dpopChallengeError` | Throws an RFC 9449 `400`/`401` `CorgeHttpException` with `WWW-Authenticate: DPoP ...` and `DPoP-Nonce` headers. |
+| **`auth`** | `corge.internals.auth.issueDpopNonce` | `src/auth/dpop.ts` | `AuthDpopEngine.issueNonce` | Mints a stateless HKDF/HMAC-SHA256 rotating `DPoP-Nonce` scoped to `(isDev, origin, bucket)`. |
+| **`auth`** | `corge.internals.auth.evaluateStepUp` | `src/auth/step-up.ts` | `AuthStepUpEngine.evaluateStepUp` | Evaluates RFC 9470 raw `auth_time`, `acr` allowlist, RAR `authorization_details`, and single-use `_step_up_tickets`. |
+| **`auth`** | `corge.internals.auth.signAccessToken` | `src/auth/tokens.ts` | `AuthTokenEngine.signAccessToken` | Signs a short-lived Ed25519 `at+jwt` carrying `cnf.jkt`, raw `auth_time`, `acr`, `sid`, `fam`, and optional RAR details. |
+| **`auth`** | `corge.internals.auth.issueTokenPair` | `src/auth/tokens.ts` | `AuthTokenEngine.issueTokenPair` | Mints a short-lived `at+jwt` + SHA-256 hashed rotating refresh token family (`_refresh_families`, `_refresh_tokens`). |
+| **`auth`** | `corge.internals.auth.clearAuthCaches` | `src/auth/service.ts` | `AuthService.internals.clearAuthCaches` | Clears DPoP `jti`/JWKS caches, `tokenCache`, and revocation watermarks for deterministic offline tests. |
 | **`emails`** | `corge.internals.emails.dispatchAuthEmail` | `src/emails/service.ts` | `EmailsService.#dispatchAuthEmail` | Dispatches an auth flow email with `onAuthEmail`/`onSend` hooks, template resolution, and dev outbox capture. |
 | **`emails`** | `corge.internals.emails.verifyAndProcessWebhook` | `src/emails/webhooks.ts` | `EmailsService.#verifyAndProcessWebhook` | Verifies Resend (Svix), Postmark, or Mailtrap HMAC-SHA256 webhooks, updates `email_log`, and populates `email_suppression`. |
 | **`emails`** | `corge.internals.emails.getLastDevEmail` | `src/emails/service.ts` | `EmailsService.#getLastDevEmail` | Retrieves the latest `TransactionalEmailPayload` captured in `#devEmailOutbox`. |
@@ -447,7 +467,7 @@ Accessed via the non-enumerable `corge.internals` prototype getter (`src/index.t
 | **`code`** | `corge.internals.code.listRegisteredRouteRuntimes` | `src/code/service.ts` | `listRegisteredRouteRuntimes` | Iterates all compiled route runtimes for Code Mode search & `.d.ts` generation. |
 | **`code`** | `corge.internals.code.getCallerScopesResolver` | `src/code/service.ts` | `getCallerScopesResolver` | Returns the registered `resolveCallerScopes` callback. |
 | **`code`** | `corge.internals.code.prepareSandboxSource` | `src/code/scanner.ts` | `prepareSandboxSource` | Preprocesses guest JS snippets, rewriting virtual `@corgelabs/corge` imports and rejecting disallowed imports. |
-| **`code`** | `corge.internals.code.runCodeInWasmSandbox` | `src/code/sandbox.ts` | `runCodeInWasmSandbox` | Executes prepared JS inside a fresh QuickJS WASM asyncify isolate with RAM, CPU & RPC limits. |
+| **`code`** | `corge.internals.code.runCodeInWasmSandbox` | `src/code/sandbox.ts` | `runCodeInWasmSandbox` | Executes prepared JS/TS inside a fresh worker-threaded QuickJS-WASI isolate (`run`) with RAM, CPU, wall-clock & RPC limits. |
 | **`code`** | `corge.internals.code.buildCodeSearchResult` | `src/code/dts.ts` | `buildCodeSearchResult` | Filters routes by caller role/scopes and generates compact TypeScript `.d.ts` declarations. |
 | **`webhooks`** | `corge.internals.webhooks.registerWebhooks` | `src/webhooks/service.ts` | `registerWebhooks` | Registers outbound `WebhookTargetsMap` targets. |
 | **`webhooks`** | `corge.internals.webhooks.getRegisteredWebhooks` | `src/webhooks/service.ts` | `getRegisteredWebhooks` | Returns all registered outbound webhook target definitions. |
@@ -458,28 +478,35 @@ Accessed via the non-enumerable `corge.internals` prototype getter (`src/index.t
 
 ---
 
-### 3.3 Master Built-In HTTP Routes (`CORGE_ROUTE_DEFAULTS` — 58 Endpoints)
+### 3.3 Master Built-In HTTP Routes (`CORGE_ROUTE_DEFAULTS` — 65 Endpoints)
 
-All **58** built-in routes are defined in [`src/router/defaults.ts`](../src/router/defaults.ts) (re-exported from [`src/router/schema.ts`](../src/router/schema.ts)) and mounted under `/api` in [`src/router/service.ts`](../src/router/service.ts) (plus `ALL /api/mcp` for the scoped MCP server).
+All **65** built-in routes are defined in [`src/router/defaults.ts`](../src/router/defaults.ts) (re-exported from [`src/router/schema.ts`](../src/router/schema.ts)) and mounted under `/api` in [`src/router/service.ts`](../src/router/service.ts) (plus `ALL /api/mcp` for the scoped MCP server).
 
 > [!IMPORTANT]
-> **Explicit Tool Exposure Policy (`v5.0.0`)**: **52** of the 58 built-in routes explicitly set `tool: false` so agents cannot accidentally invoke auth, billing, raw email, file CRUD, or meta routes. **Only 6** built-in routes set `tool: true` (and `mcp: true`): `attachments.scan`, `attachments.process`, `cloud.tasks.schedule`, `cloud.tasks.list`, `cloud.tasks.status`, and `cloud.tasks.cancel`. Consumers can selectively opt in or out via `corge.define.routeOverrides(...)`.
+> **Explicit Tool Exposure Policy (`v5.0.0`)**: **59** of the 65 built-in routes explicitly set `tool: false` so agents cannot accidentally invoke auth, billing, raw email, file CRUD, or meta routes. **Only 6** built-in routes set `tool: true` (and `mcp: true`): `attachments.scan`, `attachments.process`, `cloud.tasks.schedule`, `cloud.tasks.list`, `cloud.tasks.status`, and `cloud.tasks.cancel`. Consumers can selectively opt in or out via `corge.define.routeOverrides(...)`.
 
 | # | `CorgeRouteId` | HTTP Method & Path | Mode | Default `auth` | Default `guard` | `mcp` | `tool` | Backing Handler & File |
 | :-: | :--- | :--- | :---: | :---: | :--- | :---: | :---: | :--- |
-| 1 | `'health'` | `GET /api/health` | `'rest'` | `'public'` | — | `false` | `false` | `buildHealthRoute()` (`tasks/routes.ts`) |
-| 2 | `'auth.custom-token'` | `POST /api/auth/custom-token` | `'rest'` | `'admin'` | — | `false` | `false` | `corge.internals.auth.mintCustomToken()` (`auth/routes.ts`) |
-| 3 | `'auth.session.create'` | `POST /api/auth/session` | `'rest'` | `'public'` | — | `false` | `false` | `corge.internals.auth.createSession()` (`auth/routes.ts`) |
-| 4 | `'auth.session.get'` | `GET /api/auth/session` | `'rest'` | `'strict'` | — | `false` | `false` | Inline `({ userId }) => ({ userId })` (`auth/routes.ts`) |
-| 5 | `'auth.sign-up.email'` | `POST /api/auth/sign-up/email` | `'rest'` | `'public'` | — | `false` | `false` | `corge.internals.auth.signUpEmail()` (`auth/routes.ts`) |
-| 6 | `'auth.sign-in.email'` | `POST /api/auth/sign-in/email` | `'rest'` | `'public'` | — | `false` | `false` | `corge.internals.auth.signInEmail()` (`auth/routes.ts`) |
-| 7 | `'auth.sign-in.social'` | `POST /api/auth/sign-in/social` | `'rest'` | `'public'` | — | `false` | `false` | `corge.auth.signInSocial()` (`auth/routes.ts` → `auth/service.ts`) |
+| 1 | `'health'` | `GET /api/health` | `'rest'` | `'public'` | — | `false` | `false` | `buildHealthRoute()` (`tasks/routes.ts`; `dpop: 'exempt'`) |
+| 2 | `'auth.dpop.nonce'` | `GET /api/auth/dpop/nonce` | `'rest'` | `'public'` | — | `false` | `false` | `corge.internals.auth.issueDpopNonce()` (`auth/routes.ts`; `dpop: 'exempt'`) |
+| 3 | `'auth.jwks'` | `GET /api/.well-known/jwks.json` | `'rest'` | `'public'` | — | `false` | `false` | `corge.auth.getPublicJwks()` (`auth/routes.ts`; `dpop: 'exempt'`) |
+| 4 | `'auth.oauth-protected-resource'` | `GET /api/.well-known/oauth-protected-resource` | `'rest'` | `'public'` | — | `false` | `false` | RFC 9728 metadata (`auth/routes.ts`; `dpop: 'exempt'`) |
+| 5 | `'auth.custom-token'` | `POST /api/auth/custom-token` | `'rest'` | `'admin'` | — | `false` | `false` | `corge.internals.auth.mintCustomToken()` (`auth/routes.ts`) |
+| 6 | `'auth.session.create'` | `POST /api/auth/session` | `'rest'` | `'public'` | — | `false` | `false` | `corge.internals.auth.createSession()` (`auth/routes.ts`) |
+| 7 | `'auth.session.get'` | `GET /api/auth/session` | `'rest'` | `'strict'` | — | `false` | `false` | Inline `({ userId }) => ({ userId })` (`auth/routes.ts`) |
+| 8 | `'auth.refresh'` | `POST /api/auth/refresh` | `'rest'` | `'public'` | — | `false` | `false` | `corge.auth.refreshSession()` (`auth/routes.ts`; family rotation + 10s AES-GCM grace) |
+| 9 | `'auth.sign-up.email'` | `POST /api/auth/sign-up/email` | `'rest'` | `'public'` | — | `false` | `false` | `corge.internals.auth.signUpEmail()` (`auth/routes.ts`) |
+| 10 | `'auth.sign-in.email'` | `POST /api/auth/sign-in/email` | `'rest'` | `'public'` | — | `false` | `false` | `corge.internals.auth.signInEmail()` (`auth/routes.ts`) |
+| 11 | `'auth.sign-in.social'` | `POST /api/auth/sign-in/social` | `'rest'` | `'public'` | — | `false` | `false` | `corge.auth.signInSocial()` (`auth/routes.ts` → `auth/service.ts`) |
+| 12 | `'auth.social.link'` | `POST /api/auth/social/link` | `'rest'` | `'strict'` | `stepUp: 300s` | `false` | `false` | `corge.auth.linkSocialProvider()` (`auth/routes.ts` → `auth/service.ts`) |
+| 13 | `'auth.step-up.ticket'` | `POST /api/auth/step-up/ticket` | `'rest'` | `'strict'` | `stepUp: 300s` | `false` | `false` | `corge.auth.issueStepUpTicket()` (`auth/routes.ts` → `auth/service.ts`) |
+| 14 | `'auth.backchannel-logout'` | `POST /api/auth/backchannel-logout` | `'rest'` | `'public'` | — | `false` | `false` | `corge.auth.verifyLogoutToken()` (`auth/routes.ts` → `auth/step-up.ts`; `dpop: 'exempt'`) |
 | 8 | `'auth.email.send-verification'` | `POST /api/auth/email/send-verification` | `'rest'` | `'user'` | — | `false` | `false` | `corge.auth.sendVerificationEmail()` (`auth/routes.ts` → `auth/service.ts`) |
 | 9 | `'auth.email.verify'` | `POST /api/auth/email/verify` | `'rest'` | `'public'` | — | `false` | `false` | `corge.auth.verifyEmail()` (`auth/routes.ts` → `auth/service.ts`) |
 | 10 | `'auth.password.forgot'` | `POST /api/auth/password/forgot` | `'rest'` | `'public'` | — | `false` | `false` | `corge.auth.forgotPassword()` (`auth/routes.ts` → `auth/service.ts`) |
 | 11 | `'auth.password.reset'` | `POST /api/auth/password/reset` | `'rest'` | `'public'` | — | `false` | `false` | `corge.auth.resetPassword()` (`auth/routes.ts` → `auth/service.ts`) |
-| 12 | `'auth.recovery-email.set'` | `POST /api/auth/recovery-email/set` | `'rest'` | `'strict'` | — | `false` | `false` | `corge.auth.setRecoveryEmail()` (`auth/routes.ts` → `auth/service.ts`) |
-| 13 | `'auth.recovery-email.verify'` | `POST /api/auth/recovery-email/verify` | `'rest'` | `'strict'` | — | `false` | `false` | `corge.auth.verifyRecoveryEmail()` (`auth/routes.ts` → `auth/service.ts`) |
+| 12 | `'auth.recovery-email.set'` | `POST /api/auth/recovery-email/set` | `'rest'` | `'strict'` | `{ requireEmailVerified: true }` | `false` | `false` | `corge.auth.setRecoveryEmail()` (`auth/routes.ts` → `auth/service.ts`) |
+| 13 | `'auth.recovery-email.verify'` | `POST /api/auth/recovery-email/verify` | `'rest'` | `'strict'` | `{ requireEmailVerified: true }` | `false` | `false` | `corge.auth.verifyRecoveryEmail()` (`auth/routes.ts` → `auth/service.ts`) |
 | 14 | `'auth.account-recovery.initiate'` | `POST /api/auth/account-recovery/initiate` | `'rest'` | `'public'` | — | `false` | `false` | `corge.auth.initiateAccountRecovery()` (`auth/routes.ts` → `auth/service.ts`) |
 | 15 | `'auth.account-recovery.complete'` | `POST /api/auth/account-recovery/complete` | `'rest'` | `'public'` | — | `false` | `false` | `corge.auth.completeAccountRecovery()` (`auth/routes.ts` → `auth/service.ts`) |
 | 16 | `'auth.users.list'` | `GET /api/auth/users` | `'rest'` | `'admin'` | — | `false` | `false` | `corge.auth.listUsers()` (`auth/routes.ts` → `auth/service.ts`) |
@@ -518,7 +545,7 @@ All **58** built-in routes are defined in [`src/router/defaults.ts`](../src/rout
 | 49 | `'payments.cancelSubscription'` | `POST /api/payments/subscription/cancel` | `'rest'` | `'user'` | — | `false` | `false` | `corge.payments.cancelSubscription()` (`payments/routes.ts` → `payments/service.ts`) |
 | 50 | `'payments.status'` | `GET /api/payments/status` | `'rest'` | `'user'` | — | `false` | `false` | `{ subscription: corge.payments.getSubscription(), usage: corge.payments.getUsage() }` (`payments/routes.ts`) |
 | 51 | `'payments.webhook'` | `POST /api/payments/webhooks/:provider` | `'rest'` | `'public'` | — | `false` | `false` | `corge.internals.payments.verifyAndProcessWebhook()` (`payments/routes.ts` → `payments/webhooks.ts`) |
-| 52 | `'cloud.tasks.schedule'` | `POST /api/cloud/tasks/schedule` | `'rest'` | `'user'` | — | `true` | `true` | `corge.cloud.tasks.schedule()` (`cloud/tasks/routes.ts` → `cloud/tasks/service.ts`) |
+| 52 | `'cloud.tasks.schedule'` | `POST /api/cloud/tasks/schedule` | `'rest'` | `'user'` | — | `true` | `true` | `corge.cloud.tasks.schedule()` (`cloud/tasks/routes.ts` → `cloud/tasks/service.ts`; `codeMode: false`) |
 | 53 | `'cloud.tasks.list'` | `GET /api/cloud/tasks` | `'rest'` | `'user'` | — | `true` | `true` | `corge.cloud.tasks.list()` (`cloud/tasks/routes.ts` → `cloud/tasks/service.ts`) |
 | 54 | `'cloud.tasks.status'` | `GET /api/cloud/tasks/:taskId` | `'rest'` | `'user'` | — | `true` | `true` | `corge.cloud.tasks.status()` (`cloud/tasks/routes.ts` → `cloud/tasks/service.ts`) |
 | 55 | `'cloud.tasks.cancel'` | `DELETE /api/cloud/tasks/:taskId` | `'rest'` | `'user'` | — | `true` | `true` | `corge.cloud.tasks.cancel()` (`cloud/tasks/routes.ts` → `cloud/tasks/service.ts`) |
@@ -533,9 +560,9 @@ All **58** built-in routes are defined in [`src/router/defaults.ts`](../src/rout
 
 | State Variable | File | Type | Scope / Eviction Policy | Purpose |
 | :--- | :--- | :--- | :--- | :--- |
-| `corgeStorage` | `src/index.ts` | `AsyncLocalStorage<CorgeRuntimeState>` | Per async execution tree | Propagates `{ env, userId, role, step }` to `corge` and `useCorge()`. |
+| `corgeStorage` | `src/index.ts` | `AsyncLocalStorage<CorgeRuntimeState>` | Per async execution tree | Propagates `{ env, userId, role, step, taskChainDepth }` to `corge` and `useCorge()`. |
 | `workflowStorage` | `src/tasks/worker.ts` | `AsyncLocalStorage<ActiveWorkflowStore>` | Per workflow execution tree | Propagates `{ workflow, step, env }` to `useStep()` and `getWorkflowContext()`. |
-| `dbs` / `buckets` | `src/db/service.ts` | `[Firestore?, Firestore?]` / `[Bucket?, Bucket?]` | Process singleton (`[prod, dev]`) | Lazy-initialized Firestore & Storage Bucket instances for `isDev = false \| true`. |
+| `dbs` / `buckets` | `src/db/utils.ts` | `[Firestore?, Firestore?]` / `[Bucket?, Bucket?]` | Process singleton (`[prod, dev]`) | Lazy-initialized Firestore & Storage Bucket instances for `isDev = false \| true`. |
 | `cachedToken` / `cachedTokenExp` | `src/db/service.ts` | `string` / `number` | Refreshed 60s before expiry | Cached GCP ADC OAuth2 access token used by Cloud Tasks, FCM Push & Firestore Admin export. |
 | `collectionRegistry` | `src/db/schema.ts` | `Map<string, CollectionDefinition<any>>` | Populated at `corge.createApp()` | Holds all **11** built-in `corgeCollections` (`chat`, `file`, `user_auth_meta`, `auth_tokens`, `email_log`, `email_suppression`, `payment_customer`, `payment_usage`, `payment_transaction`, `webhook_delivery`, `cloud_task`) + user `collections`. |
 | `registeredAttachmentTypes` | `src/attachments/schema.ts` | `AttachmentTypesMap` | Populated at `corge.createApp()` | Holds document schemas from `init.attachmentTypes` and `agents[].attachmentTypes`. |
@@ -543,7 +570,7 @@ All **58** built-in routes are defined in [`src/router/defaults.ts`](../src/rout
 | `registeredPlans` / `registeredProducts` | `src/payments/schema.ts` | `Record<string, PlanDefinition>` / `Record<string, ProductDefinition>` | Populated at `corge.createApp()` | Holds registered subscription tiers and one-time purchasable products/token packs. |
 | `cloudDbRegistry` / `poolCache` / `drizzleCache` | `src/cloud/db/service.ts` | `Map`s keyed by `alias` / `${alias}:${env}` | Populated at `corge.createApp()`; lazy pools | Multi-alias Cloud SQL / PostgreSQL schemas, `pg.Pool` instances, and `drizzle-orm` clients (+ `testDbOverrides`). |
 | `handlerRegistry` | `src/cloud/tasks/service.ts` | `Map<string, CloudTaskHandlerDefinition>` | Populated at `corge.createApp()` | Registered delayed Cloud Task handlers (`kind: 'handler'`). |
-| `routeRuntimeState` / `sharedModulePromise` | `src/code/service.ts` & `src/code/sandbox.ts` | `RouteRuntimeState` / `Promise<QuickJSAsyncWASMModule>` | Compiled route invokers + `resolveCallerScopes` / singleton WASM module | Powers WASM Code Mode search/execution, Cloud Tasks route dispatch, and scoped `/api/mcp`. |
+| `routeRuntimeState` / `runModulePromise` | `src/code/service.ts` & `src/code/sandbox.ts` | `RouteRuntimeState` / `Promise<RunModule>` | Compiled route invokers + `resolveCallerScopes` / lazy `run` worker pool | Powers WASM Code Mode search/execution, Cloud Tasks route dispatch, and scoped `/api/mcp`. |
 | `webhookTargetsRegistry` | `src/webhooks/service.ts` | `Map<string, WebhookTargetDefinition>` | Populated at `corge.createApp()` | Registered outbound HMAC-signed webhook targets. |
 | `agentRegistry` | `src/chat/service.ts` | `Map<string, AgentConfig>` | Populated at `corge.createApp()` | Registered AI agents by agent ID. |
 | `toolRegistry` | `src/chat/service.ts` | `Map<string, WorkflowToolSpec>` | Populated at `corge.createApp()` | Sanitized route/workflow tools available to AI agents and `/api/mcp`. |
@@ -570,12 +597,12 @@ All **58** built-in routes are defined in [`src/router/defaults.ts`](../src/rout
 
 ```mermaid
 flowchart TD
-  Req["Incoming HTTP Request (/api/*)"] --> CORS["CORS + 25MiB BodyLimit + Env Binding Middleware (router/service.ts)"]
-  CORS --> Auth["#authenticateRequest(c, cfg) (router/guard.ts)"]
-  Auth --> RL["#applyRateLimit(c, cfg, userId) -> resilience.acquireHttpLimit() (utils/breaker.ts)"]
-  RL --> Invoke["Route Invoker: invoke(rawBody, env, userId, c, role, { wait }) (router/service.ts)"]
+  Req["Incoming HTTP Request (/api/*)"] --> EnvBind["Env Binding + CORS + 25MiB BodyLimit Middleware (router/service.ts)"]
+  EnvBind --> Auth["authenticateRequest(c, cfg) (router/guard.ts)"]
+  Auth --> RL["applyRateLimit(c, cfg, userId) -> resilience.acquireHttpLimit() (utils/breaker.ts)"]
+  RL --> Invoke["Route Invoker: invoke(rawBody, userId, c, role, opts) (router/service.ts)"]
   Invoke --> ZodIn["Parse params, query, and input via Zod schemas"]
-  ZodIn --> Guard["#enforceGuard(c, cfg, userId, parsed, role) (router/service.ts)"]
+  ZodIn --> Guard["enforceGuard(c, cfg, userId, parsed, role) (router/guard.ts)"]
   Guard --> ModeCheck{"cfg.mode === 'rest'?"}
 
   ModeCheck -- "'rest' (default)" --> RestStep["tasks.createStepRunner('rest') (tasks/service.ts)"]
@@ -595,25 +622,25 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-  Dispatch["tasks.dispatchWorkflowTask() (tasks/service.ts)"] --> Dedupe{"dedupeKey provided?"}
-  Dedupe -- "Yes: Transaction on _tasks/dedupe_<hash>" --> JoinOrInit["Join active run / return completed response / init epoch: 0"]
-  Dedupe -- "No: Create _tasks/<taskId> (epoch: 0)" --> Enqueue
-  JoinOrInit --> Enqueue["#enqueueBatched(payload, deadline) + watchTask(taskId) (tasks/service.ts)"]
+  Dispatch["tasks.dispatchWorkflowTask() (tasks/worker.ts)"] --> Dedupe{"dedupeKey provided?"}
+  Dedupe -- "Yes: Transaction on _tasks/dedupe_<hash>" --> JoinOrInit["Join active run / return completed response / init epoch: 1"]
+  Dedupe -- "No: Create _tasks/<taskId> (epoch: 1)" --> Enqueue
+  JoinOrInit --> Enqueue["enqueueBatched(payload, deadline) + watchTask(taskId) (tasks/watcher.ts)"]
 
   Enqueue --> MicroBatch["queueMicrotask -> Shard 0..19 -> Cloud Tasks tasks:batchCreate"]
-  MicroBatch --> Worker["tasks.executeWorkflowTask(payload) on Cloud Functions Worker (tasks/service.ts)"]
+  MicroBatch --> Worker["tasks.executeWorkflowTask(payload) on Cloud Functions Worker (tasks/worker.ts)"]
 
   Worker --> ClaimTx["Firestore Transaction: Verify expectedEpoch & non-terminal status -> Increment epoch = claimedEpoch"]
   ClaimTx --> Heartbeat["Start 20s Heartbeat Transaction Timer (aborts controller on StaleWorkerEpochError)"]
   Heartbeat --> StepRun["#runWithWorkflowContext -> wf.runTask(effectiveParams, step)"]
 
-  StepRun --> StepExec["executeSingleStep(stepId) (tasks/service.ts)"]
+  StepRun --> StepExec["executeSingleStep(stepId) (tasks/steps.ts)"]
   StepExec --> CachedCheck{"stepId in steps?"}
-  CachedCheck -- "Yes (Checkpoint Hit)" --> Hydrate["#maybeHydrateStepValue() (from Firestore or GCS _tasks/<id>/steps/<stepId>.json)"]
+  CachedCheck -- "Yes (Checkpoint Hit)" --> Hydrate["maybeHydrateStepValue() (from Firestore or GCS _tasks/<id>/steps/<stepId>.json)"]
   CachedCheck -- "No (Execute)" --> BudgetCheck["checkTimeBudgetYield() (75% of deadlineSeconds)"]
   BudgetCheck -- "Exceeded" --> YieldSig["Throw TaskYieldSignal('yield') -> Increment epoch & re-enqueue"]
-  BudgetCheck -- "Within Budget" --> RunStep["#runStep(fn, retryPolicy, timeout, signal) (tasks/service.ts)"]
-  RunStep --> Offload["#maybeOffloadStepValue() (>200KiB single or >150KiB cumulative -> GCS Claim-Check)"]
+  BudgetCheck -- "Within Budget" --> RunStep["runStepWithRetry(fn, retryPolicy, timeout, signal) (tasks/utils.ts)"]
+  RunStep --> Offload["maybeOffloadStepValue() (>200KiB single or >150KiB cumulative -> GCS Claim-Check)"]
   Offload --> FencedPersist["runFencedPersistOnce() Transaction: Verify doc.epoch === claimedEpoch & merge steps"]
 
   StepRun -- "Throws Error (Terminal)" --> CompTx["Transaction: Set status='compensating', epoch = claimedEpoch + 1"]
@@ -626,13 +653,13 @@ flowchart TD
 ```mermaid
 flowchart LR
   Proc["corge.attachments.process({ refs }) (attachments/service.ts)"] --> Preload["Batch-fetch existing 'file' docs via db.list(ids, bypassRbac: true)"]
-  Preload --> StepMap["step.map('process-attachments', tasks, #scanAttachmentTask, { shortCircuit })"]
-  StepMap -- "shortCircuit Hit (fileDoc.scan / scanError)" --> CachedOut["Return cached { ref, scan } or { ref, error } immediately"]
+  Preload --> StepMap["step.map('process-attachments', tasks, #scanTask, { shortCircuit })"]
+  StepMap -- "shortCircuit Hit (validated fileDoc.scan / scanError)" --> CachedOut["Return cached { ref, scan } or { ref, error } immediately"]
   StepMap -- "Cache Miss (20-way worker pool)" --> Scan["attachments.scan(input, { types, step })"]
 
   Scan --> SF["resilience.singleflight('scan:<env>:<ref>:<type>')"]
-  SF --> ShaDedup["#findCrossUserByShaSum(ref, shaSum, type) (cross-user Firestore dedupe)"]
-  ShaDedup -- "Miss" --> OCR["step('ocr'): ai.vision(dataUrl) -> Google Document AI OCR (or Vertex Vision if breaker OPEN)"]
+  SF --> ShaDedup["#findTenantScanByShaSum(userId, ref, shaSum, type) (tenant-isolated Firestore dedupe)"]
+  ShaDedup -- "Miss" --> OCR["step('ocr'): ai.vision(dataUrl) -> Google Document AI OCR + multi-provider multimodal failover"]
   OCR --> Classify["step('classify'): attachments.classify(markdown) -> ai.decide() (Gemini Decisions)"]
   Classify --> Extract["step('extract'): ai.generate(markdown, { model: ai.vertex.extractionModel, schema }) -> parseFields() via Zod"]
   Extract --> Persist["step('persist'): db.update('file', ref, { scan, scanError: null })"]
@@ -661,22 +688,21 @@ flowchart TD
   StreamText --> Tee["Tee SSE Stream: Client Response Stream + Background Monitor -> Atomic Firestore Batch Commit (user msg + assistant msg + vectors)"]
 ```
 
-### 4.5 Authentication, OIDC Social Login, Token Cache & Revocation Sync
+### 4.5 Authentication, RFC 9449 DPoP, Rotating Refresh, RFC 9470 Step-Up & Revocation Sync
 
 ```mermaid
 flowchart TD
-  TokenIn["#authenticateRequest(): Bearer Token or Session Cookie"] --> MasterCheck{"Matches SDK_API_KEY (timingSafeEqual)?"}
-  MasterCheck -- "Yes" --> AdminCtx["userId = 'admin', role = 'admin'"]
-  MasterCheck -- "No" --> Verify["auth.verifyToken(token, isCookie, checkRevoked, isDev) (auth/service.ts)"]
-
-  Verify --> CacheHit{"In tokenCache & not expired?"}
-  CacheHit -- "Yes" --> SyncCheck["If >3s since last sync -> async auth.syncRevocations() (_system/auth_revocations)"]
-  SyncCheck --> RevokedCheck{"revokedUsers[uid] >= cachedAt?"}
-  RevokedCheck -- "No (Valid)" --> ReturnAuth["Return { uid, role, emailVerified }"]
-  RevokedCheck -- "Yes (Revoked)" --> Evict["#evictUserTokens(uid) -> Re-verify with Firebase Auth"]
-  CacheHit -- "No" --> Evict
-  Evict --> FbVerify["singleflight -> getAuth().verifySessionCookie / verifyIdToken -> auth.setTokenCache()"]
-  FbVerify --> ReturnAuth
+  TokenIn["authenticateRequest(): Authorization: DPoP/Bearer or HttpOnly Session Cookie"] --> MasterCheck{"Matches SDK_API_KEY (timingSafeEqual)?"}
+  MasterCheck -- "Yes (exempt)" --> AdminCtx["userId = 'admin', role = 'admin', tokenType = 'MasterKey'"]
+  MasterCheck -- "No" --> CsrfCheck["Cookie mutations -> enforceCookieCsrf() (Origin / Sec-Fetch-Site / Content-Type)"]
+  CsrfCheck --> Verify["auth.verifyToken(token, isCookie, checkRevoked) (SHA-256 keyed tokenCache)"]
+  Verify --> TokenKind{"Corge EdDSA at+jwt OR Firebase token?"}
+  TokenKind -- "at+jwt" --> EdVerify["Stateless Ed25519 verify + cnf.jkt + raw auth_time/acr + user/fam/sid watermarks"]
+  TokenKind -- "Firebase" --> FbVerify["singleflight verifySessionCookie/verifyIdToken(t, true) + _dpop_bindings lookup"]
+  EdVerify --> DpopGate["RFC 9449 DPoP Enforcement & Anti-Downgrade (jkt, htm, trusted htu, ath, DPoP-Nonce, hybrid jti)"]
+  FbVerify --> DpopGate
+  DpopGate --> StepUp["enforceGuard(): RFC 9470 Step-Up (raw auth_time <= maxAge, acr allowlist, RAR, atomic _step_up_tickets)"]
+  StepUp --> ReturnAuth["Execute Route + Refresh DPoP-Nonce Header"]
 ```
 
 ---
@@ -688,7 +714,7 @@ flowchart TD
 The sole public entrypoint for `@corgelabs/corge`, defining `Corge`, `corge`, `useCorge`, `runWithCorge`, `getActiveCorgeState`, and the `corge.types.*` namespace.
 
 #### Module-Level State
-- **`corgeStorage`**: `new AsyncLocalStorage<CorgeRuntimeState>()` — Stores `{ env: AppBindings, userId: EntryId, role: DbRole, step?: StepRunner }` across async call trees.
+- **`corgeStorage`**: `new AsyncLocalStorage<CorgeRuntimeState>()` — Stores `{ env: AppBindings, userId: EntryId, role: DbRole, step?: StepRunner, taskChainDepth?: number }` across async call trees.
 
 #### Functions & Class Methods in `src/index.ts`
 
@@ -719,7 +745,7 @@ The sole public entrypoint for `@corgelabs/corge`, defining `Corge`, `corge`, `u
 - **Resolution Order**:
   1. Explicit `this.#explicitState` passed to `new Corge(state)`.
   2. Active `corgeStorage.getStore()` from `AsyncLocalStorage`.
-  3. Active workflow store `this.tasks.getActiveWorkflowStore()` + `this.#defaultEnv(isDevDefault)` with `{ userId: CORGE_CONFIG.auth.adminUserId, role: 'admin' }`.
+  3. Active workflow store `this.#tasks.internals.getActiveWorkflowStore()` + `this.#defaultEnv(isDevDefault)` with `{ userId: CORGE_CONFIG.auth.adminUserId, role: 'admin' }`.
 
 ##### 4. `Corge` Context Getters (`env`, `userId`, `role`, `caller`, `step`)
 - **Tier**: `Tier 1: Public (corge.*)`
@@ -752,10 +778,7 @@ The sole public entrypoint for `@corgelabs/corge`, defining `Corge`, `corge`, `u
 Centralized platform configuration, secret names, RBAC types, and deep-merge override helper.
 
 #### Constants & State
-- **`SECRET_NAMES`**: `['SDK_API_KEY', 'JINA_API_KEY', 'WEB_API_KEY'] as const`
-- **`AI_SECRET_NAMES`**: `['GEMINI_API_KEY', 'ANTHROPIC_API_KEY', 'OPENAI_API_KEY'] as const`
-- **`EMAIL_SECRET_NAMES`**: `['RESEND_API_KEY', 'RESEND_WEBHOOK_SECRET', 'POSTMARK_API_KEY', 'POSTMARK_WEBHOOK_SECRET', 'MAILTRAP_API_KEY', 'MAILTRAP_WEBHOOK_SECRET'] as const`
-- **`PAYMENT_SECRET_NAMES`**: `['STRIPE_*', 'DODO_*', 'PADDLE_*']` (live & sandbox API keys + webhook secrets; Cloud Functions bind only active + fallback providers)
+- **`SECRET_NAMES`**: `['SDK_API_KEY', 'JINA_API_KEY', 'WEB_API_KEY', 'DPOP_NONCE_SECRET', 'AUTH_SIGNING_KEY'] as const` (base platform secrets — `DPOP_NONCE_SECRET` and `AUTH_SIGNING_KEY` are strictly isolated from `SDK_API_KEY`, fail closed in prod if unset, and are auto-provisioned in GCP Secret Manager by `corge deploy`; active AI, Email, Payment, Cloud DB, Push & Webhook secrets are derived dynamically per active provider and environment in `src/router/functions.ts`)
 - **`CORGE_CONFIG`**: `CorgeConfig` singleton initialized from `process.env.GCP_PROJECT!` and `region = 'me-central1'`.
 
 #### Functions in `src/config.ts`
@@ -865,7 +888,7 @@ export interface CorgeConfig {
     tasks: CloudTasksConfig           // maxHorizonDays: 1825, maxChainDepth: 5, maxAttempts: 5
     push: CloudPushConfig             // timeoutMs: 10_000, ignoredTokenSubstrings?: readonly string[]
   }
-  codeMode: CodeModeConfig            // memoryLimitBytes: 16MiB, timeoutMs: 10_000, maxRpcCalls: 25, maxConcurrentExecutions: 8, allowDbAccess: false
+  codeMode: CodeModeConfig            // memoryLimitBytes: 16MiB, timeoutMs: 30_000, cpuTimeoutMs: 5_000, maxRpcCalls: 25, maxInFlightRpcCalls: 10, maxConcurrentExecutions: 8, allowDbAccess: false
   mcp: McpConfig                      // { mode: 'code' | 'tools' | 'hybrid' } (default 'hybrid')
   auth: {
     sessionCookie: string             // 'session'
@@ -873,7 +896,7 @@ export interface CorgeConfig {
     tokenCacheTtlMs: number           // 5 minutes
     tokenCacheMaxSize: number         // 2000
     adminUserId: string               // 'admin'
-    allowedOrigins: (string | RegExp)[] // buildDefaultAllowedOrigins(gcpProject): localhost + https://<project>.web.app + https://<project>.firebaseapp.com
+    allowedOrigins: (string | RegExp)[] // buildDefaultAllowedOrigins(gcpProject): https://<project>.web.app + https://<project>.firebaseapp.com (localhost allowed only in dev)
     oauth?: { googleClientIds?: string[]; appleClientIds?: string[] } // required for social OIDC (503 OIDC_NOT_CONFIGURED if empty)
   }
   emails: EmailsConfig                // provider: 'resend' | 'postmark' | 'mailtrap' + fallbackProviders?: EmailProvider[]
@@ -905,8 +928,8 @@ export interface CorgeConfig {
   7. `payment_customer`: `{ userId, email, name, stripeCustomerId, dodoCustomerId, paddleCustomerId, activeProvider, planId, subscriptionId, subscriptionStatus, currentPeriodStart, currentPeriodEnd, cancelAtPeriodEnd, bonusAiTokens, credits, bonusMetrics }`, `1:1` on `id`, `rbac.user: { own: ['read'] }`
   8. `payment_usage`: `{ userId, periodKey, planId, aiTokensUsed, aiInputTokens, aiOutputTokens, overageTokensReported, overageCarryTokens, metricsUsed, lastUpdatedAt }`, `1:N` on `userId`, `sortByUpdated: true`, `rbac.user: { own: ['read'] }`
   9. `payment_transaction`: `{ userId, provider, externalId, type, amount, currency, productOrPlanId, rawEventType, processedAt }`, `1:N` on `userId`, `sortByUpdated: true`, `rbac.user: { own: ['read'] }`
-  10. `webhook_delivery`: `{ eventId, eventType, target, status, attempts, httpStatus, lastError, deliveredAt }`, `global`, `sortByUpdated: true`, `rbac.user: {}` (admin-only)
-  11. `cloud_task`: `{ taskId, userId, userRole, kind, target, status, executeAt, scheduledFor, hopsRemaining, chainDepth, queue, cloudTaskName, dedupeKey, payload, result, error, errorCode, executedAt }`, `1:N` on `userId`, `sortByUpdated: true`, `rbac.user: { own: ['read'] }` (write-protected against user tampering)
+  10. `webhook_delivery`: `{ eventId, eventType, target, status, attempts, httpStatus, lastError, deliveredAt, leaseId, leaseUntilMs }`, `global`, `sortByUpdated: true`, `rbac.user: {}` (admin-only)
+  11. `cloud_task`: `{ taskId, userId, userRole, kind, target, status, executeAt, scheduledFor, hopsRemaining, chainDepth, queue, cloudTaskName, dedupeKey, leaseId, leaseUntilMs, payload, result, error, errorCode, executedAt }`, `1:N` on `userId`, `sortByUpdated: true`, `rbac.user: { own: ['read'] }` (write-protected against user tampering)
 - **`CORGE_COLLECTION_NAMES`** *(Tier 3: Module Export)*: `['chat', 'file', 'user_auth_meta', 'auth_tokens', 'email_log', 'email_suppression', 'payment_customer', 'payment_usage', 'payment_transaction', 'webhook_delivery', 'cloud_task'] as const` (11 collections).
 - **`collectionRegistry`** *(Tier 3: Module Export)*: `Map<string, CollectionDefinition<any>>` initialized with all 11 `corgeCollections`.
 
@@ -992,10 +1015,8 @@ export interface CorgeConfig {
 ### 6.2 [`src/db/service.ts`](../src/db/service.ts) (`class DbService`)
 
 #### Module Initialization & State
-- Initializes `firebase-admin/app` at module load with `projectId: CORGE_CONFIG.gcpProject`, `storageBucket: CORGE_CONFIG.storageBuckets.prod`, `serviceAccountId: CORGE_CONFIG.serviceAccount`, and an HTTPS `Agent({ keepAlive: true })`.
-- **`dbs`** *(Tier 4: File-Private)*: `[Firestore | undefined, Firestore | undefined]` (`[0]` = prod, `[1]` = dev).
-- **`buckets`** *(Tier 4: File-Private)*: `[Bucket | undefined, Bucket | undefined]` (`[0]` = prod, `[1]` = dev).
-- **`cachedToken` / `cachedTokenExp`** *(Tier 4: File-Private)*: Cached GCP ADC access token and expiry timestamp.
+- Lazily initializes `firebase-admin/app` on first Firestore/Storage access via `ensureFirebaseApp()` (`src/db/utils.ts`) with `projectId: CORGE_CONFIG.gcpProject`, `storageBucket: CORGE_CONFIG.storageBuckets.prod`, `serviceAccountId: CORGE_CONFIG.serviceAccount`, and an HTTPS `Agent({ keepAlive: true })`.
+- **`dbs` / `buckets` / `cachedToken` / `cachedTokenExp`** *(Tier 4: File-Private in `src/db/utils.ts`)*: `[Firestore | undefined, Firestore | undefined]` (`[0]` = prod, `[1]` = dev), `[Bucket | undefined, Bucket | undefined]`, and cached GCP ADC access token + expiry timestamp.
 
 #### Public & Internal Methods on `DbService` (`readonly #corge: Corge`)
 
@@ -1021,7 +1042,7 @@ export interface CorgeConfig {
   ```ts
   getGcpAccessToken = async (): Promise<string>
   ```
-- **Contract**: Returns `cachedToken` if valid for `> 60s`; otherwise coalesces via `this.#corge.resilience.singleflight('gcp:token', ..., { scope: 'global' })` to call `getApp().options.credential?.getAccessToken()`.
+- **Contract**: Returns `cachedToken` if valid for `> 60s`; otherwise coalesces via `this.#corge.internals.resilience.singleflight('gcp:token', ..., { scope: 'global' })` to call `getApp().options.credential?.getAccessToken()`.
 
 ##### 4. `#resolveRole`, `#hasAction`, `#resolveAllowedScope`, `#normalizeDates`, `#fromFirestoreDoc`, `#isEntryOwner`, `#fetchRawEntry`
 - **Tier**: `Tier 4: Private (#method)`
@@ -1041,15 +1062,16 @@ export interface CorgeConfig {
   ```
 - **Contract**: Evaluates `#resolveAllowedScope(collection, role, action)`. If `'none'`, returns `false`. If `'any'`, verifies existence if `docOrId` is a string ID, else returns `true`. If `'own'`, fetches doc if `docOrId` is a string ID and evaluates `#isEntryOwner(collection, doc, userId)`.
 
-##### 6. `create`, `read`, `list`, `listPage`, `update`, `delete`, `hardDelete`, `deleteChatMessagesSubcollection`
+##### 6. `create`, `read`, `list`, `listPage`, `update`, `delete`, `hardDelete`
 - **Tier**: `Tier 1: Public` (`corge.db.*`)
 - **Contract**:
-  - `create`: Enforces `'create'` RBAC scope, calls `this.#corge.resilience.acquireLimit('firestore')`, validates against `def.schema.parse()`, and writes new doc.
-  - `read`: Reads `collection/id`, normalizes dates, and enforces `'read'` RBAC scope.
-  - `list` & `listPage`: Queries/batches docs with RBAC auto-scoping, automatic missing-index in-memory sort fallback, and non-enumerable `nextCursor`.
-  - `update`: Enforces `canAccess(..., 'write')`, strips immutable/ownership fields, validates partial schema, updates doc, and returns `{ id, updated: true }`.
-  - `delete`: Soft-deletes doc (`deleted: true`) after `'delete'` RBAC check and returns `{ id, deleted: true }`.
-  - `hardDelete`: Permanently deletes doc, GCS file/chat subcollections, invokes `def.onHardDelete(existing, new Corge(this.#corge.stateSnapshot))`, and returns `{ id, deleted: true, hard: true }`.
+  - **Path-traversal & ID guard**: All document operations and `listPage` cursors validate IDs via `isSafeFirestoreDocId` (rejecting `/`, `.`, `..`, `\0`, and `__.*__` with `400 BAD_REQUEST`).
+  - `create`: Enforces `'create'` RBAC scope (including `M:N` `userIdsField` membership), calls `this.#corge.internals.resilience.acquireLimit('firestore')`, validates against `def.schema.parse()`, and uses atomic `docRef.create()` when `data.id` is provided (`409 CONFLICT` on collision).
+  - `read`: Checks `scope === 'none'` pre-read (`403`), reads `collection/id`, normalizes dates, and masks foreign-owned docs under `scope === 'own'` as `undefined` (no existence oracle).
+  - `list` & `listPage`: Queries/batches docs with RBAC auto-scoping, cursor ownership verification, `'deleted'` field preservation under `select`, automatic missing-index in-memory sort fallback, and non-enumerable `nextCursor`.
+  - `update`: Checks `scope === 'none'` pre-read (`403`), masks foreign `own` docs as `404 NOT_FOUND`, strips immutable/ownership fields (including `M:N` `userIdsField`), validates partial schema, updates doc, and returns `{ id, updated: true }`.
+  - `delete`: Soft-deletes doc (`deleted: true`) after RBAC `'delete'` check (masking foreign `own` docs as `404 NOT_FOUND`) and returns `{ id, deleted: true }`.
+  - `hardDelete`: Permanently deletes doc, GCS file/chat subcollections (erasure helpers live in `src/db/erasure.ts`), invokes `def.onHardDelete(existing, this.#corge)`, and returns `{ id, deleted: true, hard: true }`.
 
 ##### 7. `cascadeEraseUserCollections`
 - **Tier**: `Tier 2: Internal Hook` (`corge.internals.registry.cascadeEraseUserCollections`)
@@ -1116,7 +1138,7 @@ export interface CorgeConfig {
     contentType?: FileType
   ): Promise<string>
   ```
-- **Contract**: Calls `this.#corge.resilience.acquireLimit('storage')` and `bucket.file(ref).getSignedUrl({ version: 'v4', action, expires: expiresMs, contentType })`. Falls back to a deterministic `https://storage.googleapis.com/${bucket.name}/${ref}?...` URL if local ADC lacks signing credentials in dev/test.
+- **Contract**: Calls `this.#corge.internals.resilience.acquireLimit('storage')` and `bucket.file(ref).getSignedUrl({ version: 'v4', action, expires: expiresMs, contentType })`. Falls back to a deterministic `https://storage.googleapis.com/${bucket.name}/${ref}?...` URL only when `this.#corge.env.isDev` is true and local ADC lacks signing credentials. Pure validation/MIME/access helpers live in `src/files/utils.ts`.
 
 ##### 3. `getSignedUploadUrl`
 - **Tier**: `Tier 1: Public` (`corge.files.getSignedUploadUrl`)
@@ -1144,11 +1166,11 @@ export interface CorgeConfig {
 ##### 5. `download`, `get`, `list`, `delete`, `hardDelete`, `canAccess`, `bucket`
 - **Tier**: `Tier 1: Public` (`corge.files.*`)
 - **Contract**:
-  - `download(ref)`: Calls `this.#corge.resilience.acquireLimit('storage')` and downloads `(await this.bucket().file(ref).download())[0]`.
+  - `download(ref)`: Validates `fileRef` and `canAccess`, calls `this.#corge.internals.resilience.acquireLimit('storage')`, and downloads `(await this.bucket().file(ref).download())[0]`.
   - `get(ref)`: Runs `download(ref)` and `this.#corge.db.read('file', ref)` in parallel and returns validated `{ bytes, name, type }`.
   - `list(options)`: Delegates to `this.#corge.db.list('file', options)`.
   - `delete(ref)`: Soft-deletes via `this.#corge.db.delete('file', ref, { bypassRbac: true })`.
-  - `hardDelete(ref)`: Wraps `this.#corge.db.hardDelete('file', ref, { bypassRbac: true })` inside `step('hard-delete-file')` with a Saga `rollback` that restores the previous Firestore `file` metadata document if the parent workflow fails.
+  - `hardDelete(ref)`: Stages the GCS object to `_trash/`, hard-deletes the Firestore `file` doc inside `step('hard-delete-file')` with a Saga `rollback` that restores both the GCS object and Firestore metadata on failure (refusing to resurrect orphaned metadata if blob restore fails). In `'rest'` mode `_trash/` is removed immediately upon success; in `'workflow'` mode a `step.onCommit` hook removes `_trash/` once the workflow commits successfully (and a 1-day GCS Object Lifecycle rule on `_trash/` acts as defense-in-depth).
   - `canAccess(ref, userId)`: Delegates to `canAccessFile(userId, ref)`.
   - `bucket(isDev)`: Delegates to `this.#corge.db.bucket(isDev)`.
 
@@ -1159,7 +1181,7 @@ export interface CorgeConfig {
 Exports `corgeFilesRoutes` (`Tier 3: Module Export`) mounted into `RouterService.createApp`:
 - **`'files.list'`** (`GET /api/files`): Calls `corge.db.list('file', { userId })`.
 - **`'files.upload'`** (`POST /api/files`): Parses `multipart/form-data` field `'file'` and calls `corge.files.upload(...)`.
-- **`'files.get'`** (`GET /api/files/:ref`): Supports `?meta=true` (returns Firestore `file` doc), `?signed=true` (returns `corge.files.getSignedDownloadUrl`), or default binary `Response` (`cache-control: private, max-age=3600, immutable`).
+- **`'files.get'`** (`GET /api/files/:ref`): Supports `?meta=true` (returns Firestore `file` doc), `?signed=true` (returns `corge.files.getSignedDownloadUrl`), or default binary `Response` (`cache-control: private, max-age=3600, immutable`, `x-content-type-options: nosniff`, `content-security-policy: default-src 'none'; sandbox`, and RFC 5987 ASCII + UTF-8 `content-disposition`).
 - **`'files.delete'`** (`DELETE /api/files/:ref`): Calls `corge.files.delete(ref)`.
 
 ---
@@ -1172,17 +1194,18 @@ Defines `DecisionQuestion`, `DecisionAnswer`, `DecideResult`, `VisionOptions`, `
 
 ---
 
-### 8.2 [`src/ai/service.ts`](../src/ai/service.ts) (`class AiService`) & [`src/ai/utils.ts`](../src/ai/utils.ts)
+### 8.2 [`src/ai/service.ts`](../src/ai/service.ts) (`class AiService`) & Sub-Engines (`providers.ts`, `decisions.ts`, `vision.ts`, `utils.ts`)
 
 Multi-provider AI dispatch across **Google Cloud Vertex (`vertex`)**, **Anthropic Claude API (`anthropic`)**, and **OpenAI API (`openai`)** with ordered runtime failover (`[ai.provider, ...ai.fallbackProviders]`) and per-provider circuit breakers (`ai-vertex`, `ai-anthropic`, `ai-openai`, `docai`, `decisions-vertex`, `decisions-openai`, `ai-jina`).
 
 #### Helpers (`src/ai/utils.ts`) & Methods on `AiService` (`readonly #corge: Corge`)
 - **`resolveModelForProvider`, `isAiFailoverEligible`, `formatDocAiPages`, `toGeminiDecisionQuestions`, `toOpenAiDecisionQuestions`, `normalizeGeminiDecisionAnswers`, `normalizeOpenAiDecisionAnswers`, `buildStructuredDecideSpec`, & `normalizeUsage`** *(Tier 4: Domain-Internal in `src/ai/utils.ts`)*: Maps semantic model tiers (`'default' | 'expert'`) and foreign model slugs across providers during failover, normalizes Gemini and OpenAI Decisions wire contracts, and formats Document AI OCR pages.
-- **`languageModel(modelOrTier?, providerOverride?)`** (`Tier 1: corge.ai.languageModel`): Returns a resilient `LanguageModelV4` proxy wrapping `doGenerate` and `doStream` inside per-provider `ai-${provider}` circuit breakers with automatic runtime failover across `[ai.provider, ...ai.fallbackProviders]`.
-- **`decide(state, questions)`** (`Tier 1: corge.ai.decide`): Evaluates `noul`, `choice`, and `score` questions with ordered runtime failover across Gemini Decisions (`POST /v1beta/decisions`, `gemini-decision-1`), OpenAI Decisions (`POST /v1/decisions`, `gpt-6-luna`), and Anthropic structured output (`claude-haiku-5-5`).
+- **`languageModel(modelOrTier?, providerOverride?)`** (`Tier 1: corge.ai.languageModel`): Returns a resilient `LanguageModelV4` proxy wrapping `doGenerate` and `doStream` (with automatic token metering on both completion and stream cancellation) inside per-provider `ai-${provider}` circuit breakers with automatic runtime failover across `[ai.provider, ...ai.fallbackProviders]`.
+- **`decide(state, questions, signal?)`** (`Tier 1: corge.ai.decide`): Evaluates `noul`, `choice`, and `score` questions with ordered runtime failover across Gemini Decisions (`POST /v1beta/decisions`, `gemini-decision-1`), OpenAI Decisions (`POST /v1/decisions`, `gpt-6-luna`), and Anthropic structured output (`claude-haiku-5-5`).
+- **`describeImage(imageUrl, signal?)`** (`Tier 1: corge.ai.describeImage`): Enforces AI quota and meters token usage while describing an image (`data:` URL or public image URL) across Vertex / Anthropic / OpenAI via `src/ai/vision.ts`.
 - **`vision(documentUrl, opts?)`** (`Tier 1: corge.ai.vision`): On `vertex`, runs GCP Document AI `OCR_PROCESSOR` (`docai` breaker, up to 30 PDF pages) + `extractionModel` (`gemini-3.5-flash-lite`) JSON extraction (with multimodal vision fallback); on `anthropic` (`claude-haiku-5-5`) and `openai` (`gpt-6-luna`), runs single-pass native PDF/image multimodal transcription + structured `annotation` extraction.
 - **`generate(promptOrMessages, opts?)`** (`Tier 1: corge.ai.generate`): Acquires `'ai'` rate limit and calls `generateText` on the resilient `this.languageModel(opts?.model ?? 'default', opts?.provider)` proxy with optional `Output.object({ schema })`.
-- **`embed(text)`** (`Tier 1: corge.ai.embed`): Returns `null` if `text.trim().length < 15`; otherwise follows `[ai.provider, ...ai.fallbackProviders]` 1:1 (`'vertex'` → Vertex `text-embedding-005` `768d`, `'openai'` → OpenAI `text-embedding-3-small` `768d`, `'anthropic'` → Jina `jina-embeddings-v3` `768d` via `JINA_API_KEY`).
+- **`embed(text, signal?)`** (`Tier 1: corge.ai.embed`): Returns `null` if `text.trim().length < 15`; otherwise follows `[ai.provider, ...ai.fallbackProviders]` 1:1 (`'vertex'` → Vertex `text-embedding-005` `768d`, `'openai'` → OpenAI `text-embedding-3-small` `768d`, `'anthropic'` → Jina `jina-embeddings-v3` `768d` via `JINA_API_KEY`).
 
 ---
 
@@ -1253,26 +1276,22 @@ Multi-provider AI dispatch across **Google Cloud Vertex (`vertex`)**, **Anthropi
 
 #### Methods in `src/attachments/service.ts` (`readonly #corge: Corge`)
 
-##### 1. `#buildScanError` & 2. `#extractHttpStatus`
-- **Tier**: `Tier 4: Private (#method)`
-- **Contract**: Constructs a structured `FileScanError` (`status: 'unparseable'`, `reason`, `agentHint`, `diagnosticMessage` truncated to 500 chars, `failedAt`) and extracts HTTP status codes from error objects.
-
-##### 3. `classifyPermanentScanDefect`
-- **Tier**: `Tier 3: Internal Service Method`
+##### 1. `buildScanError`, `extractHttpStatus` & `classifyPermanentScanDefect` (`src/attachments/utils.ts`)
+- **Tier**: `Tier 4: Domain-Internal` (`src/attachments/utils.ts`) / `Tier 3: Internal Service Method` (`AttachmentsService.classifyPermanentScanDefect`)
 - **Signature**:
   ```ts
-  classifyPermanentScanDefect = (err: unknown): FileScanError | null
+  classifyPermanentScanDefect = (err: unknown, allowRawDefect4xx = true): FileScanError | null
   ```
 - **Contract**: Distinguishes transient upstream failures (`408`, `429`, `5xx`, timeouts, socket resets — returns `null` so retries/hedging proceed) from permanent document defects:
   - `'PASSWORD_PROTECTED'` (`password` / `encrypted`)
   - `'UNSUPPORTED_FORMAT'` (`415` / `unsupported media`)
   - `'EMPTY_OR_UNREADABLE'` (`empty description` / `no readable text`)
   - `'CLASSIFICATION_REJECTED'` (`classification_rejected`)
-  - `'CORRUPTED_FILE'` (`400` / `422` / `corrupt` / `malformed` / `invalid pdf` / `invalid image`)
+  - `'CORRUPTED_FILE'` (`corrupt` / `malformed` / `invalid pdf` / `invalid image`; raw `400`/`422` only on raw-file OCR/vision steps where `allowRawDefect4xx === true`)
 
-##### 4. `#wrapScanStep` & 5. `#findCrossUserByShaSum`
+##### 4. `#wrapScanStep` & 5. `#findTenantScanByShaSum`
 - **Tier**: `Tier 4: Private (#method)`
-- **Contract**: `#wrapScanStep` converts permanent defects into `NonRetryableError`; `#findCrossUserByShaSum` queries `file` (`where('shaSum', '==', shaSum).limit(5)`) to reuse already-validated `scan` or `scanError` across users.
+- **Contract**: `#wrapScanStep` converts permanent defects into `NonRetryableError`; `#findTenantScanByShaSum` queries `file` (`where('userId', '==', ownerUid).where('shaSum', '==', shaSum).limit(5)`) to reuse already-validated `scan` results strictly within the same tenant (never leaking across users and never reusing `scanError`).
 
 ##### 6. `classify`
 - **Tier**: `Tier 1: Public` (`corge.attachments.classify`)
@@ -1295,20 +1314,20 @@ Multi-provider AI dispatch across **Google Cloud Vertex (`vertex`)**, **Anthropi
   ): Promise<ScanAttachmentOutput>
   ```
 - **Contract & Step Pipeline**:
-  - Coalesced via `this.#corge.resilience.singleflight('scan:${env}:${ref}:${type}')`.
-  - **`step('read-meta')`**: Reads `file` doc (unless `preloadedFile` was passed by `process`). Returns cached `entry.scan` or throws `NonRetryableError` if `entry.scanError` exists.
-  - Checks `#findCrossUserByShaSum(ref, shaSum, type)` for cross-user SHA-256 cache hits.
-  - **`getDataUrl`** *(inner lazy closure)*: Downloads file bytes from GCS once and encodes as `data:${contentType};base64,...`.
-  - **`step('ocr')`**: Calls `this.#corge.ai.vision(await getDataUrl(), { fallbackVision: breaker.state === 'OPEN', signal })` (strictly 1 OCR pass per document).
+  - Coalesced via `this.#corge.internals.resilience.singleflight('scan:${env}:${ref}:${type}')`.
+  - **`step('read-meta')`**: Reads `file` doc (unless `preloadedFile` was passed by `process`). Returns validated cached `entry.scan` (via unified `validateCachedScan`) or throws `NonRetryableError` if `entry.scanError` exists.
+  - Checks `#findTenantScanByShaSum(ownerUid, ref, shaSum, type)` for tenant-isolated SHA-256 cache hits.
+  - **`getDataUrl`** *(inner lazy closure)*: Downloads file bytes from GCS once (evicting rejected promises on error) and encodes as `data:${contentType};base64,...`.
+  - **`step('ocr')`**: Calls `this.#corge.ai.vision(await getDataUrl(), { signal })` (strictly 1 OCR pass per document with automatic transient provider failover).
   - **`step('vision')`**: Triggered if OCR returned empty markdown, or if an image was classified as `'other'`.
   - **`step('classify')`**: Calls `this.classify(markdown, types)` when `type` was not pre-specified.
   - **`step('extract')`**: Single-pass structured extraction — when `markdown` is already available and `types[resolvedType]?.schema` exists, calls `this.#corge.ai.generate(markdown, { model: this.#corge.config.ai.vertex.extractionModel, schema: types[resolvedType]!.schema, signal })` (`gemini-3.5-flash-lite` on `vertex`, mapping automatically to `defaultModel` on `anthropic`/`openai`) without re-uploading bytes or running a second OCR pass, then validates via `parseFields()`.
   - Rejects documents with `< 5` chars and `0` extracted fields as `'EMPTY_OR_UNREADABLE'`.
   - **`step('persist')`**: Writes `{ scan, scanError: null }` to `file/{ref}`. On permanent defect, persists `{ scanError: defect, scan: null }` to `file/{ref}` and throws `NonRetryableError`.
 
-##### 8. `scanShortCircuit` & 9. `#scanAttachmentTask`
+##### 8. `scanShortCircuit` & 9. `#scanTask`
 - **Tier**: `Tier 3: Internal Service Method` / `Tier 4: Private (#method)`
-- **Contract**: `scanShortCircuit` reads `file/{ref}` before enqueuing a Cloud Task and returns cached `scan` in ~15ms; `#scanAttachmentTask` wraps `scan` for `process` fan-out.
+- **Contract**: `scanShortCircuit` reads `file/{ref}` before enqueuing a Cloud Task and returns validated cached `scan` in ~15ms; `#scanTask` wraps `scan` for `process` fan-out.
 
 ##### 10. `process`
 - **Tier**: `Tier 1: Public` (`corge.attachments.process`, also `POST /api/process-attachments`)
@@ -1320,7 +1339,7 @@ Multi-provider AI dispatch across **Google Cloud Vertex (`vertex`)**, **Anthropi
   ): Promise<ProcessAttachmentsOutput>
   ```
 - **Contract & Side Effects**:
-  - Parses `tasks = extractAttachmentTasks(raw)` and batch-fetches all unique `file` docs in a single `this.#corge.db.list('file', { ids: uniqueRefs, bypassRbac: true })` call.
+  - Parses `tasks = extractAttachmentTasks(raw)` and batch-fetches all unique `file` docs in a single `this.#corge.db.list('file', { ids: uniqueRefs, limit: Math.max(1, uniqueRefs.length), bypassRbac: true })` call.
   - Executes `step.map('process-attachments', tasks, ...)` with per-item `shortCircuit` (resolving cached `fileDoc.scan` or `fileDoc.scanError` immediately) and `scanDeadlineSeconds` (`120s`) timeout per uncached item.
 
 ---
@@ -1328,8 +1347,8 @@ Multi-provider AI dispatch across **Google Cloud Vertex (`vertex`)**, **Anthropi
 ### 9.3 [`src/attachments/routes.ts`](../src/attachments/routes.ts)
 
 Exports `corgeAttachmentsRoutes` (`Tier 3: Module Export`):
-- **`'attachments.scan'`** (`POST /api/scan-attachment`, `mode: 'workflow'`): Uses `corge.attachments.scanShortCircuit` and `corge.attachments.scan`.
-- **`'attachments.process'`** (`POST /api/process-attachments`, `mode: 'workflow'`): Calls `corge.attachments.process(input, { step })`.
+- **`'attachments.scan'`** (`POST /api/scan-attachment`, `mode: 'workflow'`): Uses `corge.internals.context.scanShortCircuit` and `corge.attachments.scan`.
+- **`'attachments.process'`** (`POST /api/process-attachments`, `mode: 'workflow'`): Uses `corge.internals.context.processShortCircuit` and `corge.attachments.process(input, { step })`.
 
 ---
 
@@ -1343,25 +1362,24 @@ Exports `corgeAttachmentsRoutes` (`Tier 3: Module Export`):
 
 ---
 
-### 10.2 [`src/auth/service.ts`](../src/auth/service.ts) (`class AuthService`) & Sub-Engines (`session.ts`, `oidc.ts`, `recovery.ts`, `utils.ts`)
+### 10.2 [`src/auth/service.ts`](../src/auth/service.ts) (`class AuthService`) & Sub-Engines (`session.ts`, `oidc.ts`, `recovery.ts`, `meta.ts`, `utils.ts`)
 
-Session cookies, in-memory token caching (`auth/session.ts`), cross-instance Firestore revocation watermarks (`_system/auth_revocations` in `auth/session.ts`), OIDC JWK verification for Google & Apple Sign-In (`auth/oidc.ts`), IdentityToolkit email/password flows, OTP/magic-token lifecycle (`auth_tokens` in `auth/recovery.ts`), account recovery, and GDPR user erasure (`auth/service.ts`).
+Session cookies, in-memory token caching (`auth/session.ts`), cross-instance Firestore revocation watermarks (`_system/auth_revocations` in `auth/session.ts`), OIDC JWK verification for Google & Apple Sign-In (`auth/oidc.ts`), `user_auth_meta` helpers (`auth/meta.ts`), IdentityToolkit email/password flows, OTP/magic-token lifecycle (`auth_tokens` in `auth/recovery.ts`), account recovery, and GDPR user erasure (`auth/service.ts`).
 
 #### Module-Level Warmup & State
-- **`authWarm`** *(Tier 3: Module Export)*: Pre-fetches Firebase Auth ID token & session cookie public keys at cold start.
+- **`warmAuth()`** *(Tier 2: `corge.internals.auth.warmAuth`)*: Lazy method that pre-fetches Firebase Auth ID token & session cookie public keys (bounded by a 3s unref'd timeout; no-op when `gcpProject` is unset).
 - **`tokenCache`** *(Tier 2: `corge.internals.auth.tokenCache`)*: `new Map<string, CachedTokenEntry>()`
 - **`revocationWatermarks`** *(Tier 4: File-Private)*: `[RevocationWatermarkState, RevocationWatermarkState]` for prod (`[0]`) and dev (`[1]`).
-- **`jwksCache`** *(Tier 4: File-Private)*: `new Map<OAuthProvider, JwksCacheEntry>()` caching Google and Apple public keys for 1 hour.
-- **`devEmailOutbox`** *(Tier 4: File-Private)*: `new Map<string, TransactionalEmailPayload>()`
+- **`jwksCache`** *(Tier 4: File-Private)*: `new Map<OAuthProvider, JwksCacheEntry>()` caching Google and Apple public keys for 1 hour. (Note: `#devEmailOutbox` lives in the Emails domain at `src/emails/service.ts`.)
 
 #### Public & Internal Methods on `AuthService` (`readonly #corge: Corge`)
-1. **Token Cache & Revocation Watermarks**:
-   - `setTokenCache(token, uid, role?, exp?, strictVerified?, emailVerified?)` (`Tier 2: corge.internals.auth.setTokenCache`)
-   - `#evictUserTokens(uid, revokedAt?)` (`Tier 4: Private`)
+1. **Token Cache & Revocation Watermarks (`src/auth/session.ts`)**:
+   - `setTokenCache(token, uid, role?, exp?, strictVerified?, emailVerified?, authTimeMs?, minCachedAt?)` (`Tier 2: corge.internals.auth.setTokenCache`)
+   - `evictCachedUserTokens(uid, revokedAt?)` (`Tier 4: Domain-Internal`)
+   - `revokeUserSessions(uid, isDev?, opts?)` (`Tier 4: Domain-Internal` — unified `revokeRefreshTokens` + dual-slot revocation watermark update)
    - `recordRevocation(uid, isDev?)` (`Tier 2: corge.internals.auth.recordRevocation`)
-   - `#clearUserRevocation(uid, isDev?)` (`Tier 4: Private`)
-   - `syncRevocations(isDev?, force?)` (`Tier 2: corge.internals.auth.syncRevocations`)
-   - `verifyToken(token, isCookie, checkRevoked, isDev?)` (`Tier 2: corge.internals.auth.verifyToken`)
+   - `syncRevocations(isDev?, force?, failClosed?)` (`Tier 2: corge.internals.auth.syncRevocations`)
+   - `verifyToken(token, isCookie, checkRevoked, isDev?)` (`Tier 2: corge.internals.auth.verifyToken` — passes `checkRevoked = true` unconditionally to Firebase Auth, enforces `authTimeMs <= revokedAt` watermark eviction, and maintains LRU order on hit)
 2. **Sessions, Email Auth & OIDC Social Login**:
    - `setSessionCookie(c, sessionCookie)` (`Tier 3: Internal Service Method`)
    - `mintCustomToken(uid?)` (`POST /api/auth/custom-token`)
@@ -1369,13 +1387,13 @@ Session cookies, in-memory token caching (`auth/session.ts`), cross-instance Fir
    - `signUpEmail(email, password, name?)` & `signInEmail(email, password)` (`POST /api/auth/sign-up/email`, `POST /api/auth/sign-in/email`)
    - `registerTestOidcPublicKey(jwk)` (`Tier 2: corge.internals.auth.registerTestOidcPublicKey`)
    - `signInSocial(raw)` (`Tier 1: corge.auth.signInSocial`, `POST /api/auth/sign-in/social`): Fails closed with `503 OIDC_NOT_CONFIGURED` unless `auth.oauth.googleClientIds` / `appleClientIds` are configured (except dev test JWK).
-   - `revokeSession(sessionCookie)` (`POST /api/auth/sign-out`)
+   - `revokeSession(token, isCookie?)` (`POST /api/auth/sign-out`)
 3. **Transactional OTPs, Verification, Password Reset & Account Recovery**:
    - `hashToken(raw)` (`Tier 2: corge.internals.auth.hashToken`)
    - `sendVerificationEmail(userId?)` & `verifyEmail(raw)` (`Tier 1: corge.auth.*`)
    - `forgotPassword(raw)` & `resetPassword(raw)` (`Tier 1: corge.auth.*`)
    - `setRecoveryEmail(raw, userId?)` & `verifyRecoveryEmail(raw, userId?)` (`Tier 1: corge.auth.*`)
-   - `initiateAccountRecovery(raw)` & `completeAccountRecovery(raw)` (`Tier 1: corge.auth.*`): Resets `emailVerified: false` on the new primary email in both Firebase Auth and `user_auth_meta`, revokes all prior sessions, and dispatches a fresh `verify_email` OTP.
+   - `initiateAccountRecovery(raw)` & `completeAccountRecovery(raw)` (`Tier 1: corge.auth.*`): Resets `emailVerified: false` on the new primary email, rotates password (CSPRNG if no `newPassword` provided), unlinks compromised OAuth providers, revokes all prior sessions, and dispatches a fresh `verify_email` OTP.
 4. **User Administration & GDPR Erasure**:
    - `getUser(uid)` (`Tier 1: corge.auth.getUser`)
    - `listUsers(opts?)` & `listUsersPage(opts?)` (`Tier 1: corge.auth.*`)
@@ -1388,7 +1406,8 @@ Session cookies, in-memory token caching (`auth/session.ts`), cross-instance Fir
 ### 10.3 [`src/auth/routes.ts`](../src/auth/routes.ts)
 
 - **`respondWithSession`** *(Tier 4: File-Private)*: Awaits `{ user, sessionCookie }`, calls `corge.internals.auth.setSessionCookie(c, sessionCookie)`, and returns `user`.
-- **`corgeAuthRoutes`** *(Tier 3: Module Export)*: Defines the 18 authentication route handlers listed in [Section 3.3](#33-master-built-in-http-routes-corge_route_defaults--58-endpoints).
+- **`corgeAuthRoutes`** *(Tier 3: Module Export)*: Defines the 25 authentication, DPoP, rotating refresh, discovery, step-up & back-channel logout route handlers listed in [Section 3.3](#33-master-built-in-http-routes-corge_route_defaults--65-endpoints).
+- **Universal WebCrypto Client Subpath (`@corgelabs/corge/dpop` in `src/dpop.ts`)**: Zero-dependency client exports (`generateDpopKeyPair`, `computeJwkThumbprint`, `computeOidcBoundNonce`, `createDpopProof`, `parseWwwAuthenticateChallenge`, `createDpopFetch`, `createIndexedDbDpopKeyStore`) compatible with Browsers, Capacitor, Cloudflare Workers, Bun, and Node 24.
 
 
 ---
@@ -1411,13 +1430,13 @@ Session cookies, in-memory token caching (`auth/session.ts`), cross-instance Fir
   ```
 - **Contract**: Formats a scanned attachment into `[attached <filename> (ref: <ref>) (type: <type>) (fields: <json>) (markdown: <md>)]\n` (or `(error: <err>)`) for injection into `<staged_attachments>`.
 
-##### 2. `isSafePublicUrl`
-- **Tier**: `Tier 3: Module Export`
+##### 2. `isSafePublicUrl` (in `src/utils/crypto.ts`, consumed by `src/chat/service.ts`)
+- **Tier**: `Tier 3: Module Export` (`src/utils/index.ts`)
 - **Signature**:
   ```ts
-  export const isSafePublicUrl = (raw?: string): boolean
+  export const isSafePublicUrl = (raw: string, opts?: { allowHttp?: boolean }): boolean
   ```
-- **Contract**: SSRF protection predicate for `web_search`. Allows only `http:` / `https:` URLs and blocks numeric/hex IPs, `localhost`, loopback (`127.*`, `::1`), RFC1918/CGNAT (`10.*`, `100.64/10`, `169.254.*`, `172.16/12`, `192.168.*`), cloud metadata (`metadata.*`), IPv6 link-local/ULA, and `.internal` / `.local` / `.nip.io` / `.sslip.io` domains.
+- **Contract**: Shared SSRF protection predicate for `web_search`, outbound webhooks, `ai.describeImage`, and `cloud.tasks` HTTP targets. Enforces `https:` by default (allowing `http:` only with explicit `{ allowHttp: true }`), rejects embedded credentials, strips trailing FQDN dots, and blocks numeric/hex IPs, `localhost`, loopback (`127.*`, `::1`), RFC1918/CGNAT (`10.*`, `100.64/10`, `169.254.*`, `172.16/12`, `192.168.*`), cloud metadata (`metadata.*`), 128-bit IPv6 special-use ranges (NAT64 `64:ff9b::/96`, SIIT, IPv4-mapped/compatible, 6to4, Teredo, zone IDs, link-local, ULA, multicast), and `.internal` / `.local` / `.nip.io` / `.sslip.io` / `.xip.io` / `.localtest.me` domains. `assertSafePublicUrl` additionally performs a timeout-bounded DNS resolution check.
 
 ##### 3. `extractPart`
 - **Tier**: `Tier 3: Module Export`
@@ -1469,10 +1488,10 @@ Session cookies, in-memory token caching (`auth/session.ts`), cross-instance Fir
 
 ---
 
-### 11.2 [`src/chat/service.ts`](../src/chat/service.ts) (`class ChatService`) & Sub-Engines (`context.ts`, `stream.ts`, `utils.ts`)
+### 11.2 [`src/chat/service.ts`](../src/chat/service.ts) (`class ChatService`) & Sub-Engines (`context.ts`, `stream.ts`, `history.ts`, `openai.ts`, `utils.ts`)
 
 #### Module Constants & Registries
-- **`FORBIDDEN_TOOL_SCHEMA_KEYS`** *(Tier 4: File-Private)*: `new Set(['userId', 'chatId', 'role', 'userRole', 'token', 'idToken', 'apiKey', 'session'])` — Stripped from both LLM tool JSON Schemas and runtime LLM tool arguments to prevent prompt-injected privilege/tenant spoofing.
+- **`FORBIDDEN_TOOL_SCHEMA_KEYS`** *(Tier 3: Module Export in `src/chat/utils.ts`)*: `new Set(['userId', 'chatId', 'role', 'userRole', 'token', 'idToken', 'apiKey', 'session'])` — Stripped from non-admin LLM tool JSON Schemas and runtime LLM tool arguments (while preserving explicit `:param` keys and admin tool parameters) to prevent prompt-injected privilege/tenant spoofing.
 - **`toolRegistry`** *(Tier 4: File-Private)*: `new Map<string, WorkflowToolSpec>()`
 - **`agentRegistry`** *(Tier 4: File-Private)*: `new Map<string, AgentConfig>()`
 - **`contextCatalog` & `markdownCache`** *(Tier 4: File-Private)*: `readonly ContextItemSpec[]` and `Map<string, string>()`
@@ -1487,7 +1506,7 @@ Session cookies, in-memory token caching (`auth/session.ts`), cross-instance Fir
 ##### 2. Built-In AI Tools & Tool Builder (`#webSearchTool`, `#createReasoningExpertTool`, `#buildAgentToolsForTurn`, `#resolveStepActiveTools`)
 - **Tier**: `Tier 4: Private (#method)`
 - **Contract**:
-  - `#webSearchTool`: Validates `url` with `isSafePublicUrl(url)` (falling back to DuckDuckGo HTML search if `url` is absent/unsafe) and streams up to `6,000` chars (URL) or `4,000` chars (search) via Jina Reader (`https://r.jina.ai/${target}`).
+  - `#webSearchTool`: Validates `url` with `assertSafePublicUrl(url)` + path-traversal rejection (falling back to DuckDuckGo HTML search if `url` is absent/unsafe) and streams up to `6,000` chars (URL) or `4,000` chars (search) via Jina Reader (`https://r.jina.ai/${target}`).
   - `#createReasoningExpertTool`: Delegates complex multi-constraint reasoning problems to `ctx.corge.ai.generate(..., { schema: ReasoningExpertOutputDto, model: 'expert', signal: ctx.abortSignal })`.
   - `#buildAgentToolsForTurn`: Resolves `toolKeys` into AI SDK `ToolSet` entries, wrapping every workflow tool execution inside `runWithCorge(coreState, ...)` and stripping `FORBIDDEN_TOOL_SCHEMA_KEYS`.
   - `#resolveStepActiveTools`: Implements phased tool exposure via `agent.toolPresets` (`stepNumber === 0` exposes `discovery` + `workflow`; `stepNumber > 0` narrows to `workflow`).
@@ -1536,8 +1555,8 @@ Session cookies, in-memory token caching (`auth/session.ts`), cross-instance Fir
   ```
 - **Contract**: `messages` verifies chat ownership and lists paginated messages from `chat/{chatId}/messages` in chronological order. `cancel` sets `activeGenerationId: null` on `chat/{chatId}`, aborts local `activeGenerations` controller, and awaits `completionPromise` (up to `2.5s`) so partial assistant text is committed.
 
-##### 6. Route Backing Methods (`saveChatRoute`, `listMessagesRoute`, `cancelChatRoute`, `streamChatRoute`, `mcpRoute`, `listOpenaiModelsRoute`, `openaiCompletionsRoute`)
-- **Tier**: `Tier 3: Internal Service Method`
+##### 6. Route Backing Methods (`ChatStreamEngine.{saveChat, streamChatSse}`, `ChatService.{messages, cancel}`, `mcpRoute`, `listOpenaiModels`, `handleOpenaiCompletions`)
+- **Tier**: `Tier 3: Internal Service / Sub-Engine Methods` (`src/chat/{stream,service,routes,openai}.ts`)
 - **Contract**: Backs `/api/chats*`, `/api/mcp`, `/api/v1/models`, and `/api/v1/chat/completions`.
 
 ---
@@ -1556,9 +1575,9 @@ Defines all workflow types and interfaces: `TaskStatus` (`'running' | 'sleeping'
 
 ---
 
-### 12.2 [`src/tasks/service.ts`](../src/tasks/service.ts) (`class TasksService`) & Sub-Engines (`steps.ts`, `watcher.ts`, `worker.ts`, `utils.ts`)
+### 12.2 [`src/tasks/service.ts`](../src/tasks/service.ts) (`class TasksService`) & Sub-Engines (`steps.ts`, `watcher.ts`, `worker.ts`, `claim-check.ts`, `utils.ts`)
 
-Consolidates step retry/Claim-Check (`tasks/steps.ts` & `tasks/utils.ts`), durable `StepRunner` (`tasks/steps.ts`), sharded Cloud Tasks micro-batch queue & Firestore watcher (`tasks/watcher.ts`), workflow dispatcher/worker executor (`tasks/worker.ts`), and task status/signal/cancel operations (`tasks/service.ts`).
+Consolidates step retry (`tasks/utils.ts`), task-scoped GCS Claim-Check (`tasks/claim-check.ts`), durable `StepRunner` (`tasks/steps.ts`), sharded Cloud Tasks micro-batch queue & Firestore watcher (`tasks/watcher.ts`), workflow dispatcher/worker executor (`tasks/worker.ts`), and task status/signal/cancel operations (`tasks/service.ts`).
 
 #### Signal Classes & Module State
 - **`TaskYieldSignal`**: Control-flow signal (`'sleeping' | 'waiting_signal' | 'continue_as_new' | 'yield'`) thrown by `step.sleep`, `step.waitForSignal`, `step.continueAsNew`, and `checkTimeBudgetYield`.
@@ -1571,7 +1590,7 @@ Consolidates step retry/Claim-Check (`tasks/steps.ts` & `tasks/utils.ts`), durab
 ##### 1. `#maybeOffloadStepValue`, `#maybeHydrateStepValue`, `#runStep`, `allWithRollback`
 - **Tier**: `Tier 4: Private` / `Tier 2: corge.internals.workflows.allWithRollback`
 - **Contract**:
-  - `#maybeOffloadStepValue` & `#maybeHydrateStepValue`: Transparently offloads step/task payloads `> 200 KiB` (or `> 150 KiB` cumulative) to Firebase Storage at `_tasks/${taskId}/steps/${stepId}.json` (`{ __claimCheck: gcsPath }`) and hydrates on read.
+  - `maybeOffloadStepValue` & `maybeHydrateStepValue` (`src/tasks/claim-check.ts`): Transparently offloads step/task payloads `> 200 KiB` (or `> 150 KiB` cumulative) to Firebase Storage at `_tasks/${taskId}/steps/${stepId}.json` (`{ __claimCheck: gcsPath }`) and strictly validates the `_tasks/${taskId}/steps/` prefix before hydrating on read (`tasks.signal` also rejects reserved `__claimCheck` keys).
   - `#runStep`: Executes step function with per-attempt `AbortController`, timeout, exponential backoff + jitter, and immediate re-throw on `TaskYieldSignal` or `isNonRetryableError`.
   - `allWithRollback`: Runs parallel `RollbackLeg<T>[]` via `Promise.allSettled` and compensates fulfilled legs if any leg rejects.
 
@@ -1611,7 +1630,7 @@ Consolidates step retry/Claim-Check (`tasks/steps.ts` & `tasks/utils.ts`), durab
 ### 13.1 [`src/router/schema.ts`](../src/router/schema.ts) & [`src/router/defaults.ts`](../src/router/defaults.ts)
 
 - **`defineRoute`, `defineRoutes`, `defineRouteOverrides`** (`Tier 1: corge.define.*` & `Tier 3: Module Export`).
-- **`CORGE_ROUTE_DEFAULTS`** (`Tier 2: corge.internals.context.routeDefaults` & `Tier 3: Module Export` in `src/router/defaults.ts`): Declarative table of all **58** built-in `CorgeRouteId` configurations (52 explicitly `tool: false`; 6 `tool: true` — [Section 3.3](#33-master-built-in-http-routes-corge_route_defaults--58-endpoints)).
+- **`CORGE_ROUTE_DEFAULTS`** (`Tier 2: corge.internals.context.routeDefaults` & `Tier 3: Module Export` in `src/router/defaults.ts`): Declarative table of all **65** built-in `CorgeRouteId` configurations (59 explicitly `tool: false`; 6 `tool: true` — [Section 3.3](#33-master-built-in-http-routes-corge_route_defaults--65-endpoints)).
 
 ---
 
@@ -1624,7 +1643,7 @@ Consolidates IP extraction, HTTP rate limiting, request authentication, declarat
 2. **`authenticateRequest`** (`router/guard.ts`, `corge.internals.context.authenticateRequest`): Authenticates `Bearer` token, `session` cookie, or `SDK_API_KEY` via `corge.internals.auth.verifyToken`, sets `x-auth-time-ms` / `Server-Timing` headers, and applies rate limits. Routes declaring `authResolver` run custom S2S/HMAC auth first (under IP rate limiting) and fall back cleanly to Firebase Auth when returning `null`.
 3. **`enforceGuard`** (`router/guard.ts`): Evaluates declarative `cfg.guard` rules (`checkFileRef`, `checkCollectionField`, `checkUserId`, `requireEmailVerified`, `custom`).
 4. **`createCloudFunctions`** (`router/functions.ts`): Creates the 4 Cloud Functions 2nd Gen handlers (`httpHandler`, `devHttpHandler`, `tasksHandler`, `devTasksHandler`) binding only env-scoped prod/dev secrets (`collectCloudDbSecrets`, `collectWebhookSecrets`, active AI/email/payment providers).
-5. **`createApp`** (`Tier 1: Public` — `corge.createApp`): Registers collections, agents, attachment types, email templates, plans, products, cloud DBs, cloud tasks, webhooks, and context catalog; compiles unified route invokers (with runtime stripping of `mcpStripFields` + `FORBIDDEN_TOOL_SCHEMA_KEYS` on tool calls, HTTP idempotency skipping `dryRun: true`, and durable workflows with `202 Accepted` detach); mounts all routes + scoped `ALL /api/mcp` onto prod/dev Hono apps; and returns `{ app, devApp, functions, workflowRegistry, agents }`.
+5. **`createApp`** (`Tier 1: Public` — `corge.createApp`): Registers collections, agents, attachment types, email templates, plans, products, cloud DBs, cloud tasks, webhooks, and context catalog; compiles unified route invokers (with runtime stripping of `mcpStripFields` + non-admin `FORBIDDEN_TOOL_SCHEMA_KEYS` preserving `:param` keys on tool calls, HTTP idempotency skipping `dryRun: true`, and durable workflows with `202 Accepted` detach); mounts all routes + scoped `ALL /api/mcp` onto prod/dev Hono apps; and returns `{ app, devApp, functions, workflowRegistry, agents }`.
 
 ---
 
@@ -1653,8 +1672,8 @@ Defines `errorBodySchema` (`corge.schemas.errorBodySchema`), `ErrorBody`, `HttpE
 | `CircuitBreakerOpenError` | `Tier 1: Public` (`corge.errors.CircuitBreakerOpenError`) | Class | `new CircuitBreakerOpenError(breakerKey: string, message?)` | Subclass of `NonRetryableError` thrown when a circuit breaker is `OPEN` with no fallback. |
 | `nonRetryableError` | `Tier 1: Public` (`corge.errors.nonRetryableError`) | Method | `(message: string, code?: string) => never` | Throws `new NonRetryableError(message, code)`. |
 | `httpError` | `Tier 1: Public` (`corge.errors.httpError`) | Method | `(status: ContentfulStatusCode, message: string, code?: string, retryAfterOrOpts?: number \| HttpErrorOptions) => never` | Throws `CorgeHttpException` with JSON body, `details`/`extra`, and optional `Retry-After` header. |
-| `isNonRetryableError` | `Tier 1: Public` (`corge.errors.isNonRetryableError`) | Method | `(err: unknown) => boolean` | Returns `true` for `NonRetryableError`, `ZodError`, 4xx `HTTPException`, or `NOT_FOUND` errors. |
-| `toHttpError` | `Tier 1: Public` (`corge.errors.toHttpError`) | Method | `(err: unknown) => HTTPException` | Global Hono error normalizer converting `ZodError` (`400`), `NonRetryableError` (`400`), `Not found:` (`404`), or unhandled errors (`500`) into `CorgeHttpException`. |
+| `isNonRetryableError` | `Tier 1: Public` (`corge.errors.isNonRetryableError`) | Method | `(err: unknown) => boolean` | Returns `true` for `NonRetryableError` (except `CircuitBreakerOpenError`), `ZodError`, non-transient 4xx `HTTPException` (`408`/`429` are retryable except `CLOUD_TASK_CHAIN_DEPTH_EXCEEDED`), or `NOT_FOUND` errors. |
+| `toHttpError` | `Tier 1: Public` (`corge.errors.toHttpError`) | Method | `(err: unknown) => HTTPException` | Global Hono error normalizer converting `ZodError` (`400`), `CircuitBreakerOpenError` (`503`), `NonRetryableError` (`400`), `Not found:` (`404`), or unhandled errors (`500`) into `CorgeHttpException`. |
 
 #### 2. `ResilienceService` (`corge.internals.resilience.*`, `src/utils/breaker.ts` & `src/utils/limiter.ts`)
 - **`singleflight(key, fn, opts?)`** (`Tier 2: corge.internals.resilience.singleflight`): Coalesces concurrent promises by `tenant:${this.#corge.userId}:${key}` (default) or `global:${key}` (executed inside a neutral admin `runWithCorge` scope so caller ALS state never leaks).
@@ -1786,7 +1805,7 @@ export const { app, devApp, functions } = corge.createApp({
 
 ### 15.1 Transactional Emails Module (`src/emails/`)
 
-#### [`src/emails/schema.ts`](../src/emails/schema.ts), [`src/emails/utils.ts`](../src/emails/utils.ts), [`src/emails/service.ts`](../src/emails/service.ts) & [`src/emails/routes.ts`](../src/emails/routes.ts) (`class EmailsService`)
+#### [`src/emails/schema.ts`](../src/emails/schema.ts), [`src/emails/providers.ts`](../src/emails/providers.ts), [`src/emails/webhooks.ts`](../src/emails/webhooks.ts), [`src/emails/utils.ts`](../src/emails/utils.ts), [`src/emails/service.ts`](../src/emails/service.ts) & [`src/emails/routes.ts`](../src/emails/routes.ts) (`class EmailsService`)
 
 - **`corge.define.emailTemplates(templates)`**: Registers code-first, strongly-typed email templates with Zod `variables`, `(vars) => string` or `{{var}}` (HTML-escaped) / `{{{var}}}` (raw) interpolation on `subject` / `html` / `text`, and optional `onBeforeSend(vars, to)` interceptor (which can mutate variables or return `false` to suppress sending).
 - **`corge.emails.send(input, opts?)`**: Validates template variables, enforces deterministic idempotency via `idempotencyKey` (`em_<sha256_40>`), checks `email_suppression`, dispatches across **Resend** (`POST /emails`), **Postmark** (`POST /email`), and **Mailtrap** (`POST /api/send`) with ordered runtime failover (`[emails.provider, ...emails.fallbackProviders]`) and per-provider `emails-${provider}` circuit breakers, and writes an audit record to `email_log`.
@@ -1798,7 +1817,7 @@ export const { app, devApp, functions } = corge.createApp({
 
 ### 15.2 Payments, Subscriptions & AI Token Metering Module (`src/payments/`)
 
-#### [`src/payments/schema.ts`](../src/payments/schema.ts), [`src/payments/utils.ts`](../src/payments/utils.ts), [`src/payments/billing.ts`](../src/payments/billing.ts), [`src/payments/service.ts`](../src/payments/service.ts) & [`src/payments/routes.ts`](../src/payments/routes.ts) (`class PaymentsService` & `class PaymentsBillingEngine`)
+#### [`src/payments/schema.ts`](../src/payments/schema.ts), [`src/payments/providers.ts`](../src/payments/providers.ts), [`src/payments/billing.ts`](../src/payments/billing.ts), [`src/payments/subscriptions.ts`](../src/payments/subscriptions.ts), [`src/payments/usage.ts`](../src/payments/usage.ts), [`src/payments/webhooks.ts`](../src/payments/webhooks.ts), [`src/payments/utils.ts`](../src/payments/utils.ts), [`src/payments/service.ts`](../src/payments/service.ts) & [`src/payments/routes.ts`](../src/payments/routes.ts) (`class PaymentsService`)
 
 - **`corge.define.plans(plans)` & `corge.define.products(products)`**: Pure builders for recurring/free subscription tiers (`month` / `year` / `free`, optional environment-scoped `providers.{stripe, dodo, paddle}`, `quota.aiTokens`, `quota.metrics`, `quota.overage`) and one-time purchasable products/add-ons (`grants.{aiTokens, credits, metrics}`), registered in `corge.createApp({ plans, products })` (which automatically sets `CORGE_CONFIG.payments.enabled = true`).
 - **`corge.payments.{createCheckout, createPaymentLink, createInvoice, charge}`**: Supports both predefined catalog aliases (`{ plan }` / `{ product }`) and dynamic ad-hoc line items (`{ custom: { name, amount, currency, quantity } }`) across **Stripe** (`/v1/*`), **Dodo Payments** (`live.dodopayments.com` / `test.dodopayments.com`), and **Paddle Billing** (`api.paddle.com` / `sandbox-api.paddle.com`, inline non-catalog `price` + `product`) with per-provider `payments-${provider}` circuit breakers and ordered runtime failover (`[payments.provider, ...payments.fallbackProviders]`). On the built-in HTTP routes (`payments.{checkout, paymentLink, invoice, charge}`), `input.custom` is **admin-only** (non-admin callers receive `403 FORBIDDEN`).
@@ -1816,7 +1835,7 @@ export const { app, devApp, functions } = corge.createApp({
 - **`corge.cloud.db.<alias>` (Zero-Collision Proxy + `CloudDbRegistry` Module Augmentation)**:
   - `corge.cloud.db.<alias>.drizzle(isDev?)`: Lazy-initialized typed `drizzle-orm/node-postgres` client bound to the alias schema (zero connection attempt until first query).
   - `corge.cloud.db.<alias>.pool(isDev?)`: Underlying `pg.Pool` (`max: 5`, `idleTimeoutMs: 600_000` (10m), `connectionTimeoutMs: 5_000`, optional `statementTimeoutMs`, automatic file/inline/`\n`-escaped mTLS PEM support, fail-closed `503 CLOUD_DB_NOT_CONFIGURED` if unconfigured).
-  - **Strict TLS defaults (`v5.0.0`)**: `ssl.mode: 'require'` (or `'auto'` with `DB_SSL=true`) defaults `rejectUnauthorized: true`. `ssl.mode: 'mtls'` (or `'auto'` with PEM certs) defaults `rejectUnauthorized: Boolean(ca)` (`true` whenever a CA PEM is supplied). For `provider: 'cloud-sql-postgres'` connecting via IP with `rejectUnauthorized: true` and a CA PEM, Corge automatically attaches a `checkServerIdentity` hook validating the server certificate `CN` against `instanceConnectionName`.
+  - **Strict TLS defaults (`v5.0.0`)**: `ssl.mode: 'require'` (or `'auto'` with `DB_SSL=true`) and `ssl.mode: 'mtls'` default `rejectUnauthorized: true`. For `provider: 'cloud-sql-postgres'` connecting via IP with `rejectUnauthorized: true` and an explicit `instanceConnectionName`, Corge validates the server certificate `CN` (supporting both Cloud SQL's 2-part `<project>:<instance>` and 3-part forms, failing closed on missing CN) and falls back to Node's default RFC 6125 hostname verification when `instanceConnectionName` is unset.
   - `corge.cloud.db.<alias>.transaction(fn, opts?: { isDev?: boolean; advisoryLock?: { namespace: string; key: string | number } })`: Wraps Drizzle transactions with optional `pg_advisory_xact_lock(hashtextextended(${namespace}:${key}, 0))` (PostgreSQL 64-bit `hashtextextended` key) and per-alias `cloud-db-${alias}` circuit breaker.
   - `corge.cloud.db.<alias>.query(text, params?, opts?: CloudDbQueryOptions)` (`CloudDbQueryOptions = { isDev?: boolean; signal?: AbortSignal }`), `.advisoryLock(tx, namespace, key)`, `.health(isDev?)`, `.isConfigured(isDev?)`, and `.close()` (0 arguments; closes both prod and dev pools for the alias).
 - **`corge.cloud.{listDbs, closeAllDbs}`** and **`@corgelabs/corge/sql`** subpath export (`import { pgCore, sqlOps } from '@corgelabs/corge/sql'` re-exporting `drizzle-orm/pg-core` and `drizzle-orm`, plus `type CloudDbRegistry` from `@corgelabs/corge`): Keeps Firestore-only cold starts lightweight while preserving a single consumer dependency.
@@ -1832,33 +1851,39 @@ export const { app, devApp, functions } = corge.createApp({
 
 - **`CorgeHttpException` (`corge.errors.httpError(status, message, code?, opts?)`)**: Supports `HttpErrorOptions` (`retryAfterMs`, `details`, `extra`), mirrors `message` alongside `error` on `ErrorBody`, and preserves custom fields (e.g., `currentOffer` on `409 Conflict`) end-to-end across HTTP JSON responses, Code Mode RPC error envelopes, and MCP `tools/call` error payloads (`extractHttpErrorBody`).
 - **`RouteConfig.authResolver` + `callerAuth` + `signal`**: Runs custom S2S/HMAC authentication before standard Firebase Auth (applying IP rate limits prior to `authResolver` and reading `rawBody` when configured) and falls back cleanly to Firebase Auth when returning `null`.
-- **Unified Route-to-MCP (`buildUnifiedToolSchema` / `splitUnifiedToolInput` + runtime `mcpStripFields` & `FORBIDDEN_TOOL_SCHEMA_KEYS` stripping)**: Automatically merges `params`, `query`, and `input` Zod schemas into a single flat AI/MCP tool schema while stripping transport-only fields (`mcpStripFields`, e.g., `['actor']`) AND security-sensitive keys (`FORBIDDEN_TOOL_SCHEMA_KEYS`: `userId`, `chatId`, `role`, `userRole`, `token`, `idToken`, `apiKey`, `session`) at **both** schema generation time and **runtime** invocation (`fromTool: true`) inside `RouterService.#buildRouteInvoker`. Skips `_idempotency` caching when `input.dryRun === true`.
+- **Unified Route-to-MCP (`buildUnifiedToolSchema` / `splitUnifiedToolInput` + runtime `mcpStripFields` & `FORBIDDEN_TOOL_SCHEMA_KEYS` stripping)**: Automatically merges `params`, `query`, and `input` Zod schemas into a single flat AI/MCP tool schema while stripping transport-only fields (`mcpStripFields`, e.g., `['actor']`) AND non-admin security-sensitive keys (`FORBIDDEN_TOOL_SCHEMA_KEYS`: `userId`, `chatId`, `role`, `userRole`, `token`, `idToken`, `apiKey`, `session`, preserving `:param` path keys and admin-scoped parameters) at **both** schema generation time and **runtime** invocation (`fromTool: true`) inside `RouterService.#buildRouteInvoker`. Skips `_idempotency` caching when `input.dryRun === true`.
 - **Scoped `/api/mcp` (`CorgeAppInit.resolveCallerScopes` + `RouteConfig.scopes` + `mcp.mode`)**: Resolves caller scopes dynamically on every `/api/mcp` request (`tools/list` filters out unpermitted tools; `tools/call` fails closed if a caller lacks a matching scope or `'*'`). Supports config-controlled `mcp.mode: 'code' | 'tools' | 'hybrid'` so AI clients can use pure 2-tool Code Mode (`corge_search` + `corge_execute`), classic per-route MCP tools, or both.
 
 ### 16.4 Dedicated-Queue Cloud Tasks Scheduler (`src/cloud/tasks/`), Generic FCM Push (`src/cloud/push/`) & WASM Code Mode (`src/code/`)
 
-- **`corge.cloud.tasks.{schedule, executeTask, list, status, cancel}` + `corge.define.cloudTasks(...)`**:
+- **`corge.cloud.tasks.{schedule, executeTask, list, status, cancel}` + `corge.define.cloudTasks(...)`** (persistence & indexing in `src/cloud/tasks/store.ts`):
   - Schedules future executions up to **5 years (`1825` days)** via automatic **28-day hop-chaining** on a dedicated `<project>-scheduled[-dev]` Cloud Tasks queue (zero impact on the 20 workflow shards; dispatches via OIDC to `<project>-tasks[-dev]` `_corge.cloud.task.execute`).
-  - Supports 4 target kinds (`route`, `handler`, `code`, `http`), `maxChainDepth` (default `5`), `DELETE` cancellation, and **tenant-scoped `dedupeTaskId`** hashed to `ctd_<sha256(userId + ':' + sanitizedId).slice(0, 32)>` so tenants cannot collide or hijack each other's tasks.
-  - **Live fail-closed re-authorization on wake-up (`v5.0.0`)**: Before dispatching a due task, `CloudTasksService.#reauthorizeCaller` fetches the live user via `corge.auth.getUser(userId)` (aborting deleted or disabled accounts with `CALLER_REVOKED`), derives the caller's live `role` from Firebase `customClaims.role` (never trusting a stale stored `userRole`), re-resolves fresh scopes via `corge.code.resolveScopes`, and re-validates target permission. The `cloud_task` collection restricts non-admins to `own: ['read']`.
-- **`corge.cloud.push.{send, sendBatch}`**: Domain-agnostic FCM HTTP v1 delivery (`Android`, `APNs`, `WebPush`) under the `cloud-push-fcm` circuit breaker, with configurable `cloud.push.ignoredTokenSubstrings` filtering via `isUsableDeviceToken` and structured `permanentTokenError` detection (`UNREGISTERED`, `NOT_FOUND`, `SENDER_ID_MISMATCH`, invalid registration token `400`).
-- **`corge.code.{resolveScopes, search, execute}` + Agent `codeMode: true`**:
-  - Runs JS snippets (supporting both global `corge`/`ctx` and virtual `import { corge } from '@corgelabs/corge'`) inside a **WASM QuickJS asyncify isolate** (`16 MiB` memory limit, `512 KiB` stack, `10s` default timeout, `25` max RPC calls, `32 KiB` max code, `256 KiB` max result, `50` max logs, zero access to `process.env`/`fs`/`fetch`/`corge.internals`/raw SQL).
+  - Supports 4 target kinds (`route`, `handler`, `code`, `http` with `redirect: 'error'`), monotonic `taskChainDepth` propagated via `AsyncLocalStorage` (`maxChainDepth`, default `5`), `DELETE` cancellation, and **tenant-scoped `dedupeTaskId`** hashed to `ctd_<sha256(userId + ':' + sanitizedId).slice(0, 32)>` so tenants cannot collide or hijack each other's tasks.
+  - **Live fail-closed re-authorization on wake-up (`v5.0.0`)**: Before dispatching a due task, `CloudTasksService.#reauthorizeCaller` fetches the live user via `corge.auth.getUser(userId)` (aborting deleted or disabled accounts with `CALLER_REVOKED`, while propagating transient outages for Cloud Tasks retry), derives the caller's live `role` from Firebase `customClaims.role` (never trusting a stale stored `userRole`), re-resolves fresh scopes via `corge.code.resolveScopes`, and re-validates target permission. The `cloud_task` collection restricts non-admins to `own: ['read']`, and `cloud.tasks.schedule` defaults `codeMode: false`.
+- **`corge.cloud.push.{send, sendBatch}`**: Domain-agnostic FCM HTTP v1 delivery (`Android`, `APNs`, `WebPush` blocking protocol-relative `//` open redirects) under the `cloud-push-fcm` circuit breaker, with `Promise.allSettled` batching, configurable `cloud.push.ignoredTokenSubstrings` filtering via `isUsableDeviceToken`, and structured `permanentTokenError` detection (`UNREGISTERED`, `NOT_FOUND`, `SENDER_ID_MISMATCH`, invalid registration token `400`).
+- **`corge.code.{resolveScopes, search, execute}` + Agent `codeMode: true`** (lexical source rewriter in `src/code/scanner.ts`):
+  - Runs live JS/TS snippets (supporting both global `corge`/`ctx`, native Node 24 type stripping, and virtual `import { corge } from '@corgelabs/corge'`) inside a **worker-threaded QuickJS-WASI isolate (`run`)** (`16 MiB` memory limit, `512 KiB` stack, `30s` default wall timeout / `5s` default CPU timeout clamped with `Number.isFinite`, `25` max RPC calls / `10` max in-flight RPCs, `32 KiB` max code, `256 KiB` max result with in-guest soft truncation, `50` max logs, frozen built-ins, disabled `eval`/`Function`, zero access to `process.env`/`fs`/`fetch`/`corge.internals`/raw SQL). Code Mode does **not** accept a `dryRun` flag — all executions run live under the caller's RBAC and scopes.
   - **`codeMode.maxConcurrentExecutions`** (default `8`): Enforced via `corge.internals.resilience.withConcurrencyLimit('codeMode', ...)`, returning `429 CONCURRENCY_LIMIT_EXCEEDED` under burst load.
   - **`codeMode.allowDbAccess`** (default `false` — opt-in): When `true`, exposes session-scoped RBAC `corge.db.{read, list, listPage, create, update, delete}` (`bypassRbac: false`, pinned to caller's `userId` and `role`), while **write-blocking all 11 built-in `CORGE_COLLECTION_NAMES`** (`create`/`update`/`delete`) for non-admin callers (`403 CODE_CAPABILITY_DENIED`).
-  - **Strict `dryRun: true` enforcement**: When executed with `dryRun: true`, the host RPC dispatcher forces `{ ...args, dryRun: true }` on all route invocations (guest scripts cannot pass `dryRun: false` to bypass it) and rejects all mutating SDK primitives (`db.{create,update,delete}`, `tasks.{signal,cancel}`, `cloud.tasks.{schedule,cancel}`, `cloud.push.*`, `webhooks.emit`, `emails.{send,sendBatch}`) with `403 CODE_DRY_RUN_BLOCKED`.
-  - Host RPC bridge enforces tiered capabilities (`corge.routes.*`, opt-in RBAC `corge.db.*`, `corge.{files,tasks}`, `corge.cloud.tasks.*` for users; plus `corge.{ai,emails,payments,webhooks,cloud.push}` for admins when `allowAdminSdk: true`).
+  - Host RPC bridge enforces tiered capabilities (`corge.routes.*` with `cloud.tasks.*` gated by `allowUserCloudTasks`, opt-in RBAC `corge.db.*`, `corge.{files,tasks}`, `corge.cloud.tasks.*` for users; plus `corge.{ai,emails,payments,webhooks,cloud.push}` for admins when `allowAdminSdk: true`).
 
 ### 16.5 v5.0.0 Fail-Closed Security Defaults
 
 | Security Surface | v5.0.0 Default / Behavior | Failure Mode / Code |
 | :--- | :--- | :--- |
 | **Social OIDC Login (`auth.sign-in.social`)** | Requires explicit `auth.oauth.googleClientIds` / `appleClientIds` (except dev test JWK). | `503 OIDC_NOT_CONFIGURED` |
-| **CORS (`auth.allowedOrigins`)** | `buildDefaultAllowedOrigins(gcpProject)`: `http://localhost:*`, `http://127.0.0.1:*`, `https://<project>.web.app`, `https://<project>.firebaseapp.com` (+ same-origin). | Rejects unlisted origins (`null`) |
-| **Client IP Rate Limiting (`limits.trustedProxyHops`)** | Defaults to `1`; extracts `x-forwarded-for[len - trustedProxyHops]` to resist header spoofing. | `429 RATE_LIMITED` |
-| **Account Recovery (`auth.completeAccountRecovery`)** | Sets `emailVerified: false` on Firebase Auth & `user_auth_meta` for the new primary email, revokes old sessions, and issues a fresh `verify_email` OTP. | Blocks `requireEmailVerified` guards until verified |
-| **HTTP Custom Payment Line Items** | `payments.{checkout, paymentLink, invoice, charge}` reject `input.custom` for non-admin callers. | `403 FORBIDDEN` |
-| **Built-In Collections RBAC (`corgeCollections`)** | `cloud_task`: `user.own: ['read']`; `chat` & `file`: `user.own: ['read', 'delete']`; `auth_tokens`, `email_suppression`, `webhook_delivery`: admin-only. | `403 FORBIDDEN` |
-| **Built-In Route Tool Exposure (`CORGE_ROUTE_DEFAULTS`)** | 52 of 58 built-in routes set `tool: false`; only `attachments.{scan,process}` and `cloud.tasks.{schedule,list,status,cancel}` set `tool: true`. | Excluded from agent/MCP toolsets |
-| **WASM Code Mode (`codeMode.*`)** | `allowDbAccess: false` by default; built-in 11 collections write-blocked for non-admins when enabled; strict `dryRun: true` enforcement; `maxConcurrentExecutions: 8`. | `403 CODE_CAPABILITY_DENIED` / `403 CODE_DRY_RUN_BLOCKED` / `429 CONCURRENCY_LIMIT_EXCEEDED` |
-| **Cloud SQL TLS (`cloud.db.*`)** | `rejectUnauthorized: true` for `require` and whenever a CA PEM is supplied (`mtls`/`auto`), plus Cloud SQL `checkServerIdentity` CN validation. | TLS handshake abort |
+| **CORS (`auth.allowedOrigins`)** | `buildDefaultAllowedOrigins(gcpProject)`: `https://<project>.web.app`, `https://<project>.firebaseapp.com` (+ same-origin; `http://localhost:*` / `http://127.0.0.1:*` permitted only when `isDev: true`). | Rejects unlisted origins (`null`) |
+| **Client IP Rate Limiting (`limits.trustedProxyHops`)** | Defaults to `1`; extracts `x-forwarded-for[len - trustedProxyHops]` (ignoring spoofable `cf-connecting-ip`/`x-real-ip`). | `429 RATE_LIMITED` |
+| **Public Route Idempotency** | Automatic `Idempotency-Key` header caching is disabled on `auth: 'public'` routes unless the route declares a custom `idempotencyKey` callback. | Bypassed on public routes |
+| **Account Recovery (`auth.completeAccountRecovery`)** | Sets `emailVerified: false` on Firebase Auth & `user_auth_meta` for the new primary email, unlinks compromised OAuth providers, revokes old sessions, and issues a fresh `verify_email` OTP. | Blocks `requireEmailVerified` guards until verified |
+| **HTTP Custom Payment Line Items & Proration** | `payments.{checkout, paymentLink, invoice, charge}` reject `input.custom` for non-admin callers; `changeSubscriptionTier` forces `prorated_immediately` (+ Stripe `error_if_incomplete`) for non-admin upgrades. | `403 FORBIDDEN` |
+| **Built-In Collections RBAC & Existence Masking (`corgeCollections`)** | `cloud_task`: `user.own: ['read']`; `chat` & `file`: `user.own: ['read', 'delete']`; `auth_tokens`, `email_suppression`, `webhook_delivery`: admin-only; foreign `own` docs return `undefined` (`read`) / `404` (`update`/`delete`); slash/dot doc IDs rejected (`400`). | `403 FORBIDDEN` / `404 NOT_FOUND` / `400 BAD_REQUEST` |
+| **Built-In Route Tool Exposure (`CORGE_ROUTE_DEFAULTS`)** | 59 of 65 built-in routes set `tool: false`; only `attachments.{scan,process}` and `cloud.tasks.{schedule,list,status,cancel}` set `tool: true` (`cloud.tasks.schedule` sets `codeMode: false`). | Excluded from agent/MCP toolsets |
+| **RFC 9449 DPoP & Rotating Refresh (`auth.dpop.mode`)** | Defaults to `'required'` (`SDK_API_KEY` exempt); anti-downgrade rejects bound tokens over `Bearer`; 15m Ed25519 `at+jwt` + SHA-256 hashed rotating refresh families with 10s AES-GCM grace & family revocation; `autoLinkVerifiedEmail: false` (`409 ACCOUNT_LINK_REQUIRED`); RFC 9470 `stepUp` (300s) on destructive auth routes; cookie CSRF Origin/Content-Type enforcement. | Fail-closed sender-constrained sessions |
+| **WASM Code Mode (`codeMode.*`)** | `allowDbAccess: false` by default; built-in 11 collections write-blocked for non-admins when enabled; live execution only (no `dryRun` flag); `maxConcurrentExecutions: 8`. | `403 CODE_CAPABILITY_DENIED` / `429 CONCURRENCY_LIMIT_EXCEEDED` |
+| **Cloud SQL TLS (`cloud.db.*`)** | `rejectUnauthorized: true` for `require`, `mtls`, and whenever a CA PEM is supplied, plus Cloud SQL 2-part/3-part `checkServerIdentity` CN validation (fail-closed on missing CN; default RFC 6125 when `instanceConnectionName` unset). | TLS handshake abort |
+
+### 16.6 Offline CI Verification Scripts (`package.json`)
+
+- **`npm run check`**: Strict `tsc --noEmit` across `src/**`, `bin/**`, `tests/*.test.ts`, and `tests/e2e/**/*.ts`.
+- **`npm run test:offline`**: Runs all 5 offline unit/contract suites sequentially with zero live cloud calls: `test:providers` (3×3 AI/Email/Payment failover), `test:v41` (Cloud DB, Webhooks, scoped MCP), `test:code-tasks` (WASM QuickJS Code Mode, Cloud Tasks, FCM Push), `test:security` (security & durability regressions), and `test:spec-drift` (`SPEC.md`, `README.md`, and `.d.ts` hygiene gates).

@@ -3,7 +3,16 @@ import type { z } from 'zod'
 import type { AttachmentTypesMap } from '../attachments'
 import type { AgentConfig, ContextItemSpec } from '../chat'
 import type { CloudDbsMap, CloudTasksMap } from '../cloud'
-import type { AppBindings, AppEnv, DbRole, RateLimitConfig } from '../config'
+import type {
+  AppBindings,
+  AppEnv,
+  AuthorizationDetail,
+  DbAction,
+  DbRole,
+  DpopRoutePolicy,
+  RateLimitConfig,
+  StepUpRequirement
+} from '../config'
 import type { CollectionDefinition, CollectionName, EntryId } from '../db'
 import type { EmailTemplatesMap } from '../emails'
 import type { Corge } from '../index'
@@ -11,8 +20,6 @@ import type { PlansMap, ProductsMap } from '../payments'
 import type { RollbackLeg, StepRunner } from '../tasks'
 import type { Duration } from '../utils'
 import type { WebhookTargetsMap } from '../webhooks'
-
-export { CORGE_ROUTE_DEFAULTS } from './defaults'
 
 export type AuthLevel = 'public' | 'user' | 'strict' | 'admin'
 
@@ -24,6 +31,13 @@ export interface CallerAuthInfo {
   role: DbRole
   provider?: string
   scopes?: readonly string[]
+  dpopJkt?: string
+  authTime?: number
+  acr?: string
+  sid?: string
+  familyId?: string
+  tokenType?: 'DPoP' | 'Bearer' | 'Cookie' | 'MasterKey'
+  authorizationDetails?: readonly AuthorizationDetail[]
   metadata?: Record<string, unknown>
 }
 
@@ -44,7 +58,7 @@ export type CallerScopesResolver = (ctx: {
 export interface ResourceGuardConfig<I = any> {
   checkFileRef?: boolean | ((input: I, c?: Context<AppEnv>) => string | string[] | undefined)
   checkUserId?: boolean | ((input: I, c?: Context<AppEnv>) => string | undefined)
-  checkCollectionField?: { collection: CollectionName; param: string }
+  checkCollectionField?: { collection: CollectionName; param: string; action?: DbAction }
   requireEmailVerified?: boolean
   custom?: (ctx: {
     userId: EntryId
@@ -84,6 +98,8 @@ export interface BaseRouteConfig<I = any, O = any, P = any, Q = any> {
   workflowName?: string
   description?: string
   auth?: AuthLevel
+  dpop?: DpopRoutePolicy
+  stepUp?: StepUpRequirement
   authResolver?: CallerAuthResolver
   scopes?: readonly string[]
   mcpStripFields?: readonly string[]
@@ -109,12 +125,19 @@ export interface RouteConfig<I = any, O = any, P = any, Q = any> extends BaseRou
 
 export type CorgeRouteId =
   | 'health'
+  | 'auth.dpop.nonce'
+  | 'auth.jwks'
+  | 'auth.oauth-protected-resource'
   | 'auth.custom-token'
   | 'auth.session.create'
   | 'auth.session.get'
+  | 'auth.refresh'
   | 'auth.sign-up.email'
   | 'auth.sign-in.email'
   | 'auth.sign-in.social'
+  | 'auth.social.link'
+  | 'auth.step-up.ticket'
+  | 'auth.backchannel-logout'
   | 'auth.email.send-verification'
   | 'auth.email.verify'
   | 'auth.password.forgot'
@@ -168,7 +191,7 @@ export type CorgeRouteId =
   | 'code.execute'
 
 export type CorgeRouteOverride = Partial<
-  Pick<RouteConfig, 'auth' | 'rateLimit' | 'guard' | 'mcp' | 'tool' | 'timeout' | 'hedgeable' | 'description'>
+  Pick<RouteConfig, 'auth' | 'dpop' | 'stepUp' | 'rateLimit' | 'guard' | 'mcp' | 'tool' | 'timeout' | 'hedgeable' | 'description'>
 >
 
 export type CorgeRouteOverrides = Partial<Record<CorgeRouteId, CorgeRouteOverride>>
@@ -176,8 +199,8 @@ export type CorgeRouteOverrides = Partial<Record<CorgeRouteId, CorgeRouteOverrid
 export interface WorkflowRegistryEntry {
   name: string
   description: string
-  input: z.ZodType<any>
-  output?: z.ZodType<any>
+  input: z.ZodType
+  output?: z.ZodType
   mode: RouteMode
   deadlineSeconds?: number
   hedgeable?: boolean

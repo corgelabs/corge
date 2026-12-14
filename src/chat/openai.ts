@@ -4,19 +4,23 @@ import type { z } from 'zod'
 import { CORGE_CONFIG, type AppEnv } from '../config'
 import type { EntryId } from '../db'
 import type { Corge } from '../index'
+import { resolveTargetRole } from '../utils'
 import type { openaiCompletionsBody, RawAttachmentPart } from './schema'
 import { extractLatestUserPrompt, formatUsage } from './utils'
 
 export const listOpenaiModelsService = async ({ corge }: { corge: Corge }) => {
   const agents = corge.internals.registry.getRegisteredAgents()
+  const isAdmin = corge.role === 'admin' || corge.userId === CORGE_CONFIG.auth.adminUserId
   return {
     object: 'list',
-    data: Object.keys(agents).map((id) => ({
-      id,
-      object: 'model',
-      created: Math.floor(Date.now() / 1000),
-      owned_by: CORGE_CONFIG.appName
-    }))
+    data: Object.entries(agents)
+      .filter(([, cfg]) => isAdmin || cfg.auth !== 'admin')
+      .map(([id]) => ({
+        id,
+        object: 'model',
+        created: Math.floor(Date.now() / 1000),
+        owned_by: CORGE_CONFIG.appName
+      }))
   }
 }
 
@@ -44,7 +48,7 @@ export const parseOpenaiMessages = (
       const rawUrl = p.image_url?.url ?? p.file?.file_data ?? p.file_data ?? p.url
       if (!rawUrl) continue
       const filename = p.file?.filename ?? p.filename ?? 'file'
-      if (rawUrl.startsWith('data:')) {
+      if (/^data:/i.test(rawUrl)) {
         msgParts.push({ dataUrl: rawUrl, filename })
       } else {
         const refMatch = /^\/api\/files\/([A-Za-z0-9_-]+_[a-f0-9]{24})$/.exec(rawUrl)
@@ -69,25 +73,48 @@ export const createOpenaiSseResponse = (
   includeUsage: boolean
 ): Response => {
   const encoder = new TextEncoder()
+  let closed = false
   const stream = new ReadableStream({
     async start(controller) {
-      const send = (payload: unknown) => controller.enqueue(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`))
+      const safeEnqueue = (chunk: string) => {
+        if (closed) return
+        try {
+          controller.enqueue(encoder.encode(chunk))
+        } catch {
+          closed = true
+        }
+      }
+      const send = (payload: unknown) => safeEnqueue(`data: ${JSON.stringify(payload)}\n\n`)
       const sendChunk = (choices: unknown[], extra?: Record<string, unknown>) =>
         send({ id, object: 'chat.completion.chunk', created, model, choices, ...extra })
 
       sendChunk([{ index: 0, delta: { role: 'assistant' }, finish_reason: null }])
       try {
         for await (const delta of turn.textStream) {
+          if (closed) break
           if (delta) sendChunk([{ index: 0, delta: { content: delta }, finish_reason: null }])
         }
-        sendChunk([{ index: 0, delta: {}, finish_reason: 'stop' }])
-        if (includeUsage) sendChunk([], { usage: formatUsage(await turn.usage) })
+        if (!closed) {
+          sendChunk([{ index: 0, delta: {}, finish_reason: 'stop' }])
+          if (includeUsage) sendChunk([], { usage: formatUsage(await turn.usage) })
+        }
       } catch (error) {
-        console.error('[openai] stream failed:', error)
-        send({ error: { message: 'The agent failed to produce a reply. Please retry.' } })
+        if (!closed) {
+          console.error('[openai] stream failed:', error)
+          send({ error: { message: 'The agent failed to produce a reply. Please retry.' } })
+        }
       }
-      controller.enqueue(encoder.encode('data: [DONE]\n\n'))
-      controller.close()
+      if (!closed) {
+        safeEnqueue('data: [DONE]\n\n')
+        try {
+          controller.close()
+        } catch {}
+      }
+    },
+    cancel() {
+      closed = true
+      void Promise.resolve(turn.text).catch(() => {})
+      void Promise.resolve(turn.usage).catch(() => {})
     }
   })
   return new Response(stream, {
@@ -110,7 +137,7 @@ export const openaiCompletionsService = async ({
   const entries = Object.entries(agents)
   if (entries.length === 0) return corge.errors.httpError(404, 'No registered agents', 'NOT_FOUND')
   const [defaultModel, defaultAgent] = entries[0]!
-  const modelKey = body.model && body.model in agents ? body.model : defaultModel
+  const modelKey = body.model && Object.hasOwn(agents, body.model) ? body.model : defaultModel
   const agent = agents[modelKey] ?? defaultAgent
   const model = agent.name ?? modelKey
 
@@ -122,9 +149,10 @@ export const openaiCompletionsService = async ({
   }
 
   const latestPrompt = extractLatestUserPrompt(modelMessages)
-  const role = corge.internals.auth.resolveUserRole(userId, c.get('userRole'))
+  const effectiveUserId = c.get('userId') || userId
+  const role = resolveTargetRole(corge.userId, corge.role, effectiveUserId, c.get('userRole'), corge.internals.auth.resolveUserRole)
   const { turn, userCreatedAtMs } = await corge.internals.context.startChatStreamTurn({
-    userId,
+    userId: effectiveUserId,
     role,
     agent,
     attachmentParts: parts,

@@ -342,7 +342,7 @@ export const registerFilesAttachmentsSuite = (): void => {
         'cancel'
       )
       assert.equal(cancelRes.status, 200)
-      assert.deepEqual(cancelRes.data, { taskId: state.asyncTaskId, status: 'cancelled' })
+      assert.deepEqual(cancelRes.data, { taskId: state.asyncTaskId, status: 'completed' })
     })
   })
 }

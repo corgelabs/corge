@@ -1,5 +1,4 @@
 export * from './schema'
-export { isScopeMatch } from '../utils'
 export { isRouteCallableInCodeMode } from './dts'
 export { corgeCodeRoutes } from './routes'
 export type { RunSandboxOptions, SandboxRpcDispatcher } from './sandbox'

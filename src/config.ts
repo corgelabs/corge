@@ -9,37 +9,9 @@ try {
 export const SECRET_NAMES = [
   'SDK_API_KEY',
   'JINA_API_KEY',
-  'WEB_API_KEY'
-] as const
-
-export const AI_SECRET_NAMES = [
-  'GEMINI_API_KEY',
-  'ANTHROPIC_API_KEY',
-  'OPENAI_API_KEY'
-] as const
-
-export const EMAIL_SECRET_NAMES = [
-  'RESEND_API_KEY',
-  'RESEND_WEBHOOK_SECRET',
-  'POSTMARK_API_KEY',
-  'POSTMARK_WEBHOOK_SECRET',
-  'MAILTRAP_API_KEY',
-  'MAILTRAP_WEBHOOK_SECRET'
-] as const
-
-export const PAYMENT_SECRET_NAMES = [
-  'STRIPE_API_KEY',
-  'STRIPE_SANDBOX_API_KEY',
-  'STRIPE_WEBHOOK_SECRET',
-  'STRIPE_SANDBOX_WEBHOOK_SECRET',
-  'DODO_API_KEY',
-  'DODO_SANDBOX_API_KEY',
-  'DODO_WEBHOOK_SECRET',
-  'DODO_SANDBOX_WEBHOOK_SECRET',
-  'PADDLE_API_KEY',
-  'PADDLE_SANDBOX_API_KEY',
-  'PADDLE_WEBHOOK_SECRET',
-  'PADDLE_SANDBOX_WEBHOOK_SECRET'
+  'WEB_API_KEY',
+  'DPOP_NONCE_SECRET',
+  'AUTH_SIGNING_KEY'
 ] as const
 
 const resolveGcpProject = (): string => {
@@ -55,8 +27,8 @@ const resolveGcpProject = (): string => {
   return ''
 }
 
-export const buildDefaultAllowedOrigins = (project: string): (string | RegExp)[] => [
-  /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i,
+export const buildDefaultAllowedOrigins = (project: string, includeLocalhost = false): (string | RegExp)[] => [
+  ...(includeLocalhost ? [/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i] : []),
   ...(project ? [`https://${project}.web.app`, `https://${project}.firebaseapp.com`] : [])
 ]
 
@@ -193,8 +165,10 @@ export const CORGE_CONFIG: CorgeConfig = {
   codeMode: {
     enabled: true,
     memoryLimitBytes: 16 * 1024 * 1024,
-    timeoutMs: 10_000,
+    timeoutMs: 30_000,
+    cpuTimeoutMs: 5_000,
     maxRpcCalls: 25,
+    maxInFlightRpcCalls: 10,
     maxCodeBytes: 32_768,
     maxResultBytes: 256_000,
     maxLogs: 50,
@@ -210,11 +184,39 @@ export const CORGE_CONFIG: CorgeConfig = {
   },
   auth: {
     sessionCookie: 'session',
+    refreshCookie: 'refresh_session',
+    accessTokenTtlMs: 15 * 60_000,
+    refreshTokenTtlMs: 14 * 24 * 60 * 60 * 1000,
+    refreshGracePeriodMs: 10_000,
     sessionExpiresInMs: 14 * 24 * 60 * 60 * 1000,
     tokenCacheTtlMs: 5 * 60_000,
     tokenCacheMaxSize: 2000,
     adminUserId: 'admin',
-    allowedOrigins: buildDefaultAllowedOrigins(gcpProject)
+    allowedOrigins: buildDefaultAllowedOrigins(gcpProject),
+    oauth: {
+      autoLinkVerifiedEmail: false
+    },
+    dpop: {
+      mode: 'required',
+      noncePolicy: 'required',
+      jtiReplayStore: 'strict-only',
+      oidcNonceBinding: 'optional',
+      allowedAlgs: ['ES256', 'EdDSA', 'ES384', 'PS256', 'RS256'],
+      allowMasterKeyWithoutDpop: true,
+      nonceWindowSeconds: 60,
+      maxProofAgeSeconds: 60,
+      clockSkewSeconds: 60,
+      jtiCacheMaxSize: 10_000
+    },
+    csrf: {
+      enforceOrigin: true,
+      enforceContentType: true
+    },
+    stepUp: {
+      defaultMaxAgeSeconds: 300,
+      allowedAcrValues: ['pwd', 'oidc:google', 'oidc:apple', 'mfa', 'urn:ietf:params:oauth:acr:phrh'],
+      ticketTtlSeconds: 120
+    }
   },
   emails: {
     provider: 'resend',

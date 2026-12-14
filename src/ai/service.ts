@@ -37,8 +37,8 @@ export class AiService {
   vision = (documentUrl: string, opts?: VisionOptions): Promise<VisionResult> =>
     this.#vision.vision(documentUrl, opts)
 
-  decide = (state: unknown, questions: Record<string, DecisionQuestion>): Promise<DecideResult> =>
-    this.#decisions.decide(state, questions)
+  decide = (state: unknown, questions: Record<string, DecisionQuestion>, signal?: AbortSignal): Promise<DecideResult> =>
+    this.#decisions.decide(state, questions, signal)
 
   generate = async <O = string>(
     promptOrMessages: string | ModelMessage[],
@@ -46,7 +46,7 @@ export class AiService {
   ): Promise<AiGenerateResult<O>> => {
     await this.#corge.internals.payments.enforceAiQuota()
     await this.#corge.internals.resilience.acquireLimit('ai')
-    const model = this.#providers.languageModel(opts?.model ?? 'default', opts?.provider)
+    const model = this.#providers.languageModel(opts?.model ?? 'default', opts?.provider, true)
     const messages: ModelMessage[] =
       typeof promptOrMessages === 'string'
         ? [{ role: 'user', content: [{ type: 'text', text: promptOrMessages }] }]
@@ -57,6 +57,7 @@ export class AiService {
         model,
         system: opts.system,
         messages,
+        maxRetries: 0,
         output: Output.object({ schema: opts.schema }),
         abortSignal: opts.signal
       })
@@ -69,12 +70,19 @@ export class AiService {
       model,
       system: opts?.system,
       messages,
+      maxRetries: 0,
       abortSignal: opts?.signal
     })
     const usage = normalizeUsage(res.response.modelId || model.modelId, res.usage)
     await this.#providers.trackUsage(usage, 'generate')
-    return { text: res.text, output: res.text as unknown as O, usage }
+    return { text: res.text, output: res.text as O, usage }
   }
 
-  embed = (text: string): Promise<number[] | null> => this.#providers.embed(text)
+  embed = (text: string, signal?: AbortSignal): Promise<number[] | null> => this.#providers.embed(text, signal)
+
+  get internals() {
+    return {
+      languageModel: this.#providers.languageModel
+    }
+  }
 }
