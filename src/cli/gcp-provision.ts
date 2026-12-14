@@ -405,30 +405,41 @@ const ensureCloudTasksQueues = async (
   )
 }
 
+export type FirestoreDatabaseEdition = 'STANDARD' | 'ENTERPRISE'
+
+const detectFirestoreDatabaseEdition = async (
+  project: string,
+  databaseId: string,
+  headers: GcpHeaders
+): Promise<FirestoreDatabaseEdition | undefined> => {
+  try {
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(project)}/databases/${encodeURIComponent(databaseId)}`
+    const res = await gcpFetch(url, { headers })
+    if (!res.ok) return undefined
+    const { databaseEdition } = (await res.json()) as { databaseEdition?: string }
+    return databaseEdition === 'ENTERPRISE' || databaseEdition === 'STANDARD' ? databaseEdition : undefined
+  } catch { return undefined }
+}
+
 export const provisionCorgeGcpInfra = async (
   project: string,
   target: 'prod' | 'dev',
-  config: CorgeConfig = CORGE_CONFIG
-): Promise<void> => {
+  config: CorgeConfig = CORGE_CONFIG,
+  databaseId?: string
+): Promise<{ firestoreEdition?: FirestoreDatabaseEdition }> => {
   const { access_token } = await applicationDefault().getAccessToken()
-  if (!access_token) return
-  const headers: GcpHeaders = {
-    Authorization: `Bearer ${access_token}`,
-    'Content-Type': 'application/json',
-    'x-goog-user-project': project
-  }
-
-  const activeAiProviders = [
-    ...new Set([config.ai.provider, ...(config.ai.fallbackProviders ?? []).slice(0, 2)])
-  ]
-  const usesVertex = activeAiProviders.includes('vertex')
+  if (!access_token) return {}
+  const headers: GcpHeaders = { Authorization: `Bearer ${access_token}`, 'Content-Type': 'application/json', 'x-goog-user-project': project }
+  const usesVertex = [...new Set([config.ai.provider, ...(config.ai.fallbackProviders ?? []).slice(0, 2)])].includes('vertex')
 
   await ensureGoogleApisEnabled(project, headers, usesVertex)
-  await Promise.all([
-    ensureAuthCryptoSecrets(project, headers, config),
-    ...(usesVertex
-      ? [ensureDocAiProcessor(project, headers, config), ensureGeminiApiKeySecret(project, headers, config)]
-      : []),
-    ensureCloudTasksQueues(project, target, headers, config)
+  const [, firestoreEdition] = await Promise.all([
+    Promise.all([
+      ensureAuthCryptoSecrets(project, headers, config),
+      ...(usesVertex ? [ensureDocAiProcessor(project, headers, config), ensureGeminiApiKeySecret(project, headers, config)] : []),
+      ensureCloudTasksQueues(project, target, headers, config)
+    ]),
+    databaseId ? detectFirestoreDatabaseEdition(project, databaseId, headers) : Promise.resolve(undefined)
   ])
+  return { firestoreEdition }
 }

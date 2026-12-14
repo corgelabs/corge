@@ -11,7 +11,7 @@ import { AuthRecoveryEngine } from '../src/auth/recovery'
 import { AuthSessionEngine } from '../src/auth/session'
 import { sanitizeUserPartsForStorage } from '../src/chat/utils'
 import { probeConsumerConfig } from '../src/cli/builder'
-import { mergeFirestoreRules, mergeStorageRules } from '../src/cli/deployer'
+import { mergeFirestoreIndexes, mergeFirestoreRules, mergeStorageRules } from '../src/cli/deployer'
 import { linkCorge } from '../src/cli/init'
 import { buildAdvisoryLockKey, resolveCloudDbPoolConfig } from '../src/cloud/db'
 import { stripImmutableUpdateFields } from '../src/db/utils'
@@ -1390,6 +1390,35 @@ describe('Corge v5.5 — Hardening Regression Suite (P0 & P1 Waves)', () => {
       assert.equal(probed?.region, 'us-central1', 'Config probe must read JSON temp file cleanly even when consumer logs to stdout')
       writeFileSync(join(fakeConsumer, 'src/index.ts'), "throw new Error('broken-config')\n", 'utf8')
       await assert.rejects(() => probeConsumerConfig(fakeConsumer, 'prod', { strict: true }), /Deploy blocked/)
+
+      // 5. mergeFirestoreIndexes preserves single-field indexConfig overrides on STANDARD and strips them (keeping TTL-only) on ENTERPRISE
+      const baseIndexes = JSON.parse(readFileSync(resolve(process.cwd(), 'infra/firestore.base.indexes.json'), 'utf8'))
+      const standardMerged = mergeFirestoreIndexes(baseIndexes, {}, 'STANDARD')
+      assert.equal(
+        standardMerged.fieldOverrides?.some((f) => f.collectionGroup === 'messages' && f.fieldPath === 'userId'),
+        true,
+        'STANDARD edition must keep messages.userId COLLECTION_GROUP override'
+      )
+      const enterpriseMerged = mergeFirestoreIndexes(
+        baseIndexes,
+        { fieldOverrides: [{ collectionGroup: 'custom_ttl', fieldPath: 'expiresAt', ttl: true, indexes: [{ order: 'ASCENDING' }] }] },
+        'ENTERPRISE'
+      )
+      assert.equal(
+        enterpriseMerged.fieldOverrides?.some((f) => f.collectionGroup === 'messages' && f.fieldPath === 'userId'),
+        false,
+        'ENTERPRISE edition must strip non-TTL indexConfig fieldOverrides'
+      )
+      assert.equal(
+        enterpriseMerged.fieldOverrides?.every((f) => f.ttl === true && Array.isArray(f.indexes) && f.indexes.length === 0),
+        true,
+        'ENTERPRISE edition must keep only TTL fieldOverrides with empty indexes[]'
+      )
+      assert.equal(
+        enterpriseMerged.fieldOverrides?.some((f) => f.collectionGroup === '_dpop_bindings' && f.ttl === true),
+        true,
+        'ENTERPRISE edition must preserve DPoP TTL fieldOverrides'
+      )
     } finally {
       rmSync(tmp, { recursive: true, force: true })
     }

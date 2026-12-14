@@ -3,7 +3,7 @@ import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { CorgeConfig } from '../config'
 import { buildConsumerApp, getCorgeRootDir, probeConsumerConfig } from './builder'
-import { provisionCorgeGcpInfra } from './gcp-provision'
+import { provisionCorgeGcpInfra, type FirestoreDatabaseEdition } from './gcp-provision'
 
 const FIREBASE_TOOLS_VERSION = 'firebase-tools@14'
 const BASE_RULES_MARKER = '// @corge:base-rules'
@@ -33,37 +33,32 @@ const dedupeCanonical = (items: unknown[]): unknown[] => {
   const out: unknown[] = []
   for (const item of items) {
     const key = canonicalJson(item)
-    if (!seen.has(key)) {
-      seen.add(key)
-      out.push(item)
-    }
+    if (!seen.has(key)) { seen.add(key); out.push(item) }
   }
   return out
 }
 
-const mergeFirestoreIndexes = (base: FirestoreIndexesFile, custom: FirestoreIndexesFile): FirestoreIndexesFile => {
+export const mergeFirestoreIndexes = (
+  base: FirestoreIndexesFile,
+  custom: FirestoreIndexesFile,
+  edition?: FirestoreDatabaseEdition
+): FirestoreIndexesFile => {
   const mergedOverrides = new Map<string, FirestoreFieldOverride>()
   for (const item of [...(base.fieldOverrides ?? []), ...(custom.fieldOverrides ?? [])]) {
     if (!item || typeof item !== 'object') continue
     const key = `${String(item.collectionGroup ?? '')}::${String(item.fieldPath ?? '')}`
     const prev = mergedOverrides.get(key)
-    if (!prev) {
-      mergedOverrides.set(key, {
-        ...item,
-        ...(Array.isArray(item.indexes) ? { indexes: dedupeCanonical(item.indexes) } : {})
-      })
-    } else {
-      mergedOverrides.set(key, {
-        ...prev,
-        ...item,
-        indexes: dedupeCanonical([...(prev.indexes ?? []), ...(item.indexes ?? [])])
-      })
-    }
+    mergedOverrides.set(
+      key,
+      prev
+        ? { ...prev, ...item, indexes: dedupeCanonical([...(prev.indexes ?? []), ...(item.indexes ?? [])]) }
+        : { ...item, ...(Array.isArray(item.indexes) ? { indexes: dedupeCanonical(item.indexes) } : {}) }
+    )
   }
-  return {
-    indexes: dedupeCanonical([...(base.indexes ?? []), ...(custom.indexes ?? [])]),
-    fieldOverrides: [...mergedOverrides.values()]
-  }
+  const overrides = [...mergedOverrides.values()]
+  const fieldOverrides =
+    edition === 'ENTERPRISE' ? overrides.filter((item) => item.ttl === true).map((item) => ({ ...item, indexes: [] })) : overrides
+  return { indexes: dedupeCanonical([...(base.indexes ?? []), ...(custom.indexes ?? [])]), fieldOverrides }
 }
 
 const maskCommentsAndStrings = (src: string): string => {
@@ -267,7 +262,8 @@ const prepareFirebaseWorkspace = (
   corgeRoot: string,
   project: string,
   target: 'prod' | 'dev',
-  resolvedConfig?: CorgeConfig
+  resolvedConfig?: CorgeConfig,
+  firestoreEdition?: FirestoreDatabaseEdition
 ): void => {
   const firebaseJsonPath = join(cwd, 'firebase.json')
   const pkgJsonPath = join(cwd, 'package.json')
@@ -275,37 +271,22 @@ const prepareFirebaseWorkspace = (
   const firestoreIndexesPath = join(cwd, 'firestore.indexes.json')
   const storageRulesPath = join(cwd, 'storage.rules')
 
-  const baseFirestoreRules = readFileSync(join(corgeRoot, 'infra/firestore.base.rules'), 'utf8')
-  const baseStorageRules = readFileSync(join(corgeRoot, 'infra/storage.base.rules'), 'utf8')
+  const baseFsRules = readFileSync(join(corgeRoot, 'infra/firestore.base.rules'), 'utf8')
+  const baseStRules = readFileSync(join(corgeRoot, 'infra/storage.base.rules'), 'utf8')
   const baseIndexes = JSON.parse(readFileSync(join(corgeRoot, 'infra/firestore.base.indexes.json'), 'utf8')) as FirestoreIndexesFile
 
-  writeFileSync(
-    firestoreRulesPath,
-    existsSync(firestoreRulesPath) ? mergeFirestoreRules(baseFirestoreRules, readFileSync(firestoreRulesPath, 'utf8')) : baseFirestoreRules,
-    'utf8'
-  )
-  writeFileSync(
-    storageRulesPath,
-    existsSync(storageRulesPath) ? mergeStorageRules(baseStorageRules, readFileSync(storageRulesPath, 'utf8')) : baseStorageRules,
-    'utf8'
-  )
+  writeFileSync(firestoreRulesPath, existsSync(firestoreRulesPath) ? mergeFirestoreRules(baseFsRules, readFileSync(firestoreRulesPath, 'utf8')) : baseFsRules, 'utf8')
+  writeFileSync(storageRulesPath, existsSync(storageRulesPath) ? mergeStorageRules(baseStRules, readFileSync(storageRulesPath, 'utf8')) : baseStRules, 'utf8')
 
-  const customIndexes = existsSync(firestoreIndexesPath)
-    ? (JSON.parse(readFileSync(firestoreIndexesPath, 'utf8')) as FirestoreIndexesFile)
-    : {}
-  writeFileSync(firestoreIndexesPath, JSON.stringify(mergeFirestoreIndexes(baseIndexes, customIndexes), null, 2) + '\n', 'utf8')
+  const customIndexes = existsSync(firestoreIndexesPath) ? (JSON.parse(readFileSync(firestoreIndexesPath, 'utf8')) as FirestoreIndexesFile) : {}
+  if (firestoreEdition === 'ENTERPRISE') {
+    console.log('i  firestore: Enterprise Edition detected — preserving TTL fieldOverrides and skipping single-field indexConfig overrides')
+  }
+  writeFileSync(firestoreIndexesPath, JSON.stringify(mergeFirestoreIndexes(baseIndexes, customIndexes, firestoreEdition), null, 2) + '\n', 'utf8')
 
-  const cfg = existsSync(firebaseJsonPath)
-    ? (JSON.parse(readFileSync(firebaseJsonPath, 'utf8')) as Record<string, unknown>)
-    : {}
-  const prodDbId = resolvedConfig?.firestoreDbs?.prod || project
-  const devDbId = resolvedConfig?.firestoreDbs?.dev || `${project}-dev`
-  const prodBucketName = resolvedConfig?.storageBuckets?.prod || `${project}.firebasestorage.app`
-  const devBucketName = resolvedConfig?.storageBuckets?.dev || `${project}-dev`
-  const prodDb = { database: prodDbId, rules: 'firestore.rules', indexes: 'firestore.indexes.json' }
-  const devDb = { database: devDbId, rules: 'firestore.rules', indexes: 'firestore.indexes.json' }
-  const prodBucket = { bucket: prodBucketName, rules: 'storage.rules' }
-  const devBucket = { bucket: devBucketName, rules: 'storage.rules' }
+  const cfg = existsSync(firebaseJsonPath) ? (JSON.parse(readFileSync(firebaseJsonPath, 'utf8')) as Record<string, unknown>) : {}
+  const activeDbId = target === 'prod' ? resolvedConfig?.firestoreDbs?.prod || project : resolvedConfig?.firestoreDbs?.dev || `${project}-dev`
+  const activeBucket = target === 'prod' ? resolvedConfig?.storageBuckets?.prod || `${project}.firebasestorage.app` : resolvedConfig?.storageBuckets?.dev || `${project}-dev`
 
   if (Array.isArray(cfg.functions) && cfg.functions.length > 0 && typeof cfg.functions[0] === 'object' && cfg.functions[0] !== null) {
     ;(cfg.functions[0] as Record<string, unknown>).codebase = target
@@ -314,22 +295,16 @@ const prepareFirebaseWorkspace = (
   } else {
     cfg.functions = [{ source: '.', codebase: target, runtime: 'nodejs24' }]
   }
-  cfg.firestore = target === 'prod' ? [prodDb] : [devDb]
-  cfg.storage = target === 'prod' ? [prodBucket] : [devBucket]
+  cfg.firestore = [{ database: activeDbId, rules: 'firestore.rules', indexes: 'firestore.indexes.json' }]
+  cfg.storage = [{ bucket: activeBucket, rules: 'storage.rules' }]
   writeFileSync(firebaseJsonPath, JSON.stringify(cfg, null, 2) + '\n', 'utf8')
 
   const builtBundlePath = join(cwd, 'dist/index.cjs')
-  const bundleUsesSql =
-    existsSync(builtBundlePath) && /require\(["']drizzle-orm(?:\/[^"']*)?["']\)/.test(readFileSync(builtBundlePath, 'utf8'))
+  const bundleUsesSql = existsSync(builtBundlePath) && /require\(["']drizzle-orm(?:\/[^"']*)?["']\)/.test(readFileSync(builtBundlePath, 'utf8'))
   const corgePkg = JSON.parse(readFileSync(join(corgeRoot, 'package.json'), 'utf8')) as { dependencies?: Record<string, string> }
   const consumerPkg = JSON.parse(readFileSync(pkgJsonPath, 'utf8')) as { dependencies?: Record<string, string>; [k: string]: unknown }
   consumerPkg.main = 'dist/index.cjs'
-  consumerPkg.dependencies = expandRuntimeDependencies(
-    corgePkg.dependencies ?? {},
-    consumerPkg.dependencies ?? {},
-    resolvedConfig,
-    bundleUsesSql
-  )
+  consumerPkg.dependencies = expandRuntimeDependencies(corgePkg.dependencies ?? {}, consumerPkg.dependencies ?? {}, resolvedConfig, bundleUsesSql)
   writeFileSync(pkgJsonPath, JSON.stringify(consumerPkg, null, 2) + '\n', 'utf8')
   const lockPath = join(cwd, 'package-lock.json')
   if (existsSync(lockPath)) unlinkSync(lockPath)
@@ -401,7 +376,11 @@ export const deployConsumerApp = async (target: 'prod' | 'dev' | undefined, cwd 
 
   await buildConsumerApp(cwd, target)
   const resolvedConfig = await probeConsumerConfig(cwd, target, { strict: true })
-  await provisionCorgeGcpInfra(project, target, resolvedConfig)
+  const activeDb =
+    target === 'prod'
+      ? resolvedConfig?.firestoreDbs?.prod || project
+      : resolvedConfig?.firestoreDbs?.dev || `${project}-dev`
+  const { firestoreEdition } = await provisionCorgeGcpInfra(project, target, resolvedConfig, activeDb)
 
   const restoreFiles = createFileRestorer([
     join(cwd, 'firebase.json'),
@@ -419,11 +398,7 @@ export const deployConsumerApp = async (target: 'prod' | 'dev' | undefined, cwd 
   const detachSignals = () => { for (const [sig, fn] of signalHandlers) process.off(sig, fn) }
 
   try {
-    prepareFirebaseWorkspace(cwd, getCorgeRootDir(), project, target, resolvedConfig)
-    const activeDb =
-      target === 'prod'
-        ? resolvedConfig?.firestoreDbs?.prod || project
-        : resolvedConfig?.firestoreDbs?.dev || `${project}-dev`
+    prepareFirebaseWorkspace(cwd, getCorgeRootDir(), project, target, resolvedConfig, firestoreEdition)
     const onlyTargets = `functions:${target},firestore:${activeDb},storage`
     detachSignals()
     const status = await runDeployProcess(
