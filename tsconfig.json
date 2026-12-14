@@ -2,7 +2,9 @@
   "extends": "./tsconfig.base.json",
   "compilerOptions": {
     "paths": {
-      "@corgelabs/corge": ["./src/index.ts"]
+      "@corgelabs/corge": ["./src/index.ts"],
+      "@corgelabs/corge/sql": ["./src/sql.ts"],
+      "@corgelabs/corge/dpop": ["./src/dpop.ts"]
     }
   },
   "include": ["src/**/*.ts", "bin/**/*.ts", "tests/*.test.ts", "tests/e2e/**/*.ts"]

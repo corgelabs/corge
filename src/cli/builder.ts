@@ -39,6 +39,17 @@ export const resolveCorgeSqlEntrypoint = (cwd = process.cwd()): string => {
   }
 }
 
+export const resolveCorgeDpopEntrypoint = (cwd = process.cwd()): string => {
+  try {
+    const req = createRequire(join(cwd, 'package.json'))
+    return req.resolve('@corgelabs/corge/dpop')
+  } catch {
+    const root = getCorgeRootDir()
+    const distDpop = join(root, 'dist/dpop.js')
+    return existsSync(distDpop) ? distDpop : join(root, 'src/dpop.ts')
+  }
+}
+
 const resolveWithExtensions = (basePath: string): string | undefined => {
   for (const candidate of [
     basePath,
@@ -57,6 +68,7 @@ export const corgeAliasPlugin = (cwd = process.cwd()): Plugin => {
   const cwdReq = createRequire(join(cwd, 'package.json'))
   const corgeEntry = resolveCorgeEntrypoint(cwd)
   const corgeSqlEntry = resolveCorgeSqlEntrypoint(cwd)
+  const corgeDpopEntry = resolveCorgeDpopEntrypoint(cwd)
   const corgeRealDir = existsSync(corgeEntry) ? dirname(realpathSync(corgeEntry)) : getCorgeRootDir()
   const corgePkgRoot = existsSync(join(corgeRealDir, 'package.json')) ? corgeRealDir : resolve(corgeRealDir, '..')
   const corgeReq = createRequire(join(corgePkgRoot, 'package.json'))
@@ -66,6 +78,7 @@ export const corgeAliasPlugin = (cwd = process.cwd()): Plugin => {
     setup(b) {
       b.onResolve({ filter: /^@corgelabs\/corge$/ }, () => ({ path: corgeEntry, external: false }))
       b.onResolve({ filter: /^@corgelabs\/corge\/sql$/ }, () => ({ path: corgeSqlEntry, external: false }))
+      b.onResolve({ filter: /^@corgelabs\/corge\/dpop$/ }, () => ({ path: corgeDpopEntry, external: false }))
 
       b.onResolve({ filter: /^@(config|routes|services|utils)\/(.+)$/ }, (args) => {
         const match = /^@(config|routes|services|utils)\/(.+)$/.exec(args.path)
@@ -84,6 +97,7 @@ export const corgeAliasPlugin = (cwd = process.cwd()): Plugin => {
           builtinSet.has(args.path) ||
           args.path === '@corgelabs/corge' ||
           args.path === '@corgelabs/corge/sql' ||
+          args.path === '@corgelabs/corge/dpop' ||
           args.path === '@app-entry' ||
           args.path.startsWith('virtual:') ||
           /^@(config|routes|services|utils)\//.test(args.path)
