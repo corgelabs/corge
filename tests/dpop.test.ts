@@ -827,6 +827,11 @@ describe('RFC 9449 DPoP, Rotating Refresh Families, RFC 9470 Step-Up & OIDC Hard
       assert.ok(minted.accessToken && minted.refreshToken)
       assert.equal(minted.expiresIn, minted.expiresInSeconds)
       assert.ok(typeof minted.expiresIn === 'number' && minted.expiresIn > 0)
+      // Both sessionToken and idToken must be DPoP-bound in _dpop_bindings (no unbound Bearer downgrade!)
+      const sessHash = createHash('sha256').update('fb_sess_cookie').digest('hex')
+      const idHash = createHash('sha256').update('fb_id_tok').digest('hex')
+      assert.equal(db.store.get(`_dpop_bindings/${sessHash}`)?.jkt, kp.jkt, 'sessionToken must be bound in _dpop_bindings')
+      assert.equal(db.store.get(`_dpop_bindings/${idHash}`)?.jkt, kp.jkt, 'idToken must also be bound in _dpop_bindings')
     } finally {
       globalThis.fetch = origFetch
     }

@@ -306,18 +306,14 @@ export class AuthSessionEngine {
     const sessionToken = await auth.createSessionCookie(data.idToken, { expiresIn: expiresInMs })
     if (opts.dpopJkt) {
       const transport: DpopTokenTransport = opts.tokenMode ?? 'dpop'
-      await saveDpopBinding(this.#corge.db.firestore(this.#corge.env.isDev), hashToken(sessionToken), {
-        userId: uid, jkt: opts.dpopJkt, transport, expiresAtMs: Date.now() + expiresInMs
-      })
-      const pair = await this.#tokens.issueTokenPair({
-        uid, role: opts.role ?? 'user', emailVerified: false, dpopJkt: opts.dpopJkt,
-        transport, authTime: Math.floor(Date.now() / 1000), acr: 'pwd', isDev: this.#corge.env.isDev
-      })
-      return {
-        uid, role: opts.role ?? 'user', customToken, idToken: data.idToken, token: sessionToken,
-        accessToken: pair.accessToken, refreshToken: pair.refreshToken, tokenType: 'DPoP',
-        expiresIn: pair.expiresIn, expiresInSeconds: pair.expiresIn
-      }
+      const db = this.#corge.db.firestore(this.#corge.env.isDev)
+      const nowMs = Date.now()
+      const [, , pair] = await Promise.all([
+        saveDpopBinding(db, hashToken(sessionToken), { userId: uid, jkt: opts.dpopJkt, transport, expiresAtMs: nowMs + expiresInMs }),
+        saveDpopBinding(db, hashToken(data.idToken), { userId: uid, jkt: opts.dpopJkt, transport, expiresAtMs: nowMs + 3_600_000 }),
+        this.#tokens.issueTokenPair({ uid, role: opts.role ?? 'user', emailVerified: false, dpopJkt: opts.dpopJkt, transport, authTime: Math.floor(nowMs / 1000), acr: 'pwd', isDev: this.#corge.env.isDev })
+      ])
+      return { uid, role: opts.role ?? 'user', customToken, idToken: data.idToken, token: sessionToken, accessToken: pair.accessToken, refreshToken: pair.refreshToken, tokenType: 'DPoP', expiresIn: pair.expiresIn, expiresInSeconds: pair.expiresIn }
     }
     const ttlSec = Math.floor(expiresInMs / 1000)
     return { uid, role: opts.role ?? 'user', customToken, idToken: data.idToken, token: sessionToken, expiresIn: ttlSec, expiresInSeconds: ttlSec }
@@ -359,14 +355,18 @@ export class AuthSessionEngine {
     ])
     const db = this.#corge.db.firestore(targetIsDev)
     if (internalOpts?.dpopJkt) {
-      await saveDpopBinding(db, hashToken(sessionCookie), { userId: decoded.uid, jkt: internalOpts.dpopJkt, transport: tokenMode, expiresAtMs: Date.now() + sessionExpiresIn })
+      await Promise.all([
+        saveDpopBinding(db, hashToken(sessionCookie), { userId: decoded.uid, jkt: internalOpts.dpopJkt, transport: tokenMode, expiresAtMs: Date.now() + sessionExpiresIn }),
+        saveDpopBinding(db, hashToken(idToken), { userId: decoded.uid, jkt: internalOpts.dpopJkt, transport: tokenMode, expiresAtMs: decoded.exp * 1000 })
+      ])
     }
     const pair = await this.#tokens.issueTokenPair({
       uid: decoded.uid, role, emailVerified, dpopJkt: internalOpts?.dpopJkt ?? null, transport: tokenMode,
       authTime: rawAuthTime, acr, authorizationDetails: internalOpts?.authorizationDetails, isDev: targetIsDev
     }).catch(() => null)
-    this.setTokenCache(idToken, decoded.uid, role, Math.min(decoded.exp * 1000, Date.now() + cacheTtl), true, emailVerified, authTimeMs || undefined, undefined, { authTime: rawAuthTime, acr })
-    this.setTokenCache(sessionCookie, decoded.uid, role, Date.now() + cacheTtl, true, emailVerified, authTimeMs || undefined, undefined, { dpopJkt: internalOpts?.dpopJkt ?? null, dpopTransport: internalOpts?.dpopJkt ? tokenMode : null, authTime: rawAuthTime, acr })
+    const dpopExtra = { dpopJkt: internalOpts?.dpopJkt ?? null, dpopTransport: internalOpts?.dpopJkt ? tokenMode : null, authTime: rawAuthTime, acr }
+    this.setTokenCache(idToken, decoded.uid, role, Math.min(decoded.exp * 1000, Date.now() + cacheTtl), true, emailVerified, authTimeMs || undefined, undefined, dpopExtra)
+    this.setTokenCache(sessionCookie, decoded.uid, role, Date.now() + cacheTtl, true, emailVerified, authTimeMs || undefined, undefined, dpopExtra)
     if (pair) {
       this.setTokenCache(pair.accessToken, decoded.uid, role, Date.now() + Math.min(cacheTtl, pair.expiresIn * 1000), true, emailVerified, rawAuthTime * 1000, undefined, { dpopJkt: internalOpts?.dpopJkt ?? null, dpopTransport: tokenMode, authTime: rawAuthTime, acr, sid: pair.sid, familyId: pair.familyId })
     }
