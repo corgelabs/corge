@@ -290,6 +290,20 @@ describe('RFC 9449 DPoP, Rotating Refresh Families, RFC 9470 Step-Up & OIDC Hard
     const freshNonce = challengeRes.headers.get('dpop-nonce')!
     assert.ok(freshNonce.startsWith('v1.'))
 
+    // Proof whose htu includes ?query or #fragment must be rejected per RFC 9449 §4.2
+    const rawQueryHeader = Buffer.from(JSON.stringify({ typ: 'dpop+jwt', alg: 'ES256', jwk: kp.publicJwk })).toString('base64url')
+    const rawQueryPayload = Buffer.from(JSON.stringify({
+      jti: 'jti-query-in-htu', htm: 'GET', htu: 'https://app.example.com/api/ping?foo=bar',
+      iat: Math.floor(Date.now() / 1000), ath: createHash('sha256').update(pair.accessToken, 'utf8').digest('base64url'), nonce: freshNonce
+    })).toString('base64url')
+    const rawQuerySig = Buffer.from(await crypto.subtle.sign(
+      { name: 'ECDSA', hash: 'SHA-256' }, kp.privateKey, new TextEncoder().encode(`${rawQueryHeader}.${rawQueryPayload}`)
+    )).toString('base64url')
+    const queryInHtuRes = await devApp.request('https://app.example.com/api/ping?foo=bar', {
+      headers: { authorization: `DPoP ${pair.accessToken}`, dpop: `${rawQueryHeader}.${rawQueryPayload}.${rawQuerySig}` }
+    })
+    assert.equal(queryInHtuRes.status, 401, 'DPoP proof with ?query in htu must be rejected')
+
     // Spoofed untrusted X-Forwarded-Host must be ignored (htu signed for evil.com fails!)
     const spoofedProof = await clientCreateDpopProof({ keyPair: kp, method: 'GET', url: 'https://evil.com/api/ping', accessToken: pair.accessToken, nonce: freshNonce })
     const spoofedRes = await devApp.request('https://app.example.com/api/ping', {

@@ -192,9 +192,13 @@ export class AuthDpopEngine {
     const jti = typeof payload.jti === 'string' ? payload.jti.trim() : ''
     if (!jti || jti.length > MAX_JTI_LENGTH) fail('invalid_dpop_proof', 'Missing or invalid DPoP jti claim', 'INVALID_DPOP_PROOF')
     if (payload.htm !== opts.method.toUpperCase()) fail('invalid_dpop_proof', 'DPoP htm claim does not match HTTP method', 'INVALID_DPOP_PROOF')
+    const rawHtu = typeof payload.htu === 'string' ? payload.htu : ''
+    if (!rawHtu || rawHtu.includes('?') || rawHtu.includes('#')) {
+      fail('invalid_dpop_proof', 'DPoP htu claim must not contain query or fragment components', 'INVALID_DPOP_PROOF')
+    }
     let proofHtu = ''
     try {
-      proofHtu = typeof payload.htu === 'string' ? normalizeHtu(payload.htu) : ''
+      proofHtu = normalizeHtu(rawHtu)
     } catch {}
     if (!proofHtu || proofHtu !== expectedHtu) fail('invalid_dpop_proof', 'DPoP htu claim does not match request URI', 'INVALID_DPOP_PROOF')
     const iat = typeof payload.iat === 'number' && Number.isFinite(payload.iat) ? payload.iat : NaN
