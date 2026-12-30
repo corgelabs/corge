@@ -2,6 +2,7 @@ import type { Context } from 'hono'
 import type { CloudDbConfig, CloudPushConfig, CloudTasksConfig } from './cloud'
 import type { CodeModeConfig } from './code'
 import type { Corge } from './index'
+import type { NormalizedPaymentWebhook } from './payments'
 import type { CallerAuthInfo } from './router'
 
 export type DbRole = 'admin' | 'user' | 'anon'
@@ -260,6 +261,18 @@ export type PaymentProvider = 'stripe' | 'dodo' | 'paddle'
 
 export type EnvScopedString = string | { prod: string; dev: string }
 
+export interface PaymentWebhookEventHookContext {
+  provider: PaymentProvider
+  event: NormalizedPaymentWebhook
+  previous: Record<string, unknown>
+  current: Record<string, unknown>
+  raw: Record<string, unknown>
+  userId: string
+  corge: Corge
+}
+
+export type PaymentWebhookEventHook = (ctx: PaymentWebhookEventHookContext) => Promise<void> | void
+
 export interface PaymentsConfig {
   enabled: boolean
   provider: PaymentProvider
@@ -269,6 +282,7 @@ export interface PaymentsConfig {
   autoTrackAiTokens: boolean
   aiTokenMeterName: string
   webhookToleranceSeconds: number
+  onWebhookEvent?: PaymentWebhookEventHook
   urls: {
     successUrl: EnvScopedString
     cancelUrl: EnvScopedString

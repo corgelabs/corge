@@ -133,7 +133,7 @@ describe('Corge v5.0.0 — Offline SPEC & README Drift CI Gate', () => {
 
   test('live CORGE_ROUTE_DEFAULTS count, route IDs, and tool exposure match docs/SPEC.md', () => {
     const routeIds = Object.keys(CORGE_ROUTE_DEFAULTS)
-    assert.equal(routeIds.length, 65, 'Expected 65 built-in routes in CORGE_ROUTE_DEFAULTS')
+    assert.equal(routeIds.length, 66, 'Expected 66 built-in routes in CORGE_ROUTE_DEFAULTS')
     assert.match(specMd, new RegExp(`CORGE_ROUTE_DEFAULTS\` — ${routeIds.length} Endpoints`))
 
     const toolTrue = Object.entries(CORGE_ROUTE_DEFAULTS)
@@ -143,7 +143,7 @@ describe('Corge v5.0.0 — Offline SPEC & README Drift CI Gate', () => {
       .filter(([, cfg]) => cfg.tool === false)
       .map(([id]) => id)
     assert.equal(toolTrue.length, 6)
-    assert.equal(toolFalse.length, 59)
+    assert.equal(toolFalse.length, 60)
 
     const missingRoutes = routeIds.filter((id) => !specMd.includes(`'${id}'`))
     assert.deepEqual(missingRoutes, [], `Built-in routes missing from docs/SPEC.md: ${missingRoutes.join(', ')}`)
@@ -164,7 +164,7 @@ describe('Corge v5.0.0 — Offline SPEC & README Drift CI Gate', () => {
 
   test('live corge.schemas count and keys match docs/SPEC.md', () => {
     const schemaNames = Object.keys(corge.schemas)
-    assert.equal(schemaNames.length, 50, 'Expected 50 Zod schemas in corge.schemas')
+    assert.equal(schemaNames.length, 52, 'Expected 52 Zod schemas in corge.schemas')
     assert.ok(
       specMd.includes(`${schemaNames.length} Zod Schemas`),
       `docs/SPEC.md must report "${schemaNames.length} Zod Schemas"`

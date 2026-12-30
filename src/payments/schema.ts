@@ -116,7 +116,7 @@ export const subscriptionStatusSchema = z.enum(['none', 'active', 'trialing', 'p
 export type SubscriptionStatus = z.infer<typeof subscriptionStatusSchema>
 
 export const paymentTransactionTypeSchema = z.enum([
-  'checkout.completed', 'payment.succeeded', 'payment.failed', 'invoice.created', 'invoice.paid',
+  'checkout.completed', 'payment.succeeded', 'payment.failed', 'payment.refunded', 'invoice.created', 'invoice.paid',
   'subscription.active', 'subscription.renewed', 'subscription.tier_changed', 'subscription.cancelled', 'subscription.past_due'
 ])
 export type PaymentTransactionType = z.infer<typeof paymentTransactionTypeSchema>
@@ -338,6 +338,18 @@ export const customerBillingSummarySchema = z.object({
 })
 export type CustomerBillingSummary = z.infer<typeof customerBillingSummarySchema>
 
+export const createPortalSessionInput = z.object({
+  returnUrl: z.string().url().optional(),
+  provider: paymentProviderSchema.optional()
+})
+export type CreatePortalSessionInput = z.input<typeof createPortalSessionInput>
+
+export const portalSessionResultSchema = z.object({
+  url: z.string().url(),
+  provider: paymentProviderSchema
+})
+export type PortalSessionResult = z.infer<typeof portalSessionResultSchema>
+
 export const paymentWebhookParamsSchema = z.object({ provider: paymentProviderSchema })
 export type PaymentWebhookParams = z.infer<typeof paymentWebhookParamsSchema>
 
@@ -345,7 +357,9 @@ export const paymentWebhookResultSchema = z.object({
   received: z.literal(true),
   eventId: z.string(),
   handled: z.boolean(),
-  deduplicated: z.boolean().optional()
+  deduplicated: z.boolean().optional(),
+  txType: paymentTransactionTypeSchema.nullable().optional(),
+  userId: z.string().optional()
 })
 export type PaymentWebhookResult = z.infer<typeof paymentWebhookResultSchema>
 
@@ -388,4 +402,5 @@ export interface NormalizedPaymentWebhook {
   currentPeriodEnd?: string
   cancelAtPeriodEnd?: boolean
   resetPeriodUsage?: boolean
+  isFullRefund?: boolean
 }

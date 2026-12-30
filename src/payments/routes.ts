@@ -9,10 +9,12 @@ import {
   createCheckoutInput,
   createInvoiceInput,
   createPaymentLinkInput,
+  createPortalSessionInput,
   directChargeInput,
   invoiceResultSchema,
   paymentLinkResultSchema,
   paymentWebhookParamsSchema,
+  portalSessionResultSchema,
   subscribeInput,
   subscribeResultSchema,
   subscriptionRecordSchema,
@@ -21,6 +23,7 @@ import {
   type CreateCheckoutInput,
   type CreateInvoiceInput,
   type CreatePaymentLinkInput,
+  type CreatePortalSessionInput,
   type DirectChargeInput,
   type PaymentWebhookParams,
   type SubscribeInput
@@ -79,6 +82,11 @@ export const corgePaymentRoutes = {
     input: cancelSubscriptionInput,
     output: subscriptionRecordSchema,
     handler: async ({ corge, input }: { corge: Corge; input: CancelSubscriptionInput }) => corge.payments.cancelSubscription(input)
+  },
+  'payments.portalSession': {
+    input: createPortalSessionInput,
+    output: portalSessionResultSchema,
+    handler: async ({ corge, input }: { corge: Corge; input: CreatePortalSessionInput }) => corge.payments.createPortalSession(input)
   },
   'payments.status': {
     handler: async ({ corge }: { corge: Corge }) => ({

@@ -1562,7 +1562,7 @@ describe('Corge v5.0.0 — Security Regression & Invariant Suite', () => {
     }
   })
 
-  test('[P2-5] All 59 non-tool built-in routes in CORGE_ROUTE_DEFAULTS have tool: false', () => {
+  test('[P2-5] All 60 non-tool built-in routes in CORGE_ROUTE_DEFAULTS have tool: false', () => {
     const expectedToolRoutes = [
       'attachments.process',
       'attachments.scan',
@@ -1583,7 +1583,7 @@ describe('Corge v5.0.0 — Security Regression & Invariant Suite', () => {
     }
 
     assert.deepEqual(toolEnabled.sort(), expectedToolRoutes)
-    assert.equal(toolDisabled.length, 59)
+    assert.equal(toolDisabled.length, 60)
   })
 
   test('[P2-11] defineEmailTemplates, definePlans, defineProducts have zero import-time side effects & defineConfig({ region }) updates workerUris', () => {

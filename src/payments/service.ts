@@ -1,6 +1,7 @@
 import type { EntryId } from '../db'
 import type { Corge } from '../index'
 import { PaymentsBillingEngine } from './billing'
+import { createBillingPortalSession } from './portal'
 import { PaymentProviderClient } from './providers'
 import type {
   CancelSubscriptionInput,
@@ -10,6 +11,7 @@ import type {
   CreateCheckoutInput,
   CreateInvoiceInput,
   CreatePaymentLinkInput,
+  CreatePortalSessionInput,
   CustomerBillingSummary,
   DirectChargeInput,
   InvoiceResult,
@@ -17,6 +19,7 @@ import type {
   PaymentLinkResult,
   PaymentProvider,
   PaymentWebhookResult,
+  PortalSessionResult,
   QuotaCheckResult,
   RecordUsageInput,
   SubscribeInput,
@@ -63,6 +66,9 @@ export class PaymentsService {
 
   cancelSubscription = (input?: CancelSubscriptionInput, opts?: PaymentCallOptions): Promise<SubscriptionRecord> =>
     this.#subs.cancelSubscription(input, opts)
+
+  createPortalSession = (input?: CreatePortalSessionInput, opts?: PaymentCallOptions): Promise<PortalSessionResult> =>
+    createBillingPortalSession(this.#corge, this.#providers, input, opts)
 
   getSubscription = (userId: EntryId = this.#corge.userId): Promise<CustomerBillingSummary> =>
     this.#usage.getSubscription(userId)

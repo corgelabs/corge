@@ -180,6 +180,7 @@ export type CorgeRouteId =
   | 'payments.subscribe'
   | 'payments.changeTier'
   | 'payments.cancelSubscription'
+  | 'payments.portalSession'
   | 'payments.status'
   | 'payments.webhook'
   | 'cloud.tasks.schedule'

@@ -15,10 +15,10 @@ import {
 } from '../emails'
 import {
   cancelSubscriptionInput, changeTierInput, chargeResultSchema, checkoutSessionResultSchema,
-  createCheckoutInput, createInvoiceInput, createPaymentLinkInput, directChargeInput, invoiceResultSchema,
-  paymentLinkResultSchema, paymentWebhookParamsSchema, subscribeInput, subscribeResultSchema,
-  subscriptionRecordSchema, type CancelSubscriptionInput, type ChangeTierInput, type CreateCheckoutInput,
-  type CreateInvoiceInput, type CreatePaymentLinkInput, type DirectChargeInput, type SubscribeInput
+  createCheckoutInput, createInvoiceInput, createPaymentLinkInput, createPortalSessionInput, directChargeInput,
+  invoiceResultSchema, paymentLinkResultSchema, paymentWebhookParamsSchema, portalSessionResultSchema, subscribeInput,
+  subscribeResultSchema, subscriptionRecordSchema, type CancelSubscriptionInput, type ChangeTierInput,
+  type CreateCheckoutInput, type CreateInvoiceInput, type CreatePaymentLinkInput, type DirectChargeInput, type SubscribeInput
 } from '../payments'
 import type { BaseRouteConfig, CorgeRouteId } from './schema'
 
@@ -208,6 +208,12 @@ export const CORGE_ROUTE_DEFAULTS: Record<CorgeRouteId, BaseRouteConfig> = {
     idempotencyKey: (inp: CancelSubscriptionInput | undefined) => inp?.idempotencyKey,
     description: 'Cancel the caller active subscription immediately or at period end.',
     input: cancelSubscriptionInput, output: subscriptionRecordSchema
+  },
+  'payments.portalSession': {
+    mode: 'rest', method: 'POST', path: '/payments/portal-session', auth: 'user', tool: false,
+    rateLimit: { max: 15, windowMs: 60_000, keyBy: 'user' },
+    description: 'Create a provider-hosted billing portal session URL for invoices, VAT ID, and payment method updates.',
+    input: createPortalSessionInput, output: portalSessionResultSchema
   },
   'payments.status': {
     mode: 'rest', method: 'GET', path: '/payments/status', auth: 'user', tool: false,

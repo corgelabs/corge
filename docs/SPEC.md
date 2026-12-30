@@ -12,7 +12,7 @@
 3. [Master `Corge`, HTTP Route & Runtime State Lookup Matrices](#3-master-corge-http-route--runtime-state-lookup-matrices)
    - [3.1 Master `Corge` Public Surface Map (`corge.*` & `useCorge()`)](#31-master-corge-public-surface-map-corge--usecorge)
    - [3.2 Master `corge.internals.*` Engine Hooks Map](#32-master-corgeinternals-engine-hooks-map)
-   - [3.3 Master Built-In HTTP Routes (`CORGE_ROUTE_DEFAULTS` — 65 Endpoints)](#33-master-built-in-http-routes-corge_route_defaults--65-endpoints)
+   - [3.3 Master Built-In HTTP Routes (`CORGE_ROUTE_DEFAULTS` — 66 Endpoints)](#33-master-built-in-http-routes-corge_route_defaults--66-endpoints)
    - [3.4 Master In-Memory Registries, Caches & `AsyncLocalStorage` Stores](#34-master-in-memory-registries-caches--asynclocalstorage-stores)
 4. [Subsystem Architecture & Call-Graph Diagrams (Mermaid)](#4-subsystem-architecture--call-graph-diagrams-mermaid)
    - [4.1 Request & Route Execution Pipeline (`rest` vs `workflow`)](#41-request--route-execution-pipeline-rest-vs-workflow)
@@ -184,15 +184,17 @@ src/
 │   ├── providers.ts              # [Payments] Stripe, Dodo Payments & Paddle Billing HTTP adapters + customer/plan resolvers
 │   ├── billing.ts                # [Payments] PaymentsBillingEngine (createCheckout, createPaymentLink, createInvoice, charge)
 │   ├── subscriptions.ts          # [Payments] PaymentsSubscriptionsEngine (ensureCustomer, subscribe, changeSubscriptionTier, cancelSubscription)
+│   ├── portal.ts                 # [Payments] Provider-hosted billing portal sessions (Stripe, Paddle, Dodo)
 │   ├── usage.ts                  # [Payments] PaymentsUsageEngine (getSubscription, getUsage, checkQuota, recordUsage, PAYMENT_METER_RETRY_WORKFLOW)
-│   ├── webhooks.ts               # [Payments] Constant-time Stripe, Dodo & Paddle HMAC-SHA256 webhook verifiers & state reconciliation
+│   ├── webhook-normalizers.ts    # [Payments] Constant-time Stripe, Dodo & Paddle HMAC-SHA256 webhook verifiers & event normalizers
+│   ├── webhooks.ts               # [Payments] Idempotent webhook state reconciliation, full-refund credit zeroing & onWebhookEvent hook
 │   ├── utils.ts                  # [Payments] Form encoders, currency helpers & provider failover predicates
 │   ├── service.ts                # [Payments] PaymentsService facade
-│   └── routes.ts                 # [Payments] corgePaymentRoutes (9 built-in routes; admin-only HTTP custom line items)
+│   └── routes.ts                 # [Payments] corgePaymentRoutes (10 built-in routes; admin-only HTTP custom line items)
 ├── router/
 │   ├── index.ts                  # [Router Barrel] Re-exports schema, defaults, RouterService
 │   ├── schema.ts                 # [Router] RouteConfig (incl. dpop, stepUp & authResolver), RouteExecutionContext, ResourceGuardConfig, CorgeAppInit, defineRoute(s)
-│   ├── defaults.ts               # [Router] CORGE_ROUTE_DEFAULTS (65 built-in endpoints; 59 explicit tool: false, 6 tool: true)
+│   ├── defaults.ts               # [Router] CORGE_ROUTE_DEFAULTS (66 built-in endpoints; 60 explicit tool: false, 6 tool: true)
 │   ├── caller-auth.ts            # [Router] Unified app/route/MCP custom authResolver & scope resolution with multipart/rawBody preservation
 │   ├── idempotency.ts            # [Router] RouterIdempotencyEngine (HTTP _idempotency leases) & unified MCP/Agent tool schema helpers
 │   ├── guard.ts                  # [Router] RouterGuardEngine (DPoP & anti-downgrade, cookie CSRF, RFC 9470 step-up, trustedProxyHops IP, rate limiting, guards)
@@ -328,6 +330,7 @@ src/
 | **`corge.payments.subscribe`** | `src/payments/service.ts` | `PaymentsService.subscribe` | `(input: SubscribeInput, opts?: PaymentCallOptions) => Promise<SubscribeResult>` | Subscribes the caller to a defined free or recurring plan tier (`month` / `year` / `free`). |
 | **`corge.payments.changeSubscriptionTier`** | `src/payments/service.ts` | `PaymentsService.changeSubscriptionTier` | `(input: ChangeTierInput, opts?: PaymentCallOptions) => Promise<SubscriptionRecord>` | Upgrades or downgrades an active subscription tier; non-admins are restricted to `prorated_immediately` (+ Stripe `error_if_incomplete`) on upgrades (`403` on override). |
 | **`corge.payments.cancelSubscription`** | `src/payments/service.ts` | `PaymentsService.cancelSubscription` | `(input?: CancelSubscriptionInput, opts?: PaymentCallOptions) => Promise<SubscriptionRecord>` | Cancels the caller's active subscription immediately or at the end of the current billing period. |
+| **`corge.payments.createPortalSession`** | `src/payments/portal.ts` | `PaymentsService.createPortalSession` | `(input?: CreatePortalSessionInput, opts?: PaymentCallOptions) => Promise<PortalSessionResult>` | Creates a Stripe / Paddle / Dodo customer billing portal session URL (returns `404 NO_BILLING_CUSTOMER` if missing). |
 | **`corge.payments.getSubscription`** | `src/payments/service.ts` | `PaymentsService.getSubscription` | `(userId?: EntryId) => Promise<CustomerBillingSummary>` | Returns the caller's current plan tier, subscription status, and bonus token/credit balances. |
 | **`corge.payments.getUsage`** | `src/payments/service.ts` | `PaymentsService.getUsage` | `(userId?: EntryId) => Promise<UsageStatusResult>` | Returns the caller's current billing period AI token and custom metric usage vs plan limits. |
 | **`corge.payments.checkQuota`** | `src/payments/service.ts` | `PaymentsService.checkQuota` | `(metric?: string, requiredAmount?: number, userId?: EntryId, throwOnExceeded?: boolean) => Promise<QuotaCheckResult>` | Evaluates plan quota + bonus balance + overage allowance (throws `402 QUOTA_EXCEEDED` when `throwOnExceeded = true`). |
@@ -349,7 +352,7 @@ src/
 | **`corge.webhooks.signRequest`** | `src/webhooks/service.ts` | `WebhooksService.signRequest` | `(url: string, method: string, rawBody: string, spec: WebhookHmacSpec, opts?) => Record<string, string>` | Computes outbound HMAC-SHA256 signing headers for a target request. |
 | **`corge.webhooks.emit`** | `src/webhooks/service.ts` | `WebhooksService.emit` | `(eventType: string, payload: Record<string, unknown>, opts?: EmitWebhookOptions) => Promise<EmitWebhookResult>` | Matches glob targets, deduplicates in `webhook_delivery`, and delivers durably via `_corge.webhook.deliver` (or inline when `wait: true`). |
 | **`corge.webhooks.listDeliveries`** | `src/webhooks/service.ts` | `WebhooksService.listDeliveries` | `(options?: DbListOptions<SelectModel<'webhook_delivery'>>) => Promise<SelectModel<'webhook_delivery'>[]>` | Lists `webhook_delivery` audit records (admin-only RBAC). |
-| **`corge.schemas.*`** | `src/runtime.ts` + domain `schema.ts` | 50 Zod Schemas | `{ entryId, fileRef, fileScan, fileScanError, fileBody, fileType, signedUploadInput, processedAttachment, scanAttachmentInput, scanAttachmentOutput, processAttachmentsInput, processAttachmentsOutput, saveChatBody, streamChatBody, openaiCompletionsBody, errorBodySchema, emailLogStatusSchema, emailAttachmentInputSchema, sendEmailInputSchema, sendBatchEmailInputSchema, emailLogsQuerySchema, emailWebhookParamsSchema, sendEmailResultSchema, sendBatchEmailResultSchema, createCheckoutInput, createPaymentLinkInput, createInvoiceInput, directChargeInput, subscribeInput, changeTierInput, cancelSubscriptionInput, recordUsageInput, paymentWebhookParamsSchema, checkoutSessionResultSchema, paymentLinkResultSchema, invoiceResultSchema, chargeResultSchema, subscribeResultSchema, subscriptionRecordSchema, customerBillingSummarySchema, usageStatusResultSchema, quotaCheckResultSchema, scheduleCloudTaskInput, cloudTaskStatusSchema, cloudTaskRecordSchema, cloudTaskIdParams, listCloudTasksQuery, sendPushInput, codeSearchInput, codeExecuteInput }` | Reusable Zod schemas for route/collection definitions. |
+| **`corge.schemas.*`** | `src/runtime.ts` + domain `schema.ts` | 52 Zod Schemas | `{ entryId, fileRef, fileScan, fileScanError, fileBody, fileType, signedUploadInput, processedAttachment, scanAttachmentInput, scanAttachmentOutput, processAttachmentsInput, processAttachmentsOutput, saveChatBody, streamChatBody, openaiCompletionsBody, errorBodySchema, emailLogStatusSchema, emailAttachmentInputSchema, sendEmailInputSchema, sendBatchEmailInputSchema, emailLogsQuerySchema, emailWebhookParamsSchema, sendEmailResultSchema, sendBatchEmailResultSchema, createCheckoutInput, createPaymentLinkInput, createInvoiceInput, directChargeInput, subscribeInput, changeTierInput, cancelSubscriptionInput, createPortalSessionInput, recordUsageInput, paymentWebhookParamsSchema, checkoutSessionResultSchema, paymentLinkResultSchema, invoiceResultSchema, chargeResultSchema, subscribeResultSchema, subscriptionRecordSchema, portalSessionResultSchema, customerBillingSummarySchema, usageStatusResultSchema, quotaCheckResultSchema, scheduleCloudTaskInput, cloudTaskStatusSchema, cloudTaskRecordSchema, cloudTaskIdParams, listCloudTasksQuery, sendPushInput, codeSearchInput, codeExecuteInput }` | Reusable Zod schemas for route/collection definitions. |
 | **`corge.errors.*`** | `src/utils/errors.ts` | `ErrorsService` | `{ httpError, CorgeHttpException, buildErrorBody, isCorgeHttpException, extractHttpErrorBody, nonRetryableError, NonRetryableError, isNonRetryableError, CircuitBreakerOpenError, StaleWorkerEpochError, isStaleWorkerEpochError, parseDuration, toHttpError }` | Structured HTTP errors (`CorgeHttpException`), non-retryable workflow signals, epoch fence errors, and duration parser. |
 
 ---
@@ -449,7 +452,7 @@ Accessed via the non-enumerable `corge.internals` prototype getter (`src/index.t
 | **`emails`** | `corge.internals.emails.getLastDevEmail` | `src/emails/service.ts` | `EmailsService.#getLastDevEmail` | Retrieves the latest `TransactionalEmailPayload` captured in `#devEmailOutbox`. |
 | **`payments`** | `corge.internals.payments.enforceAiQuota` | `src/payments/service.ts` | `PaymentsService.#enforceAiQuota` | Pre-flight AI token quota check invoked automatically by `AiService` and `ChatService.stream` (throws `402 QUOTA_EXCEEDED` on hard cap). |
 | **`payments`** | `corge.internals.payments.trackAiUsage` | `src/payments/service.ts` | `PaymentsService.#trackAiUsage` | Post-flight AI token consumption tracker invoked automatically by `AiService` and `ChatService.stream`. |
-| **`payments`** | `corge.internals.payments.verifyAndProcessWebhook` | `src/payments/webhooks.ts` | `PaymentsService.#verifyAndProcessWebhook` | Verifies Stripe, Dodo Payments, or Paddle HMAC-SHA256 webhooks, persists `payment_transaction`, reconciles `payment_customer`, and applies product `grants`. |
+| **`payments`** | `corge.internals.payments.verifyAndProcessWebhook` | `src/payments/webhooks.ts` + `webhook-normalizers.ts` | `PaymentsService.#verifyAndProcessWebhook` | Verifies Stripe, Dodo Payments, or Paddle HMAC-SHA256 webhooks (incl. `charge.refunded` and `adjustment.created`), persists `payment_transaction`, reconciles `payment_customer` (zeroing `credits` on full refunds), applies product `grants`, and invokes `config.payments.onWebhookEvent` for non-deduplicated, non-stale events. |
 | **`payments`** | `corge.internals.payments.buildMeterRetryWorkflowEntry` | `src/payments/usage.ts` | `PaymentsUsageEngine.buildMeterRetryWorkflowEntry` | Builds internal durable workflow `_corge_payment_meter_retry` for retrying failed overage meter ingestion calls. |
 | **`cloud`** | `corge.internals.cloud.registerCloudDbs` | `src/cloud/db/service.ts` | `registerCloudDbs` | Registers multi-alias Cloud SQL / PostgreSQL configurations & Drizzle schemas. |
 | **`cloud`** | `corge.internals.cloud.getRegisteredCloudDbs` | `src/cloud/db/service.ts` | `getRegisteredCloudDbs` | Returns merged config + schema definitions for all registered Cloud DB aliases. |
@@ -480,7 +483,7 @@ Accessed via the non-enumerable `corge.internals` prototype getter (`src/index.t
 
 ---
 
-### 3.3 Master Built-In HTTP Routes (`CORGE_ROUTE_DEFAULTS` — 65 Endpoints)
+### 3.3 Master Built-In HTTP Routes (`CORGE_ROUTE_DEFAULTS` — 66 Endpoints)
 
 All **65** built-in routes are defined in [`src/router/defaults.ts`](../src/router/defaults.ts) (re-exported from [`src/router/schema.ts`](../src/router/schema.ts)) and mounted under `/api` in [`src/router/service.ts`](../src/router/service.ts) (plus `ALL /api/mcp` for the scoped MCP server).
 
@@ -545,16 +548,17 @@ All **65** built-in routes are defined in [`src/router/defaults.ts`](../src/rout
 | 47 | `'payments.subscribe'` | `POST /api/payments/subscribe` | `'rest'` | `'user'` | — | `false` | `false` | `corge.payments.subscribe()` (`payments/routes.ts` → `payments/service.ts`) |
 | 48 | `'payments.changeTier'` | `POST /api/payments/subscription/change-tier` | `'rest'` | `'user'` | — | `false` | `false` | `corge.payments.changeSubscriptionTier()` (`payments/routes.ts` → `payments/service.ts`) |
 | 49 | `'payments.cancelSubscription'` | `POST /api/payments/subscription/cancel` | `'rest'` | `'user'` | — | `false` | `false` | `corge.payments.cancelSubscription()` (`payments/routes.ts` → `payments/service.ts`) |
-| 50 | `'payments.status'` | `GET /api/payments/status` | `'rest'` | `'user'` | — | `false` | `false` | `{ subscription: corge.payments.getSubscription(), usage: corge.payments.getUsage() }` (`payments/routes.ts`) |
-| 51 | `'payments.webhook'` | `POST /api/payments/webhooks/:provider` | `'rest'` | `'public'` | — | `false` | `false` | `corge.internals.payments.verifyAndProcessWebhook()` (`payments/routes.ts` → `payments/webhooks.ts`) |
-| 52 | `'cloud.tasks.schedule'` | `POST /api/cloud/tasks/schedule` | `'rest'` | `'user'` | — | `true` | `true` | `corge.cloud.tasks.schedule()` (`cloud/tasks/routes.ts` → `cloud/tasks/service.ts`; `codeMode: false`) |
-| 53 | `'cloud.tasks.list'` | `GET /api/cloud/tasks` | `'rest'` | `'user'` | — | `true` | `true` | `corge.cloud.tasks.list()` (`cloud/tasks/routes.ts` → `cloud/tasks/service.ts`) |
-| 54 | `'cloud.tasks.status'` | `GET /api/cloud/tasks/:taskId` | `'rest'` | `'user'` | — | `true` | `true` | `corge.cloud.tasks.status()` (`cloud/tasks/routes.ts` → `cloud/tasks/service.ts`) |
-| 55 | `'cloud.tasks.cancel'` | `DELETE /api/cloud/tasks/:taskId` | `'rest'` | `'user'` | — | `true` | `true` | `corge.cloud.tasks.cancel()` (`cloud/tasks/routes.ts` → `cloud/tasks/service.ts`) |
-| 56 | `'cloud.push.send'` | `POST /api/cloud/push/send` | `'rest'` | `'admin'` | — | `false` | `false` | `corge.cloud.push.send()` (`cloud/push/routes.ts` → `cloud/push/service.ts`) |
-| 57 | `'code.search'` | `POST /api/code/search` | `'rest'` | `'user'` | — | `false` | `false` | `corge.code.search()` (`code/routes.ts` → `code/service.ts`; `codeMode: false`) |
-| 58 | `'code.execute'` | `POST /api/code/execute` | `'rest'` | `'user'` | — | `false` | `false` | `corge.code.execute()` (`code/routes.ts` → `code/service.ts`; `codeMode: false`) |
-| *59* | *MCP Server* | `ALL /api/mcp` | `'rest'` | `'user'` | — | — | — | `mcpRoute()` (`chat/routes.ts`, mounted directly in `router/service.ts` with dynamic `resolveCallerScopes` & `mcp.mode`) |
+| 50 | `'payments.portalSession'` | `POST /api/payments/portal-session` | `'rest'` | `'user'` | — | `false` | `false` | `corge.payments.createPortalSession()` (`payments/routes.ts` → `payments/portal.ts`) |
+| 51 | `'payments.status'` | `GET /api/payments/status` | `'rest'` | `'user'` | — | `false` | `false` | `{ subscription: corge.payments.getSubscription(), usage: corge.payments.getUsage() }` (`payments/routes.ts`) |
+| 52 | `'payments.webhook'` | `POST /api/payments/webhooks/:provider` | `'rest'` | `'public'` | — | `false` | `false` | `corge.internals.payments.verifyAndProcessWebhook()` (`payments/routes.ts` → `payments/webhooks.ts`) |
+| 53 | `'cloud.tasks.schedule'` | `POST /api/cloud/tasks/schedule` | `'rest'` | `'user'` | — | `true` | `true` | `corge.cloud.tasks.schedule()` (`cloud/tasks/routes.ts` → `cloud/tasks/service.ts`; `codeMode: false`) |
+| 54 | `'cloud.tasks.list'` | `GET /api/cloud/tasks` | `'rest'` | `'user'` | — | `true` | `true` | `corge.cloud.tasks.list()` (`cloud/tasks/routes.ts` → `cloud/tasks/service.ts`) |
+| 55 | `'cloud.tasks.status'` | `GET /api/cloud/tasks/:taskId` | `'rest'` | `'user'` | — | `true` | `true` | `corge.cloud.tasks.status()` (`cloud/tasks/routes.ts` → `cloud/tasks/service.ts`) |
+| 56 | `'cloud.tasks.cancel'` | `DELETE /api/cloud/tasks/:taskId` | `'rest'` | `'user'` | — | `true` | `true` | `corge.cloud.tasks.cancel()` (`cloud/tasks/routes.ts` → `cloud/tasks/service.ts`) |
+| 57 | `'cloud.push.send'` | `POST /api/cloud/push/send` | `'rest'` | `'admin'` | — | `false` | `false` | `corge.cloud.push.send()` (`cloud/push/routes.ts` → `cloud/push/service.ts`) |
+| 58 | `'code.search'` | `POST /api/code/search` | `'rest'` | `'user'` | — | `false` | `false` | `corge.code.search()` (`code/routes.ts` → `code/service.ts`; `codeMode: false`) |
+| 59 | `'code.execute'` | `POST /api/code/execute` | `'rest'` | `'user'` | — | `false` | `false` | `corge.code.execute()` (`code/routes.ts` → `code/service.ts`; `codeMode: false`) |
+| *60* | *MCP Server* | `ALL /api/mcp` | `'rest'` | `'user'` | — | — | — | `mcpRoute()` (`chat/routes.ts`, mounted directly in `router/service.ts` with dynamic `resolveCallerScopes` & `mcp.mode`) |
 
 ---
 
@@ -1408,7 +1412,7 @@ Session cookies, in-memory token caching (`auth/session.ts`), cross-instance Fir
 ### 10.3 [`src/auth/routes.ts`](../src/auth/routes.ts)
 
 - **`respondWithSession`** *(Tier 4: File-Private)*: Awaits `{ user, sessionCookie }`, calls `corge.internals.auth.setSessionCookie(c, sessionCookie)`, and returns `user`.
-- **`corgeAuthRoutes`** *(Tier 3: Module Export)*: Defines the 25 authentication, DPoP, rotating refresh, discovery, step-up & back-channel logout route handlers listed in [Section 3.3](#33-master-built-in-http-routes-corge_route_defaults--65-endpoints).
+- **`corgeAuthRoutes`** *(Tier 3: Module Export)*: Defines the 25 authentication, DPoP, rotating refresh, discovery, step-up & back-channel logout route handlers listed in [Section 3.3](#33-master-built-in-http-routes-corge_route_defaults--66-endpoints).
 - **Universal WebCrypto Client Subpath (`@corgelabs/corge/dpop` in `src/dpop.ts`)**: Zero-dependency client exports (`generateDpopKeyPair`, `computeJwkThumbprint`, `computeOidcBoundNonce`, `createDpopProof`, `parseWwwAuthenticateChallenge`, `createDpopFetch`, `createIndexedDbDpopKeyStore`) compatible with Browsers, Capacitor, Cloudflare Workers, Bun, and Node 24.
 
 
@@ -1632,7 +1636,7 @@ Consolidates step retry (`tasks/utils.ts`), task-scoped GCS Claim-Check (`tasks/
 ### 13.1 [`src/router/schema.ts`](../src/router/schema.ts) & [`src/router/defaults.ts`](../src/router/defaults.ts)
 
 - **`defineRoute`, `defineRoutes`, `defineRouteOverrides`** (`Tier 1: corge.define.*` & `Tier 3: Module Export`).
-- **`CORGE_ROUTE_DEFAULTS`** (`Tier 2: corge.internals.context.routeDefaults` & `Tier 3: Module Export` in `src/router/defaults.ts`): Declarative table of all **65** built-in `CorgeRouteId` configurations (59 explicitly `tool: false`; 6 `tool: true` — [Section 3.3](#33-master-built-in-http-routes-corge_route_defaults--65-endpoints)).
+- **`CORGE_ROUTE_DEFAULTS`** (`Tier 2: corge.internals.context.routeDefaults` & `Tier 3: Module Export` in `src/router/defaults.ts`): Declarative table of all **65** built-in `CorgeRouteId` configurations (59 explicitly `tool: false`; 6 `tool: true` — [Section 3.3](#33-master-built-in-http-routes-corge_route_defaults--66-endpoints)).
 
 ---
 

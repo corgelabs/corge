@@ -408,6 +408,11 @@ export namespace corge {
     export type EmailLogsQuery = T.EmailLogsQuery
     export type PaymentProvider = T.PaymentProvider
     export type PaymentsConfig = T.PaymentsConfig
+    export type PaymentWebhookEventHook = T.PaymentWebhookEventHook
+    export type PaymentWebhookEventHookContext = T.PaymentWebhookEventHookContext
+    export type PaymentTransactionType = T.PaymentTransactionType
+    export type NormalizedPaymentWebhook = T.NormalizedPaymentWebhook
+    export type PaymentWebhookResult = T.PaymentWebhookResult
     export type PlanDefinition = T.PlanDefinition
     export type PlansMap = T.PlansMap
     export type ProductDefinition = T.ProductDefinition
@@ -425,6 +430,8 @@ export namespace corge {
     export type SubscribeResult = T.SubscribeResult
     export type ChangeTierInput = T.ChangeTierInput
     export type CancelSubscriptionInput = T.CancelSubscriptionInput
+    export type CreatePortalSessionInput = T.CreatePortalSessionInput
+    export type PortalSessionResult = T.PortalSessionResult
     export type SubscriptionRecord = T.SubscriptionRecord
     export type CustomerBillingSummary = T.CustomerBillingSummary
     export type UsageStatusResult = T.UsageStatusResult
