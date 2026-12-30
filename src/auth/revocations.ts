@@ -21,6 +21,7 @@ export const revocationWatermarks: [RevocationWatermarkState, RevocationWatermar
 ]
 
 let bgSyncTimer: ReturnType<typeof setInterval> | null = null
+const revocationSyncDbs: [Firestore | undefined, Firestore | undefined] = [undefined, undefined]
 
 export const mergePrunedMap = (
   local: Record<string, number>,
@@ -54,7 +55,9 @@ export const syncRevocationsFromFirestore = async (
   isDev: boolean,
   throwOnError = false
 ): Promise<Record<string, number>> => {
-  const state = revocationWatermarks[isDev ? 1 : 0]
+  const idx = isDev ? 1 : 0
+  revocationSyncDbs[idx] = db
+  const state = revocationWatermarks[idx]
   try {
     const snap = await db.doc(AUTH_REVOCATIONS_DOC_PATH).get()
     const raw = snap.data() as {
@@ -91,8 +94,9 @@ export const ensureBackgroundRevocationSync = (): void => {
       return
     }
     for (const isDevSlot of [false, true] as const) {
-      if (revocationWatermarks[isDevSlot ? 1 : 0].lastSyncedAt > 0) {
-        void syncRevocationsFromFirestore(getFirestoreInstance(isDevSlot), isDevSlot, false)
+      const idx = isDevSlot ? 1 : 0
+      if (revocationWatermarks[idx].lastSyncedAt > 0) {
+        void syncRevocationsFromFirestore(revocationSyncDbs[idx] ?? getFirestoreInstance(isDevSlot), isDevSlot, false)
       }
     }
   }, 2_000)
@@ -162,6 +166,12 @@ export const revokeUserRefreshFamiliesInFirestore = async (db: Firestore, uid: E
 }
 
 export const resetRevocationWatermarksForTest = (): void => {
+  if (bgSyncTimer) {
+    clearInterval(bgSyncTimer)
+    bgSyncTimer = null
+  }
+  revocationSyncDbs[0] = undefined
+  revocationSyncDbs[1] = undefined
   tokenCache.clear()
   for (const slot of revocationWatermarks) {
     slot.lastSyncedAt = 0

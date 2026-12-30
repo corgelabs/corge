@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { describe, test } from 'node:test'
+import { afterEach, beforeEach, describe, test } from 'node:test'
 import { Timestamp } from 'firebase-admin/firestore'
 import { parse as parsePgConnStr } from 'pg-connection-string'
 import { z } from 'zod'
@@ -26,6 +26,14 @@ import { RouterGuardEngine } from '../src/router/guard'
 import { claimTaskEpochTx, revertTaskYieldTx } from '../src/tasks/utils'
 
 describe('Corge v5.5 — Hardening Regression Suite (P0 & P1 Waves)', () => {
+  beforeEach(() => {
+    corge.internals.auth.clearAuthCaches()
+  })
+
+  afterEach(() => {
+    corge.internals.auth.clearAuthCaches()
+  })
+
   test('[P0-1..P0-3] QuickJS recursion isolation, non-NUL Postgres advisoryLock key & user_auth_meta OIDC index', async () => {
     // [P0-1] 28-byte infinite recursion & recursive toJSON caught cleanly inside QuickJS without killing concurrent tenants
     corge.createApp({

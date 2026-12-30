@@ -363,7 +363,7 @@ describe('Corge v5.0.0 — Security Regression & Invariant Suite', () => {
     corge.internals.registry.clearEmailTemplates()
     corge.internals.registry.clearPaymentDefinitions()
     corge.internals.registry.registerCollections({}, true)
-    tokenCache.clear()
+    corge.internals.auth.clearAuthCaches()
   })
 
   afterEach(() => {
@@ -374,7 +374,7 @@ describe('Corge v5.0.0 — Security Regression & Invariant Suite', () => {
     corge.internals.registry.clearEmailTemplates()
     corge.internals.registry.clearPaymentDefinitions()
     corge.internals.registry.registerCollections({}, true)
-    tokenCache.clear()
+    corge.internals.auth.clearAuthCaches()
     for (const k of Object.keys(process.env)) {
       if (!(k in savedEnv)) delete process.env[k]
     }
@@ -3862,5 +3862,42 @@ describe('Corge v5.0.0 — Security Regression & Invariant Suite', () => {
     const merged = mergeFirestoreRules(baseRules, customRules)
     assert.equal(merged, customRules)
     assert.ok(now instanceof Date)
+  })
+
+  test('[v5.5-P1] Background revocation sync reuses bound Firestore instance & clearAuthCaches cancels interval cleanly', async (t) => {
+    let revDocReads = 0
+    const db = createMockFirestore()
+    const origDoc = db.doc
+    db.doc = (path: string) => {
+      const ref = origDoc(path)
+      if (path !== '_system/auth_revocations') return ref
+      return {
+        ...ref,
+        get: async () => {
+          revDocReads += 1
+          return ref.get()
+        }
+      }
+    }
+    const client = createMockCorge(db, { env: { ...corge.env, isDev: true }, userId: 'usr_bg', role: 'user' })
+    const session = new AuthSessionEngine(client)
+
+    t.mock.timers.enable({ apis: ['setInterval'] })
+    try {
+      await session.syncRevocations(true, true, false)
+      assert.equal(revDocReads, 1)
+
+      session.setTokenCache('tok_bg_sync_1', 'usr_bg', 'user', Date.now() + 60_000, true, true)
+      t.mock.timers.tick(2_000)
+      await new Promise((r) => setImmediate(r))
+      assert.equal(revDocReads, 2, 'Background revocation interval must query bound Firestore instance')
+
+      client.internals.auth.clearAuthCaches()
+      t.mock.timers.tick(6_000)
+      await new Promise((r) => setImmediate(r))
+      assert.equal(revDocReads, 2, 'clearAuthCaches must cancel background revocation interval')
+    } finally {
+      t.mock.timers.reset()
+    }
   })
 })
