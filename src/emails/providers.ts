@@ -37,6 +37,7 @@ export const buildResendPayload = (req: NormalizedEmailRequest): Record<string, 
         }))
       }
     : {}),
+  ...(req.headers && Object.keys(req.headers).length ? { headers: req.headers } : {}),
   ...(req.tags ? { tags: Object.entries(req.tags).map(([name, value]) => ({ name, value })) } : {})
 })
 
@@ -55,6 +56,9 @@ export const buildPostmarkPayload = (
   ...(!req.html && !req.text ? { TextBody: req.subject ?? 'Notification' } : {}),
   MessageStream: messageStream,
   ...(req.category ? { Tag: req.category.slice(0, 64) } : {}),
+  ...(req.headers && Object.keys(req.headers).length
+    ? { Headers: Object.entries(req.headers).map(([Name, Value]) => ({ Name, Value })) }
+    : {}),
   ...(req.tags ? { Metadata: req.tags } : {}),
   ...(req.attachments.length
     ? {
@@ -67,29 +71,35 @@ export const buildPostmarkPayload = (
     : {})
 })
 
-export const buildMailtrapPayload = (req: NormalizedEmailRequest): Record<string, unknown> => ({
-  from: { email: sanitizeHeaderValue(req.fromEmail), ...(req.fromName ? { name: sanitizeHeaderValue(req.fromName) } : {}) },
-  to: req.to.map((email) => ({ email })),
-  ...(req.cc?.length ? { cc: req.cc.map((email) => ({ email })) } : {}),
-  ...(req.bcc?.length ? { bcc: req.bcc.map((email) => ({ email })) } : {}),
-  ...(req.replyTo ? { headers: { 'Reply-To': req.replyTo } } : {}),
-  subject: sanitizeHeaderValue(req.subject ?? req.template ?? 'Notification'),
-  ...(req.html ? { html: req.html } : {}),
-  ...(req.text ? { text: req.text } : {}),
-  ...(!req.html && !req.text ? { text: req.subject ?? 'Notification' } : {}),
-  ...(req.category ? { category: req.category.slice(0, 255) } : {}),
-  ...(req.tags ? { custom_variables: req.tags } : {}),
-  ...(req.attachments.length
-    ? {
-        attachments: req.attachments.map((a) => ({
-          filename: a.filename,
-          content: a.contentBase64,
-          type: a.contentType,
-          disposition: 'attachment'
-        }))
-      }
-    : {})
-})
+export const buildMailtrapPayload = (req: NormalizedEmailRequest): Record<string, unknown> => {
+  const headers =
+    req.replyTo || (req.headers && Object.keys(req.headers).length)
+      ? { ...(req.headers ?? {}), ...(req.replyTo ? { 'Reply-To': req.replyTo } : {}) }
+      : undefined
+  return {
+    from: { email: sanitizeHeaderValue(req.fromEmail), ...(req.fromName ? { name: sanitizeHeaderValue(req.fromName) } : {}) },
+    to: req.to.map((email) => ({ email })),
+    ...(req.cc?.length ? { cc: req.cc.map((email) => ({ email })) } : {}),
+    ...(req.bcc?.length ? { bcc: req.bcc.map((email) => ({ email })) } : {}),
+    ...(headers ? { headers } : {}),
+    subject: sanitizeHeaderValue(req.subject ?? req.template ?? 'Notification'),
+    ...(req.html ? { html: req.html } : {}),
+    ...(req.text ? { text: req.text } : {}),
+    ...(!req.html && !req.text ? { text: req.subject ?? 'Notification' } : {}),
+    ...(req.category ? { category: req.category.slice(0, 255) } : {}),
+    ...(req.tags ? { custom_variables: req.tags } : {}),
+    ...(req.attachments.length
+      ? {
+          attachments: req.attachments.map((a) => ({
+            filename: a.filename,
+            content: a.contentBase64,
+            type: a.contentType,
+            disposition: 'attachment'
+          }))
+        }
+      : {})
+  }
+}
 
 const postEmailJson = async <T>(
   label: string,

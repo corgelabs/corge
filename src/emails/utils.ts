@@ -17,6 +17,34 @@ import type {
 } from './schema'
 
 const EMAIL_IDEM_LEASE_MS = 60_000
+const EMAIL_HEADER_NAME_RE = /^[A-Za-z0-9-]+$/
+const RESERVED_EMAIL_HEADERS = new Set([
+  'from',
+  'to',
+  'cc',
+  'bcc',
+  'subject',
+  'reply-to',
+  'content-type',
+  'mime-version',
+  'authorization',
+  'dkim-signature',
+  'return-path'
+])
+
+export const sanitizeCustomEmailHeaders = (
+  headers?: Record<string, string>
+): Record<string, string> | undefined => {
+  if (!headers) return undefined
+  const out: Record<string, string> = {}
+  for (const [rawName, rawVal] of Object.entries(headers)) {
+    const name = rawName.trim()
+    if (!EMAIL_HEADER_NAME_RE.test(name) || RESERVED_EMAIL_HEADERS.has(name.toLowerCase())) continue
+    const cleanVal = sanitizeHeaderValue(rawVal)
+    if (cleanVal) out[name] = cleanVal
+  }
+  return Object.keys(out).length > 0 ? out : undefined
+}
 
 export const normalizeEmail = (email: string): string => email.trim().toLowerCase()
 
@@ -104,6 +132,7 @@ export const buildNormalizedEmailRequest = (
   userId?: string
 ): NormalizedEmailRequest => {
   const f = resolveTemplateFields(parsed, tmpl, vars, emailsCfg)
+  const headers = sanitizeCustomEmailHeaders(parsed.headers)
   return {
     emailId,
     to: toList,
@@ -119,6 +148,7 @@ export const buildNormalizedEmailRequest = (
     ...(f.category ? { category: f.category } : {}),
     variables: vars,
     attachments,
+    ...(headers ? { headers } : {}),
     ...(parsed.tags ? { tags: parsed.tags } : {}),
     ...(parsed.idempotencyKey ? { idempotencyKey: parsed.idempotencyKey } : {}),
     ...(parsed.purpose ? { purpose: parsed.purpose } : {}),

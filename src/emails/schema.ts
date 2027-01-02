@@ -99,6 +99,7 @@ export const sendEmailInputSchema = z
     cc: z.array(z.string().email()).optional(),
     bcc: z.array(z.string().email()).optional(),
     attachments: z.array(emailAttachmentInputSchema).max(10).optional(),
+    headers: z.record(z.string().min(1).max(100), z.string().max(1000)).optional(),
     tags: z.record(z.string(), z.string()).optional(),
     idempotencyKey: z.string().max(200).optional(),
     purpose: z.string().optional()
@@ -176,6 +177,7 @@ export interface NormalizedEmailRequest {
   category?: string
   variables: Record<string, unknown>
   attachments: ResolvedAttachment[]
+  headers?: Record<string, string>
   tags?: Record<string, string>
   idempotencyKey?: string
   purpose?: string
