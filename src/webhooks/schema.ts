@@ -87,6 +87,25 @@ export type WebhookHttpTransport = (
   init: { method: 'POST'; headers: Record<string, string>; body: string; signal: AbortSignal }
 ) => Promise<{ ok: boolean; status: number; text: () => Promise<string> }>
 
+export interface DeliverWebhookOptions {
+  url: string
+  payload: Record<string, unknown> | string
+  headers?: Record<string, string>
+  hmac?: WebhookHmacSpec
+  timeoutMs?: number
+  maxAttempts?: number
+  backoffMs?: readonly number[]
+  allowHttp?: boolean
+  isDev?: boolean
+}
+
+export interface DeliverWebhookResult {
+  delivered: boolean
+  attempts: number
+  httpStatus?: number
+  error?: string
+}
+
 export const WEBHOOK_DELIVER_WORKFLOW = '_corge.webhook.deliver'
 
 export const defineWebhooks = <T extends WebhookTargetsMap>(targets: T): T => targets

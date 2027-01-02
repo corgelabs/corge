@@ -77,6 +77,8 @@ export type {
   CodeSearchResult
 } from './code'
 export type {
+  DeliverWebhookOptions,
+  DeliverWebhookResult,
   EmitWebhookOptions,
   EmitWebhookResult,
   HmacSigningPreset,
