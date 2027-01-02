@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import type { Context } from 'hono'
 import { getCookie } from 'hono/cookie'
 import { parseAuthorizationHeader, resolveTrustedRequestHtu, type VerifiedSessionToken } from '../auth'
-import { CORGE_CONFIG, type AppEnv, type DbAction, type DbRole, type DpopMode, type DpopRoutePolicy, type RateLimitConfig } from '../config'
+import { CORGE_CONFIG, type AppEnv, type DbAction, type DbRole, type DpopMode, type DpopRoutePolicy, type RateLimitConfig, type RateLimitSpec } from '../config'
 import type { EntryId } from '../db'
 import type { Corge } from '../index'
 import { constantTimeEqual, readRequestHeader } from '../utils'
@@ -16,6 +16,10 @@ const LOCALHOST_ORIGIN_RE = /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i
 const SAFE_HTTP_METHODS = new Set(['GET', 'HEAD', 'OPTIONS'])
 
 export const getClientIp = (c: Context<AppEnv>): string => {
+  if (CORGE_CONFIG.limits.trustCloudflareHeaders) {
+    const cfIp = readRequestHeader(c, 'cf-connecting-ip')?.trim()
+    if (cfIp) return cfIp
+  }
   const xff = readRequestHeader(c, 'x-forwarded-for')?.split(',').map((s) => s.trim()).filter(Boolean)
   if (xff && xff.length > 0) {
     const hops = Math.max(1, CORGE_CONFIG.limits.trustedProxyHops)
@@ -23,6 +27,53 @@ export const getClientIp = (c: Context<AppEnv>): string => {
   }
   return 'anon'
 }
+
+export const toRateLimitSpecs = (rl: RateLimitConfig | undefined): readonly RateLimitSpec[] => {
+  if (!rl) return []
+  return Array.isArray(rl) ? rl : [rl as RateLimitSpec]
+}
+
+const buildRateLimitKey = (c: Context<AppEnv>, spec: RateLimitSpec, prefix: string, userId?: EntryId): string =>
+  typeof spec.keyBy === 'function'
+    ? spec.keyBy(c)
+    : spec.keyBy === 'ip' || !userId
+      ? `${prefix}ip:${getClientIp(c)}`
+      : `${prefix}user:${userId}`
+
+const normalizeRateLimitSpecs = (cfgOrLimit: BaseRouteConfig | RateLimitConfig): readonly RateLimitSpec[] => {
+  const rl: RateLimitConfig | undefined = isBaseRouteConfig(cfgOrLimit)
+    ? cfgOrLimit.rateLimit !== undefined
+      ? cfgOrLimit.rateLimit
+      : cfgOrLimit.auth === 'public'
+        ? CORGE_CONFIG.limits.httpIp
+        : CORGE_CONFIG.limits.httpUser
+    : cfgOrLimit
+  return toRateLimitSpecs(rl)
+}
+
+export const resolveConcurrencyLimits = (
+  c: Context<AppEnv> | undefined,
+  cfg: BaseRouteConfig,
+  userId: EntryId
+): Array<{ key: string; max: number }> => {
+  if (!c || !cfg.rateLimit) return []
+  const prefix = cfg.path ? `${cfg.method ?? c.req.method}:${cfg.path}:` : ''
+  return toRateLimitSpecs(cfg.rateLimit)
+    .filter((s): s is RateLimitSpec & { maxConcurrency: number } => typeof s.maxConcurrency === 'number' && s.maxConcurrency > 0)
+    .map((s) => ({ key: `conc:${buildRateLimitKey(c, s, prefix, userId)}`, max: s.maxConcurrency }))
+}
+
+export const runWithRouteConcurrency = <T>(
+  corge: Corge,
+  c: Context<AppEnv> | undefined,
+  cfg: BaseRouteConfig,
+  userId: EntryId,
+  fn: () => Promise<T>
+): Promise<T> =>
+  resolveConcurrencyLimits(c, cfg, userId).reduceRight<() => Promise<T>>(
+    (next, lim) => () => corge.internals.resilience.withConcurrencyLimit(lim.key, lim.max, next),
+    fn
+  )()
 
 export const buildCallerAuthFromContext = (
   c: Context<AppEnv> | undefined,
@@ -95,23 +146,13 @@ export class RouterGuardEngine {
     this.#idem.withHttpIdempotency(...args)
 
   applyRateLimit = (c: Context<AppEnv>, cfgOrLimit: BaseRouteConfig | RateLimitConfig, userIdOrScope?: EntryId): void => {
-    const rl: RateLimitConfig = isBaseRouteConfig(cfgOrLimit)
-      ? cfgOrLimit.rateLimit !== undefined
-        ? cfgOrLimit.rateLimit
-        : cfgOrLimit.auth === 'public'
-          ? CORGE_CONFIG.limits.httpIp
-          : CORGE_CONFIG.limits.httpUser
-      : cfgOrLimit
-    if (!rl) return
+    const specs = normalizeRateLimitSpecs(cfgOrLimit)
+    if (specs.length === 0) return
     const userId = c.get('userId') || userIdOrScope
     const prefix = isBaseRouteConfig(cfgOrLimit) && cfgOrLimit.path ? `${cfgOrLimit.method ?? c.req.method}:${cfgOrLimit.path}:` : ''
-    const key =
-      typeof rl.keyBy === 'function'
-        ? rl.keyBy(c)
-        : rl.keyBy === 'ip' || !userId
-          ? `${prefix}ip:${getClientIp(c)}`
-          : `${prefix}user:${userId}`
-    this.#corge.internals.resilience.acquireHttpLimit(key, rl.max, rl.windowMs)
+    for (const spec of specs) {
+      this.#corge.internals.resilience.acquireHttpLimit(buildRateLimitKey(c, spec, prefix, userId), spec.max, spec.windowMs)
+    }
   }
 
   enforceCookieCsrf = (c: Context<AppEnv>): void => {

@@ -25,7 +25,7 @@ import { createCloudFunctions } from './functions'
 import { resolveMcpCaller, resolveRouteCaller } from './caller-auth'
 import {
   buildCallerAuthFromContext, buildUnifiedToolSchema, isRespondAsyncPreferred, mergeCorgeAndDomainRoutes,
-  resolveAllowedCorsOrigin, RouterGuardEngine, splitUnifiedToolInput
+  resolveAllowedCorsOrigin, RouterGuardEngine, runWithRouteConcurrency, splitUnifiedToolInput
 } from './guard'
 import type {
   CallerAuthInfo, CallerAuthResolver, CallerScopesResolver, CorgeAppInit, CorgeRouteId, RouteConfig,
@@ -97,11 +97,16 @@ export class RouterService {
   }
 
   #executeRoute = async (opts: ExecuteRouteParams): Promise<unknown> => {
+    const { cfg, userId, role, parsed, parsedParams, rawBody, callerAuth, c } = opts
+    await this.#guard.enforceGuard(c, cfg, userId, parsed, role, rawBody, parsedParams, callerAuth)
+    return runWithRouteConcurrency(this.#corge, c, cfg, userId, () => this.#executeRouteBody(opts))
+  }
+
+  #executeRouteBody = async (opts: ExecuteRouteParams): Promise<unknown> => {
     const {
       key, wfName, cfg, mode, runTask, parseOut, env, userId, role, parsed, parsedParams, parsedQuery,
       rawBody, signal, callerAuth, c, wait
     } = opts
-    await this.#guard.enforceGuard(c, cfg, userId, parsed, role, rawBody, parsedParams, callerAuth)
     const isDryRun = Boolean(parsed && typeof parsed === 'object' && (parsed as Record<string, unknown>).dryRun === true)
     const customDedupeKey = isDryRun
       ? undefined

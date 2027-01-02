@@ -3,7 +3,7 @@ import { CORGE_CONFIG, type AppEnv, type DbRole } from '../config'
 import type { EntryId } from '../db'
 import type { Corge } from '../index'
 import { readRequestHeader } from '../utils'
-import type { RouterGuardEngine } from './guard'
+import { toRateLimitSpecs, type RouterGuardEngine } from './guard'
 import type { CallerAuthInfo, CallerAuthResolver, CallerScopesResolver, RouteConfig } from './schema'
 
 export const isTextOrJsonBody = (c: Context<AppEnv>): boolean => {
@@ -83,6 +83,23 @@ const readRouteRawBody = async (
   return { rawInput, rawText, readBodyText: true }
 }
 
+const partitionRouteRateLimits = (cfg: RouteConfig) => {
+  const configuredSpecs = toRateLimitSpecs(cfg.rateLimit)
+  const ipSpecs = configuredSpecs.filter((spec) => spec.keyBy === 'ip')
+  const nonIpSpecs = configuredSpecs.filter((spec) => spec.keyBy !== 'ip')
+  const isIpOnly =
+    (configuredSpecs.length > 0 && nonIpSpecs.length === 0) ||
+    (cfg.rateLimit === undefined && cfg.auth === 'public')
+  const preAuthCfg =
+    ipSpecs.length > 0
+      ? { ...cfg, rateLimit: ipSpecs }
+      : cfg.rateLimit === undefined && cfg.auth === 'public'
+        ? cfg
+        : { ...cfg, rateLimit: CORGE_CONFIG.limits.httpIp }
+  const postAuthCfg = nonIpSpecs.length > 0 ? { ...cfg, rateLimit: nonIpSpecs } : cfg
+  return { isIpOnly, preAuthCfg, postAuthCfg }
+}
+
 export const resolveRouteCaller = async (opts: {
   corge: Corge
   c: Context<AppEnv>
@@ -104,11 +121,8 @@ export const resolveRouteCaller = async (opts: {
     cfg.authResolver === false
       ? undefined
       : (cfg.authResolver ?? (cfg.auth !== 'public' ? appAuthResolver : undefined))
-  const isIpRateLimit =
-    (cfg.rateLimit && cfg.rateLimit.keyBy === 'ip') || (cfg.rateLimit === undefined && cfg.auth === 'public')
-  if (effectiveResolver && cfg.rateLimit !== false) {
-    applyRateLimit(c, isIpRateLimit ? cfg : { ...cfg, rateLimit: CORGE_CONFIG.limits.httpIp })
-  }
+  const { isIpOnly, preAuthCfg, postAuthCfg } = partitionRouteRateLimits(cfg)
+  if (effectiveResolver && cfg.rateLimit !== false) applyRateLimit(c, preAuthCfg)
 
   let { rawInput, rawText, readBodyText } = await readRouteRawBody(c, cfg, method, Boolean(effectiveResolver))
   let callerAuth: CallerAuthInfo | undefined
@@ -126,12 +140,12 @@ export const resolveRouteCaller = async (opts: {
       c.set('userId', userId)
       c.set('userRole', role)
       c.set('callerAuth', callerAuth)
-      if (!isIpRateLimit) {
+      if (!isIpOnly) {
         const rateKey = userId || (resolved.provider ? `service:${resolved.provider}` : '')
-        if (rateKey) applyRateLimit(c, cfg, rateKey)
+        if (rateKey) applyRateLimit(c, postAuthCfg, rateKey)
       }
     } else {
-      userId = await authenticateRequest(c, isIpRateLimit ? (cfg.auth ?? 'user') : cfg)
+      userId = await authenticateRequest(c, isIpOnly ? (cfg.auth ?? 'user') : postAuthCfg)
       role = corge.internals.auth.resolveUserRole(userId, c.get('userRole') as DbRole | undefined)
     }
   } else {

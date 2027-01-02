@@ -873,8 +873,9 @@ export interface CorgeConfig {
     maxBodyBytes: number              // 25 MiB
     maxWaitMs: number                 // 60_000
     trustedProxyHops: number          // 1 (reads xff[xff.length - trustedProxyHops])
+    trustCloudflareHeaders: boolean   // false (when true, prefers CF-Connecting-IP over xff)
     httpUser: RateLimitSpec           // { max: 300, windowMs: 60_000, keyBy: 'user' }
-    httpIp: RateLimitSpec             // { max: 60, windowMs: 60_000, keyBy: 'ip' }
+    httpIp: RateLimitSpec             // { max: 60, windowMs: 60_000, keyBy: 'ip' } (routes also accept RateLimitSpec[] & maxConcurrency)
     buckets: {
       docai: { windowMs: number; max: number }      // 60s, 1800
       decisions: { windowMs: number; max: number }  // 60s, 2000
