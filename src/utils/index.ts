@@ -18,6 +18,7 @@ export {
   readRequestHeader,
   readTruncatedResponseText,
   resolveEnvScopedKey,
+  resolveSafePublicUrl,
   resolveScopedEnvMap,
   resolveTargetRole,
   verifyStandardWebhookHmac,

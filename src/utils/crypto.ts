@@ -363,41 +363,43 @@ export const isSafePublicUrl = (raw: string, opts?: { allowHttp?: boolean }): bo
   }
 }
 
-export const assertSafePublicUrl = async (
+export const resolveSafePublicUrl = async (
   raw: string,
   opts?: { skipDns?: boolean; allowHttp?: boolean }
-): Promise<URL> => {
+): Promise<{ url: URL; addresses: string[] }> => {
   if (!isSafePublicUrl(raw, { allowHttp: opts?.allowHttp })) {
     throw new Error(`Unsafe or non-public URL rejected: ${raw}`)
   }
   const u = new URL(raw)
   const host = u.hostname.replace(/^\[|\]$/g, '').replace(/\.+$/, '')
-  if (!opts?.skipDns && isIP(host) === 0) {
-    const lookupPromise = lookup(host, { all: true })
-    lookupPromise.catch(() => {})
-    let timer: ReturnType<typeof setTimeout> | undefined
-    const timeoutPromise = new Promise<never>((_, reject) => {
-      timer = setTimeout(
-        () => reject(Object.assign(new Error(`DNS lookup timed out for host: ${host}`), { transientDns: true })),
-        DNS_LOOKUP_TIMEOUT_MS
-      )
-      timer.unref?.()
-    })
-    let records: { address: string }[]
-    try {
-      records = await Promise.race([lookupPromise, timeoutPromise])
-    } catch (err) {
-      if (isDnsResolutionTransientError(err)) throw err
-      throw err
-    } finally {
-      if (timer) clearTimeout(timer)
-    }
-    if (records.length === 0 || records.some((r) => isPrivateOrReservedIp(r.address))) {
-      throw new Error(`URL resolved to private or reserved IP address: ${host}`)
-    }
+  if (isIP(host) !== 0) return { url: u, addresses: [host] }
+  if (opts?.skipDns) return { url: u, addresses: [] }
+  const lookupPromise = lookup(host, { all: true })
+  lookupPromise.catch(() => {})
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () => reject(Object.assign(new Error(`DNS lookup timed out for host: ${host}`), { transientDns: true })),
+      DNS_LOOKUP_TIMEOUT_MS
+    )
+    timer.unref?.()
+  })
+  let records: { address: string }[]
+  try {
+    records = await Promise.race([lookupPromise, timeoutPromise])
+  } finally {
+    if (timer) clearTimeout(timer)
   }
-  return u
+  if (records.length === 0 || records.some((r) => isPrivateOrReservedIp(r.address))) {
+    throw new Error(`URL resolved to private or reserved IP address: ${host}`)
+  }
+  return { url: u, addresses: records.map((r) => r.address) }
 }
+
+export const assertSafePublicUrl = async (
+  raw: string,
+  opts?: { skipDns?: boolean; allowHttp?: boolean }
+): Promise<URL> => (await resolveSafePublicUrl(raw, opts)).url
 
 export const assertAllowedRedirectUrl = (
   url: string | undefined,

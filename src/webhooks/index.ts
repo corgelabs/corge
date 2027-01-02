@@ -1,5 +1,6 @@
 export * from './schema'
 export { WebhooksService, getRegisteredWebhooks, registerWebhooks } from './service'
+export { createPinnedHttpTransport } from './transport'
 export {
   buildCanonicalSigningInput,
   buildWebhookDeliveryDocId,

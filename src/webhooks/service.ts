@@ -5,18 +5,20 @@ import type { DbListOptions, SelectModel } from '../db'
 import type { Corge } from '../index'
 import type { WorkflowRuntimeEntry } from '../tasks'
 import {
-  assertSafePublicUrl,
   isDnsResolutionTransientError,
   isSafePublicUrl,
+  resolveSafePublicUrl,
   resolveScopedEnvMap,
   withEnvIsDev,
   type HeaderSource
 } from '../utils'
 import {
-  WEBHOOK_DELIVER_WORKFLOW, webhookDeliveryJobSchema, type EmitWebhookOptions, type EmitWebhookResult,
+  WEBHOOK_DELIVER_WORKFLOW, webhookDeliveryJobSchema, type DeliverWebhookOptions, type DeliverWebhookResult,
+  type EmitWebhookOptions, type EmitWebhookResult,
   type EmitWebhookTargetResult, type HmacVerifyResult, type WebhookDeliveryJob, type WebhookHmacSpec,
   type WebhookHttpTransport, type WebhookTargetDefinition, type WebhookTargetsMap
 } from './schema'
+import { createPinnedHttpTransport, deliverDynamicWebhook } from './transport'
 import {
   buildWebhookDeliveryDocId, defaultFetchTransport, extractWebhookHttpStatus, matchesEventPattern,
   resolveHmacSecret, resolveHmacSourceMeta, resolveWebhookTargetUrl, signHmacRequest, testDeliveredKey,
@@ -74,6 +76,9 @@ export class WebhooksService {
   ): Promise<SelectModel<'webhook_delivery'>[]> =>
     this.#corge.db.list('webhook_delivery', options)
 
+  deliverTo = (opts: DeliverWebhookOptions): Promise<DeliverWebhookResult> =>
+    deliverDynamicWebhook(this.#corge, opts, testTransport)
+
   #buildDeliveryHeaders = (
     target: WebhookTargetDefinition,
     targetName: string,
@@ -117,15 +122,12 @@ export class WebhooksService {
   }
 
   #sendWebhookRequest = async (
-    parsed: WebhookDeliveryJob,
-    url: string,
-    headers: Record<string, string>,
-    rawBody: string,
-    target: WebhookTargetDefinition,
-    isDev: boolean
+    parsed: WebhookDeliveryJob, url: string, headers: Record<string, string>, rawBody: string,
+    target: WebhookTargetDefinition, isDev: boolean, pinnedAddresses: readonly string[] = []
   ): Promise<{ delivered: boolean; httpStatus: number }> => {
     const timeoutMs = target.timeoutMs ?? 10_000
-    const transport = testTransport ?? defaultFetchTransport
+    const transport =
+      testTransport ?? (pinnedAddresses.length > 0 ? createPinnedHttpTransport(pinnedAddresses) : defaultFetchTransport)
     const wfSignal = this.#corge.internals.workflows.getContext().signal
     const signal = AbortSignal.any([wfSignal, AbortSignal.timeout(timeoutMs)])
     const res = await transport(url, { method: 'POST', headers, body: rawBody, signal })
@@ -176,8 +178,9 @@ export class WebhooksService {
       !testTransport &&
       this.#corge.config.tasks.useCloudTasks &&
       this.#corge.internals.workflows.getActiveWorkflowStore()?.workflow.workflowName === WEBHOOK_DELIVER_WORKFLOW
+    let pinnedAddresses: string[] = []
     try {
-      await assertSafePublicUrl(url, { skipDns: Boolean(testTransport) })
+      pinnedAddresses = (await resolveSafePublicUrl(url, { skipDns: Boolean(testTransport) })).addresses
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       const isDnsTransient = isDnsResolutionTransientError(err)
@@ -194,7 +197,7 @@ export class WebhooksService {
       const headers = this.#buildDeliveryHeaders(target, parsed.target, url, rawBody, isDev, parsed.eventType, parsed.eventId, envMap)
       await this.#corge.internals.resilience.acquireLimit('webhooks')
       const breakerKey = target.breakerKey ?? `webhook-${parsed.target}`
-      const exec = () => this.#sendWebhookRequest(parsed, url, headers, rawBody, target, isDev)
+      const exec = () => this.#sendWebhookRequest(parsed, url, headers, rawBody, target, isDev, pinnedAddresses)
       return testTransport ? await exec() : await this.#corge.internals.resilience.circuitBreaker(breakerKey, exec, undefined, { isDev })
     } catch (err) {
       if (testTransport) testDeliveredIds.delete(testDeliveredKey(parsed.deliveryId, isDev))
