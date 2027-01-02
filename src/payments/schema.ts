@@ -363,9 +363,16 @@ export const paymentWebhookResultSchema = z.object({
 })
 export type PaymentWebhookResult = z.infer<typeof paymentWebhookResultSchema>
 
+export interface PaymentCustomerIdentity {
+  email?: string
+  name?: string
+  customData?: Record<string, string>
+}
+
 export interface PaymentCallOptions {
   provider?: PaymentProvider
   userId?: EntryId
+  customer?: PaymentCustomerIdentity
 }
 
 export interface ResolvedPurchaseItem {
