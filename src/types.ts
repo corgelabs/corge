@@ -37,6 +37,7 @@ export type {
   CallerAuthResolver,
   CallerScopesResolver,
   CorgeAppInit,
+  CorgeBuiltinRouteGroup,
   CorgeRouteOverrides,
   RouteConfig,
   RouteExecutionContext,

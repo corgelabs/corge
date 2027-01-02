@@ -414,7 +414,13 @@ export class RouterService {
       'tasks.status': buildTaskStatusRoute(), 'tasks.signal': buildTaskSignalRoute(), 'tasks.cancel': buildTaskCancelRoute()
     }
 
-    const allRoutes = mergeCorgeAndDomainRoutes(rawCorgeRoutes, init.corgeRouteOverrides ?? {}, attachmentTypesDesc, init.routes ?? {})
+    const allRoutes = mergeCorgeAndDomainRoutes(
+      rawCorgeRoutes,
+      init.corgeRouteOverrides ?? {},
+      attachmentTypesDesc,
+      init.routes ?? {},
+      init.disabledBuiltinGroups
+    )
     const routeInvokers = new Map<RouteConfig, WorkflowRegistryEntry['invoke']>()
     for (const [id, r] of Object.entries(allRoutes)) routeInvokers.set(r, this.#buildRouteInvoker(id, r, workflowRegistry, routeRegistryItems))
     registerRouteRuntime(allRoutes, routeInvokers, init.resolveCallerScopes)

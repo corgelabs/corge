@@ -1801,9 +1801,13 @@ export const { app, devApp, functions } = corge.createApp({
   context,
   agents,
   routes,
-  corgeRouteOverrides
+  corgeRouteOverrides,
+  // Optional: omit entire built-in route groups (`health` stays enabled unless explicitly overridden)
+  // disabledBuiltinGroups: ['files', 'chat', 'openai', 'attachments', 'emails', 'payments', 'cloud', 'code']
 })
 ```
+
+Built-in routes can also be omitted individually via `corgeRouteOverrides: { 'auth.sign-in.email': { disabled: true } }` (or re-enabled inside a disabled group with `{ disabled: false }`). Custom cookie-based `authResolver` implementations can enforce Origin / Sec-Fetch-Site / Content-Type CSRF protection via the public `corge.auth.enforceCookieCsrf(c)` helper.
 
 ---
 

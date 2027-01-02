@@ -91,12 +91,26 @@ export interface RouteExecutionContext<
   c: Context<AppEnv>
 }
 
+export type CorgeBuiltinRouteGroup =
+  | 'auth'
+  | 'files'
+  | 'chat'
+  | 'openai'
+  | 'attachments'
+  | 'emails'
+  | 'payments'
+  | 'cloud'
+  | 'code'
+  | 'tasks'
+  | 'routes'
+
 export interface BaseRouteConfig<I = any, O = any, P = any, Q = any> {
   mode?: RouteMode
   method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'ALL'
   path?: string
   workflowName?: string
   description?: string
+  disabled?: boolean
   auth?: AuthLevel
   dpop?: DpopRoutePolicy
   stepUp?: StepUpRequirement
@@ -194,7 +208,7 @@ export type CorgeRouteId =
 export type CorgeRouteOverride = Partial<
   Pick<
     RouteConfig,
-    'auth' | 'authResolver' | 'dpop' | 'stepUp' | 'rateLimit' | 'guard' | 'mcp' | 'tool' | 'timeout' | 'hedgeable' | 'description'
+    'disabled' | 'auth' | 'authResolver' | 'dpop' | 'stepUp' | 'rateLimit' | 'guard' | 'mcp' | 'tool' | 'timeout' | 'hedgeable' | 'description'
   >
 >
 
@@ -227,6 +241,7 @@ export interface WorkflowRegistryEntry {
 
 export interface CorgeAppInit {
   corgeRouteOverrides?: CorgeRouteOverrides
+  disabledBuiltinGroups?: readonly CorgeBuiltinRouteGroup[]
   attachmentTypes?: AttachmentTypesMap
   emailTemplates?: EmailTemplatesMap
   plans?: PlansMap
