@@ -136,9 +136,10 @@ export interface RateLimitSpec {
   max: number
   windowMs: number
   keyBy?: 'user' | 'ip' | ((c: Context<AppEnv>) => string)
+  maxConcurrency?: number
 }
 
-export type RateLimitConfig = RateLimitSpec | false
+export type RateLimitConfig = RateLimitSpec | readonly RateLimitSpec[] | false
 
 export type AiProvider = 'vertex' | 'anthropic' | 'openai'
 export type AiModelTier = 'default' | 'expert'
@@ -370,6 +371,7 @@ export interface CorgeConfig {
     maxBodyBytes: number
     maxWaitMs: number
     trustedProxyHops: number
+    trustCloudflareHeaders: boolean
     httpUser: RateLimitSpec
     httpIp: RateLimitSpec
     buckets: {

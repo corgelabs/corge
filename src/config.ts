@@ -131,6 +131,7 @@ export const CORGE_CONFIG: CorgeConfig = {
     maxBodyBytes: 25 * 1024 * 1024,
     maxWaitMs: 60_000,
     trustedProxyHops: 1,
+    trustCloudflareHeaders: false,
     httpUser: { max: 300, windowMs: 60_000, keyBy: 'user' },
     httpIp: { max: 60, windowMs: 60_000, keyBy: 'ip' },
     buckets: {
