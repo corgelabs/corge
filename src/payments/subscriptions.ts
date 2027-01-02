@@ -1,6 +1,7 @@
 import type { EntryId, SelectModel } from '../db'
 import type { Corge } from '../index'
 import { resolveEnvScopedKey } from '../utils'
+import { ensurePaymentCustomer, type MemoryCustomerStore } from './customers'
 import {
   buildPaddleItem,
   buildStripeLineItem,
@@ -18,6 +19,7 @@ import {
   type CancelSubscriptionInput,
   type ChangeTierInput,
   type PaymentCallOptions,
+  type PaymentCustomerIdentity,
   type PaymentProvider,
   type PlanDefinition,
   type PlanQuotaSpec,
@@ -39,6 +41,7 @@ const ACTIVE_SUB_STATUSES = new Set(['active', 'trialing', 'past_due', 'on_hold'
 export class PaymentsSubscriptionsEngine {
   readonly #corge: Corge
   readonly #providers: PaymentProviderClient
+  readonly #memoryCustomers: MemoryCustomerStore = new Map()
 
   constructor(corgeClient: Corge, providers: PaymentProviderClient) {
     this.#corge = corgeClient
@@ -51,114 +54,27 @@ export class PaymentsSubscriptionsEngine {
     return res
   }
 
-  #createProviderCustomer = async (
-    userId: EntryId, provider: PaymentProvider, doc: SelectModel<'payment_customer'>, locale?: string
-  ): Promise<string> => {
-    let providerCustomerId = `cus_dev_${provider}_${userId}`
-    if (this.#providers.getCreds(provider).isSyntheticDev) return providerCustomerId
+  readCustomer = async (userId: EntryId): Promise<SelectModel<'payment_customer'> | undefined> =>
+    this.#corge.config.gcpProject
+      ? this.#corge.db.read('payment_customer', userId, false, { bypassRbac: true })
+      : this.#memoryCustomers.get(userId)
 
-    const authUser =
-      (!doc.email || !doc.name) && this.#corge.config.gcpProject
-        ? await this.#corge.auth.getUser(userId).catch(() => undefined)
-        : undefined
-    const resolvedEmail = doc.email ?? authUser?.email ?? undefined
-    const resolvedName = doc.name ?? authUser?.name ?? undefined
-    const fallbackEmail = resolvedEmail ?? `${userId}@customer.local`
-    const fallbackName = resolvedName ?? userId
-    const custIdemKey = `cust_${provider}_${userId}`
-
-    if (provider === 'stripe') {
-      const created = await this.#providers.stripeCall(
-        'POST', '/customers',
-        { ...(resolvedEmail ? { email: resolvedEmail } : {}), ...(resolvedName ? { name: resolvedName } : {}), metadata: { userId } },
-        custIdemKey
-      )
-      return String(created.id ?? providerCustomerId)
+  #updateCustomer = async (userId: EntryId, patch: Partial<SelectModel<'payment_customer'>>): Promise<void> => {
+    if (!this.#corge.config.gcpProject) {
+      const cur = this.#memoryCustomers.get(userId)
+      if (cur) this.#memoryCustomers.set(userId, { ...cur, ...patch, updatedAt: new Date() })
+      return
     }
-    if (provider === 'dodo') {
-      const created = await this.#providers.dodoCall(
-        'POST', '/customers', { email: fallbackEmail, name: fallbackName, metadata: { userId } }, custIdemKey
-      )
-      return String(created.customer_id ?? created.id ?? providerCustomerId)
-    }
-    try {
-      const created = await this.#providers.paddleCall(
-        'POST', '/customers',
-        { email: fallbackEmail, name: fallbackName, ...(locale ? { locale } : {}), custom_data: { userId } },
-        custIdemKey
-      )
-      return String(created.id ?? providerCustomerId)
-    } catch (err) {
-      if ((typeof err === 'object' && err ? (err as { status?: number }).status : undefined) !== 409) throw err
-      const existingList = await this.#providers.paddleCall<Record<string, unknown>[]>(
-        'GET',
-        `/customers?email=${encodeURIComponent(fallbackEmail)}`
-      )
-      const matched = Array.isArray(existingList)
-        ? existingList.find((c) => {
-            const cd = c?.custom_data as Record<string, unknown> | undefined
-            return typeof cd?.userId === 'string' && cd.userId === userId
-          })
-        : undefined
-      if (!matched?.id) throw err
-      return String(matched.id)
-    }
+    await this.#corge.db.update('payment_customer', userId, patch, { bypassRbac: true })
   }
 
   ensureCustomer = async (
-    userId: EntryId, provider: PaymentProvider, locale?: string
+    userId: EntryId,
+    provider: PaymentProvider,
+    locale?: string,
+    customer?: PaymentCustomerIdentity
   ): Promise<{ doc: SelectModel<'payment_customer'>; providerCustomerId: string }> =>
-    this.#corge.internals.resilience.singleflight(
-      `pay_cust:${provider}:${userId}`,
-      async () => {
-        const db = this.#corge.db.firestore()
-        const custRef = db.collection('payment_customer').doc(userId)
-        const custField =
-          provider === 'stripe' ? 'stripeCustomerId' : provider === 'dodo' ? 'dodoCustomerId' : 'paddleCustomerId'
-        const readOrInitDoc = async (): Promise<SelectModel<'payment_customer'>> => {
-          const existing = await this.#corge.db.read('payment_customer', userId, false, { bypassRbac: true })
-          if (existing) return existing
-          const now = new Date()
-          const defaults = {
-            id: userId, userId, planId: this.#corge.config.payments.defaultPlanId,
-            subscriptionStatus: 'none' as const, cancelAtPeriodEnd: false,
-            bonusAiTokens: 0, credits: 0, bonusMetrics: {}, deleted: false, createdAt: now, updatedAt: now
-          }
-          await this.#corge.internals.resilience.acquireLimit('firestore')
-          await db.runTransaction(async (tx) => {
-            const snap = await tx.get(custRef)
-            if (!snap.exists || snap.data()?.deleted === true) tx.set(custRef, defaults)
-          })
-          return (await this.#corge.db.read('payment_customer', userId, false, { bypassRbac: true })) ?? defaults
-        }
-
-        const doc = await readOrInitDoc()
-        const existingCusId = doc[custField]
-        if (existingCusId) return { doc, providerCustomerId: existingCusId }
-
-        const providerCustomerId = await this.#createProviderCustomer(userId, provider, doc, locale)
-        await this.#corge.internals.resilience.acquireLimit('firestore')
-        const updated = await db.runTransaction(async (tx) => {
-          const snap = await tx.get(custRef)
-          const cur = (snap.exists ? snap.data() : doc) as Record<string, unknown>
-          const keepProvider = Boolean(
-            typeof cur.activeProvider === 'string' &&
-              typeof cur.subscriptionId === 'string' &&
-              !cur.subscriptionId.startsWith('sub_dev_') &&
-              ACTIVE_SUB_STATUSES.has(String(cur.subscriptionStatus ?? ''))
-          )
-          const patch: Record<string, unknown> = {
-            [custField]: providerCustomerId,
-            ...(keepProvider ? {} : { activeProvider: provider }),
-            updatedAt: new Date()
-          }
-          tx.set(custRef, patch, { merge: true })
-          return { ...doc, ...patch } as SelectModel<'payment_customer'>
-        })
-        return { doc: updated, providerCustomerId }
-      },
-      { scope: 'tenant' }
-    )
+    ensurePaymentCustomer(this.#corge, this.#providers, this.#memoryCustomers, userId, provider, locale, customer)
 
   applyProductGrants = async (userId: EntryId, productId?: string, grantKey?: string, quantity = 1): Promise<void> => {
     const prod = productId ? getProductDefinition(productId) : undefined
@@ -187,7 +103,7 @@ export class PaymentsSubscriptionsEngine {
     if (provider === 'paddle') {
       const { txnId, url, subscriptionId: pSubId } = await this.#providers.createPaddleCheckoutTransaction(providerCustomerId, item, returnUrl, idemKey, locale)
       if (!keepExistingActive && pSubId) {
-        await this.#corge.db.update('payment_customer', userId, { subscriptionId: pSubId, subscriptionStatus: 'none', activeProvider: 'paddle' }, { bypassRbac: true })
+        await this.#updateCustomer(userId, { subscriptionId: pSubId, subscriptionStatus: 'none', activeProvider: 'paddle' })
       }
       return { subscriptionId: pSubId ?? txnId, planId: plan.id, status: 'requires_action', provider: 'paddle', checkoutUrl: url }
     }
@@ -228,11 +144,12 @@ export class PaymentsSubscriptionsEngine {
     const checkoutUrl = res.payment_link ?? res.checkout_url ?? latestInv?.hosted_invoice_url
     const clientSecret = typeof latestPi?.client_secret === 'string' ? latestPi.client_secret : undefined
     if (status !== 'requires_action' || !keepExistingActive) {
-      await this.#corge.db.update(
-        'payment_customer', userId,
-        { ...(status === 'requires_action' ? {} : { planId: plan.id }), subscriptionId, subscriptionStatus: status === 'requires_action' ? 'none' : status, activeProvider: provider },
-        { bypassRbac: true }
-      )
+      await this.#updateCustomer(userId, {
+        ...(status === 'requires_action' ? {} : { planId: plan.id }),
+        subscriptionId,
+        subscriptionStatus: status === 'requires_action' ? 'none' : status,
+        activeProvider: provider
+      })
     }
     return {
       subscriptionId, planId: plan.id, status, provider,
@@ -253,7 +170,7 @@ export class PaymentsSubscriptionsEngine {
     return this.#providers.runWithFailover(
       opts?.provider,
       async (provider) => {
-        const { doc: existingDoc, providerCustomerId } = await this.ensureCustomer(userId, provider, parsed.locale)
+        const { doc: existingDoc, providerCustomerId } = await this.ensureCustomer(userId, provider, parsed.locale, opts?.customer)
         const existingPlan = existingDoc.planId ? getPlanDefinition(existingDoc.planId) : undefined
         const hasActivePaidSub = Boolean(
           existingDoc.subscriptionId &&
@@ -270,11 +187,9 @@ export class PaymentsSubscriptionsEngine {
         }
         if (plan.interval === 'free' || plan.amount === 0 || this.#providers.getCreds(provider).isSyntheticDev) {
           const subscriptionId = `sub_dev_${plan.id}_${userId}`
-          await this.#corge.db.update(
-            'payment_customer', userId,
-            { planId: plan.id, subscriptionId, subscriptionStatus: 'active', activeProvider: provider, cancelAtPeriodEnd: false },
-            { bypassRbac: true }
-          )
+          await this.#updateCustomer(userId, {
+            planId: plan.id, subscriptionId, subscriptionStatus: 'active', activeProvider: provider, cancelAtPeriodEnd: false
+          })
           return { subscriptionId, planId: plan.id, status: 'active', provider }
         }
         const item = this.#resolveItem({ plan: plan.id, metadata: parsed.metadata }, userId)

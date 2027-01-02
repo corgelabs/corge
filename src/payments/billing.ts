@@ -61,7 +61,7 @@ export class PaymentsBillingEngine {
     const idemKey = idempotencyPaymentKey('chk', parsed.idempotencyKey, userId)
 
     return this.#providers.runWithFailover(opts?.provider, async (provider) => {
-      const { providerCustomerId } = await this.#subs.ensureCustomer(userId, provider, parsed.locale)
+      const { providerCustomerId } = await this.#subs.ensureCustomer(userId, provider, parsed.locale, opts?.customer)
       if (this.#providers.getCreds(provider).isSyntheticDev) {
         const checkoutId = `chk_dev_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`
         return { checkoutId, url: appendQueryParam(successUrl, 'session_id', checkoutId), provider }
@@ -184,7 +184,7 @@ export class PaymentsBillingEngine {
     )
     const idemKey = idempotencyPaymentKey('pl', parsed.idempotencyKey, userId)
     return this.#providers.runWithFailover(opts?.provider, async (provider) => {
-      const { providerCustomerId } = await this.#subs.ensureCustomer(userId, provider, parsed.locale)
+      const { providerCustomerId } = await this.#subs.ensureCustomer(userId, provider, parsed.locale, opts?.customer)
       return this.#createProviderPaymentLink(provider, providerCustomerId, item, returnUrl, idemKey, parsed.locale)
     })
   }
@@ -278,7 +278,7 @@ export class PaymentsBillingEngine {
     return this.#providers.runWithFailover(
       opts?.provider,
       async (provider) => {
-        const { providerCustomerId } = await this.#subs.ensureCustomer(userId, provider)
+        const { providerCustomerId } = await this.#subs.ensureCustomer(userId, provider, undefined, opts?.customer)
         if (this.#providers.getCreds(provider).isSyntheticDev) {
           const invoiceId = `inv_dev_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`
           return {
@@ -337,14 +337,14 @@ export class PaymentsBillingEngine {
       this.#corge, undefined, this.#corge.config.payments.urls.returnUrl, 'https://localhost/billing'
     )
 
-    const existingCust = await this.#corge.db.read('payment_customer', userId, false, { bypassRbac: true })
+    const existingCust = await this.#subs.readCustomer(userId)
     const pinnedOverride: PaymentProvider | undefined =
       opts?.provider ?? (parsed.paymentMethodId && existingCust?.activeProvider ? existingCust.activeProvider : undefined)
 
     return this.#providers.runWithFailover(
       pinnedOverride,
       async (provider) => {
-        const { providerCustomerId } = await this.#subs.ensureCustomer(userId, provider)
+        const { providerCustomerId } = await this.#subs.ensureCustomer(userId, provider, undefined, opts?.customer)
         if (this.#providers.getCreds(provider).isSyntheticDev) {
           const chargeId = idemKey ? `chg_dev_${idemKey.slice(4, 20)}` : `chg_dev_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`
           if (item.kind === 'product') await this.#subs.applyProductGrants(userId, item.id, chargeId, item.quantity)

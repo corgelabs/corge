@@ -418,6 +418,7 @@ export namespace corge {
     export type ProductDefinition = T.ProductDefinition
     export type ProductsMap = T.ProductsMap
     export type PaymentCallOptions = T.PaymentCallOptions
+    export type PaymentCustomerIdentity = T.PaymentCustomerIdentity
     export type CreateCheckoutInput = T.CreateCheckoutInput
     export type CheckoutSessionResult = T.CheckoutSessionResult
     export type CreatePaymentLinkInput = T.CreatePaymentLinkInput

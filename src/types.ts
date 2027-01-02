@@ -194,6 +194,7 @@ export type {
   InvoiceResult,
   NormalizedPaymentWebhook,
   PaymentCallOptions,
+  PaymentCustomerIdentity,
   PaymentLinkResult,
   PaymentProvider,
   PaymentTransactionType,
