@@ -4,6 +4,16 @@ import type { AiConfig, AiModelTier, AiProvider } from '../config'
 
 export type { AiConfig, AiModelTier, AiProvider }
 
+export type AiByokProvider = 'openai' | 'anthropic' | 'openrouter'
+
+export interface AiByokCredentials {
+  provider: AiByokProvider
+  apiKey: string
+  model: string
+  baseUrl?: string
+  headers?: Record<string, string>
+}
+
 export type CorgeLanguageModel = Extract<LanguageModel, { specificationVersion: 'v4' }>
 
 export type AiUsageSource = 'generate' | 'vision' | 'decide' | 'chat' | 'embed'
@@ -181,6 +191,8 @@ export interface AiGenerateOptions<O = string> {
   system?: string
   schema?: z.ZodType<O>
   signal?: AbortSignal
+  byok?: AiByokCredentials
+  skipQuota?: boolean
 }
 
 export interface AiGenerateResult<O = string> {

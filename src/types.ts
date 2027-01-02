@@ -159,6 +159,8 @@ export type {
   WorkflowRuntimeEntry
 } from './tasks'
 export type {
+  AiByokCredentials,
+  AiByokProvider,
   AiGenerateOptions,
   AiGenerateResult,
   AiUsageSummary,
