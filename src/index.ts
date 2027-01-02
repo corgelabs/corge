@@ -313,8 +313,7 @@ export namespace corge {
     export type HmacVerifyResult = T.HmacVerifyResult
     export type HttpErrorOptions = T.HttpErrorOptions
     export type RoutesIntrospectionResponse = T.RoutesIntrospectionResponse
-    export type CollectionDefinition<S extends import('zod').ZodObject<any> = import('zod').ZodObject<any>> =
-      T.CollectionDefinition<S>
+    export type CollectionDefinition<S extends import('zod').ZodObject<any> = import('zod').ZodObject<any>> = T.CollectionDefinition<S>
     export type CollectionName = T.CollectionName
     export type DbListOptions<M = Record<string, unknown>> = T.DbListOptions<M>
     export type DbListPage<M> = T.DbListPage<M>
@@ -373,6 +372,8 @@ export namespace corge {
     export type WorkflowContext = T.WorkflowContext
     export type WorkflowRuntimeEntry = T.WorkflowRuntimeEntry
     export type AiProvider = T.AiProvider
+    export type AiByokProvider = T.AiByokProvider
+    export type AiByokCredentials = T.AiByokCredentials
     export type AiModelTier = T.AiModelTier
     export type AiConfig = T.AiConfig
     export type AiUsageSummary = T.AiUsageSummary
@@ -395,8 +396,7 @@ export namespace corge {
     export type AuthFlowEmailHook = T.AuthFlowEmailHook
     export type AuthFlowConfigSpec = T.AuthFlowConfigSpec
     export type EmailsConfig = T.EmailsConfig
-    export type EmailTemplateDefinition<S extends import('zod').ZodObject<any> = import('zod').ZodObject<any>> =
-      T.EmailTemplateDefinition<S>
+    export type EmailTemplateDefinition<S extends import('zod').ZodObject<any> = import('zod').ZodObject<any>> = T.EmailTemplateDefinition<S>
     export type EmailTemplatesMap = T.EmailTemplatesMap
     export type EmailAttachmentInput = T.EmailAttachmentInput
     export type EmailCallOptions = T.EmailCallOptions

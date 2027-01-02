@@ -1,8 +1,9 @@
 import { generateText, Output, type ModelMessage } from 'ai'
 import type { Corge } from '../index'
 import { AiDecisionsEngine } from './decisions'
-import { AiProvidersEngine } from './providers'
+import { AiProvidersEngine, byokLanguageModel } from './providers'
 import type {
+  AiByokCredentials,
   AiGenerateOptions,
   AiGenerateResult,
   AiProvider,
@@ -31,6 +32,8 @@ export class AiService {
   languageModel = (modelOrTier?: string, providerOverride?: AiProvider): CorgeLanguageModel =>
     this.#providers.languageModel(modelOrTier, providerOverride)
 
+  byokLanguageModel = (creds: AiByokCredentials): CorgeLanguageModel => byokLanguageModel(creds)
+
   describeImage = (documentUrl: string, signal?: AbortSignal): Promise<string> =>
     this.#vision.describeImage(documentUrl, signal)
 
@@ -44,9 +47,12 @@ export class AiService {
     promptOrMessages: string | ModelMessage[],
     opts?: AiGenerateOptions<O>
   ): Promise<AiGenerateResult<O>> => {
-    await this.#corge.internals.payments.enforceAiQuota()
+    const skipBilling = Boolean(opts?.byok || opts?.skipQuota)
+    if (!skipBilling) await this.#corge.internals.payments.enforceAiQuota()
     await this.#corge.internals.resilience.acquireLimit('ai')
-    const model = this.#providers.languageModel(opts?.model ?? 'default', opts?.provider, true)
+    const model = opts?.byok
+      ? byokLanguageModel(opts.byok)
+      : this.#providers.languageModel(opts?.model ?? 'default', opts?.provider, true)
     const messages: ModelMessage[] =
       typeof promptOrMessages === 'string'
         ? [{ role: 'user', content: [{ type: 'text', text: promptOrMessages }] }]
@@ -62,7 +68,7 @@ export class AiService {
         abortSignal: opts.signal
       })
       const usage = normalizeUsage(res.response.modelId || model.modelId, res.usage)
-      await this.#providers.trackUsage(usage, 'generate')
+      if (!skipBilling) await this.#providers.trackUsage(usage, 'generate')
       return { text: res.text, output: res.output as O, usage }
     }
 
@@ -74,7 +80,7 @@ export class AiService {
       abortSignal: opts?.signal
     })
     const usage = normalizeUsage(res.response.modelId || model.modelId, res.usage)
-    await this.#providers.trackUsage(usage, 'generate')
+    if (!skipBilling) await this.#providers.trackUsage(usage, 'generate')
     return { text: res.text, output: res.text as O, usage }
   }
 

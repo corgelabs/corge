@@ -6,6 +6,7 @@ import { embed } from 'ai'
 import type { Corge } from '../index'
 import { isTransientProviderError, runProviderFailover } from '../utils'
 import type {
+  AiByokCredentials,
   AiProvider,
   AiUsageSource,
   AiUsageSummary,
@@ -13,6 +14,24 @@ import type {
   JinaEmbeddingsWireResponse
 } from './schema'
 import { estimatePromptTokens, httpStatusError, isAiFailoverEligible, normalizeUsage, resolveModelForProvider, withSignalTimeout } from './utils'
+
+export const byokLanguageModel = (creds: AiByokCredentials): CorgeLanguageModel => {
+  const apiKey = creds.apiKey.trim()
+  const model = creds.model.trim()
+  if (!apiKey) throw new Error('BYOK apiKey is required')
+  if (!model) throw new Error('BYOK model is required')
+  const headers = creds.headers && Object.keys(creds.headers).length > 0 ? creds.headers : undefined
+  if (creds.provider === 'anthropic') {
+    const baseURL = creds.baseUrl?.trim().replace(/\/+$/, '') || undefined
+    return createAnthropic({ apiKey, ...(baseURL ? { baseURL } : {}), ...(headers ? { headers } : {}) })(model)
+  }
+  if (creds.provider === 'openrouter') {
+    const baseURL = (creds.baseUrl?.trim() || 'https://openrouter.ai/api/v1').replace(/\/+$/, '')
+    return createOpenAI({ apiKey, baseURL, ...(headers ? { headers } : {}) }).chat(model)
+  }
+  const baseURL = creds.baseUrl?.trim().replace(/\/+$/, '') || undefined
+  return createOpenAI({ apiKey, ...(baseURL ? { baseURL } : {}), ...(headers ? { headers } : {}) })(model)
+}
 
 let cachedVertexKey = ''
 let cachedVertexAnthropic: ReturnType<typeof createVertexAnthropic> | undefined
