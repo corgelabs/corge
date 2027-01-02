@@ -259,6 +259,7 @@ export namespace corge {
     export type DbAction = T.DbAction
     export type DbRole = T.DbRole
     export type CorgeAppInit = T.CorgeAppInit
+    export type CorgeBuiltinRouteGroup = T.CorgeBuiltinRouteGroup
     export type CorgeInternals = T.CorgeInternals
     export type CorgeRuntimeState = T.CorgeRuntimeState
     export type CorgeRouteOverrides = T.CorgeRouteOverrides

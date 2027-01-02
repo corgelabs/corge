@@ -1,4 +1,5 @@
-import { CORGE_CONFIG, type DpopTokenTransport } from '../config'
+import type { Context } from 'hono'
+import { CORGE_CONFIG, type AppEnv, type DpopTokenTransport } from '../config'
 import { getRegisteredCollectionNames, type EntryId } from '../db'
 import type { Corge } from '../index'
 import type { StepRunner } from '../tasks'
@@ -93,6 +94,9 @@ export class AuthService {
 
   verifyLogoutToken = (logoutToken: string, provider?: string, isDev?: boolean): Promise<BackchannelLogoutResult> =>
     this.#stepUp.verifyLogoutToken(logoutToken, provider, isDev)
+
+  enforceCookieCsrf = (c: Context<AppEnv>): void =>
+    this.#corge.internals.context.enforceCookieCsrf(c)
 
   sendVerificationEmail = (userId?: EntryId): Promise<{ sent: true; expiresInMinutes: number }> =>
     this.#recovery.sendVerificationEmail(userId)

@@ -8,7 +8,7 @@ import type { Corge } from '../index'
 import { constantTimeEqual, readRequestHeader } from '../utils'
 import { CORGE_ROUTE_DEFAULTS } from './defaults'
 import { buildUnifiedToolSchema, RouterIdempotencyEngine, splitUnifiedToolInput, type UnifiedToolSchemaResult } from './idempotency'
-import type { AuthLevel, BaseRouteConfig, CallerAuthInfo, CorgeRouteId, CorgeRouteOverrides, RouteConfig } from './schema'
+import type { AuthLevel, BaseRouteConfig, CallerAuthInfo, CorgeBuiltinRouteGroup, CorgeRouteId, CorgeRouteOverrides, RouteConfig } from './schema'
 
 export { buildUnifiedToolSchema, splitUnifiedToolInput, type UnifiedToolSchemaResult }
 
@@ -345,30 +345,41 @@ export class RouterGuardEngine {
   }
 }
 
+const isRouteGroupDisabled = (id: CorgeRouteId, disabledGroups?: ReadonlySet<CorgeBuiltinRouteGroup>): boolean => {
+  if (!disabledGroups || disabledGroups.size === 0 || id === 'health') return false
+  for (const group of disabledGroups) {
+    if (id.startsWith(`${group}.`)) return true
+  }
+  return false
+}
+
 export const mergeCorgeAndDomainRoutes = (
   rawCorgeRoutes: Record<CorgeRouteId, Partial<RouteConfig>>,
   overrides: CorgeRouteOverrides,
   attachmentTypesDesc: string,
-  domainRouteDefs: Record<string, RouteConfig<any, any, any, any>>
+  domainRouteDefs: Record<string, RouteConfig<any, any, any, any>>,
+  disabledBuiltinGroups?: readonly CorgeBuiltinRouteGroup[]
 ): Record<string, RouteConfig> => {
-  const corgeRoutes = Object.fromEntries(
-    (Object.keys(CORGE_ROUTE_DEFAULTS) as CorgeRouteId[]).map((id) => {
-      const scanExtras =
-        id === 'attachments.scan'
-          ? {
-              timeout: `${CORGE_CONFIG.tasks.scanDeadlineSeconds}s`,
-              ...(attachmentTypesDesc ? { description: `OCR + classify + extract structured fields for a single attachment ref. Recognised types: ${attachmentTypesDesc}; or other.` } : {})
-            }
-          : {}
-      const baseDef = CORGE_ROUTE_DEFAULTS[id]
-      const rawDef = rawCorgeRoutes[id]
-      const overrideDef = overrides[id]
-      const mergedGuard = baseDef.guard || rawDef?.guard || overrideDef?.guard ? { ...baseDef.guard, ...rawDef?.guard, ...overrideDef?.guard } : undefined
-      const merged = { mcp: false, ...baseDef, ...rawDef, ...scanExtras, ...(overrideDef ?? {}), ...(mergedGuard ? { guard: mergedGuard } : {}) } as RouteConfig
-      merged.mcp = merged.mcp === true
-      return [id, merged]
-    })
-  ) as Record<CorgeRouteId, RouteConfig>
+  const disabledSet = disabledBuiltinGroups?.length ? new Set(disabledBuiltinGroups) : undefined
+  const corgeRoutes: Record<string, RouteConfig> = {}
+  for (const id of Object.keys(CORGE_ROUTE_DEFAULTS) as CorgeRouteId[]) {
+    const baseDef = CORGE_ROUTE_DEFAULTS[id]
+    const rawDef = rawCorgeRoutes[id]
+    const overrideDef = overrides[id]
+    const disabled = overrideDef?.disabled ?? (isRouteGroupDisabled(id, disabledSet) ? true : baseDef.disabled)
+    if (disabled === true) continue
+    const scanExtras =
+      id === 'attachments.scan'
+        ? {
+            timeout: `${CORGE_CONFIG.tasks.scanDeadlineSeconds}s`,
+            ...(attachmentTypesDesc ? { description: `OCR + classify + extract structured fields for a single attachment ref. Recognised types: ${attachmentTypesDesc}; or other.` } : {})
+          }
+        : {}
+    const mergedGuard = baseDef.guard || rawDef?.guard || overrideDef?.guard ? { ...baseDef.guard, ...rawDef?.guard, ...overrideDef?.guard } : undefined
+    const merged = { mcp: false, ...baseDef, ...rawDef, ...scanExtras, ...(overrideDef ?? {}), disabled: false, ...(mergedGuard ? { guard: mergedGuard } : {}) } as RouteConfig
+    merged.mcp = merged.mcp === true
+    corgeRoutes[id] = merged
+  }
 
   const domainRoutes: Record<string, RouteConfig> = {}
   for (const [name, routeCfg] of Object.entries(domainRouteDefs)) {
