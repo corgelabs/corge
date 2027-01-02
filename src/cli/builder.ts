@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { cpSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { builtinModules, createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -99,15 +99,97 @@ const resolveWithExtensions = (basePath: string): string | undefined => {
   return undefined
 }
 
+const TS_SOURCE_EXT_RE = /\.(?:[cm]?ts|tsx)$/i
+
+const extractExportTarget = (entry: unknown, key = '.'): string | undefined => {
+  if (typeof entry === 'string') return key === '.' ? entry : undefined
+  if (!entry || typeof entry !== 'object') return undefined
+  const rec = entry as Record<string, unknown>
+  const target = key in rec ? rec[key] : key === '.' ? rec : undefined
+  if (typeof target === 'string') return target
+  if (target && typeof target === 'object') {
+    const cond = target as Record<string, unknown>
+    for (const k of ['import', 'default', 'node', 'module', 'require']) {
+      if (typeof cond[k] === 'string') return cond[k]
+    }
+  }
+  return undefined
+}
+
+const isTsPackageEntry = (pkgJson: Record<string, unknown>): boolean => {
+  for (const field of [extractExportTarget(pkgJson.exports, '.'), pkgJson.module, pkgJson.main]) {
+    if (typeof field === 'string' && TS_SOURCE_EXT_RE.test(field.trim())) return true
+  }
+  return false
+}
+
+const readPackageJson = (filePath: string): Record<string, unknown> | undefined => {
+  try {
+    return JSON.parse(readFileSync(filePath, 'utf8')) as Record<string, unknown>
+  } catch {
+    return undefined
+  }
+}
+
+export const collectWorkspaceTsPackages = (cwd = process.cwd()): string[] => {
+  const rootPkg = readPackageJson(join(cwd, 'package.json'))
+  if (!rootPkg) return []
+  const deps: Record<string, unknown> = {
+    ...((rootPkg.dependencies as Record<string, unknown> | undefined) ?? {}),
+    ...((rootPkg.devDependencies as Record<string, unknown> | undefined) ?? {})
+  }
+  const found: string[] = []
+  for (const [name, version] of Object.entries(deps)) {
+    if (name === '@corgelabs/corge') continue
+    const nmPath = join(cwd, 'node_modules', ...name.split('/'))
+    if (!existsSync(nmPath)) continue
+    const isWorkspace =
+      (typeof version === 'string' && version.startsWith('workspace:')) ||
+      (() => {
+        try {
+          return lstatSync(nmPath).isSymbolicLink()
+        } catch {
+          return false
+        }
+      })()
+    if (!isWorkspace) continue
+    const pkgDir = realpathSync(nmPath)
+    const pkgJson = readPackageJson(join(pkgDir, 'package.json'))
+    if (pkgJson && isTsPackageEntry(pkgJson)) found.push(name)
+  }
+  return found.sort()
+}
+
+const resolveWorkspaceTsImport = (cwd: string, specifier: string, pkgs: ReadonlySet<string>): string | undefined => {
+  for (const pkgName of pkgs) {
+    if (specifier !== pkgName && !specifier.startsWith(`${pkgName}/`)) continue
+    const subpath = specifier === pkgName ? '.' : `./${specifier.slice(pkgName.length + 1)}`
+    const nmPath = join(cwd, 'node_modules', ...pkgName.split('/'))
+    if (!existsSync(nmPath)) return undefined
+    const pkgDir = realpathSync(nmPath)
+    const pkgJson = readPackageJson(join(pkgDir, 'package.json'))
+    const target =
+      (pkgJson ? extractExportTarget(pkgJson.exports, subpath) : undefined) ??
+      (subpath === '.' ? ((pkgJson?.module ?? pkgJson?.main) as string | undefined) : subpath)
+    if (typeof target === 'string') {
+      const resolved = resolveWithExtensions(join(pkgDir, target))
+      if (resolved) return resolved
+    }
+    return resolveWithExtensions(join(pkgDir, subpath === '.' ? 'index' : subpath))
+  }
+  return undefined
+}
+
 /**
  * Shared esbuild resolver for `corge dev`, `corge build`, `corge test`, and `probeConsumerConfig`.
- * Resolves `@corgelabs/corge` subpaths, `@config|@routes|@services|@utils/*` aliases, and transitive
- * bare imports: consumer `cwd` first, then `@corgelabs/corge` `realpathSync` root as `file://` in ESM
- * (safe under strict `pnpm` isolation). Do not duplicate per-command `createRequire` hacks.
+ * Resolves `@corgelabs/corge` subpaths, `@config|@routes|@services|@utils/*` aliases, workspace TS packages,
+ * and transitive bare imports: consumer `cwd` first, then `@corgelabs/corge` `realpathSync` root as `file://`
+ * in ESM (safe under strict `pnpm` isolation). Do not duplicate per-command `createRequire` hacks.
  */
 export const corgeAliasPlugin = (cwd = process.cwd()): Plugin => {
   const builtinSet = new Set([...builtinModules, ...builtinModules.map((m) => `node:${m}`)])
   const cwdReq = createRequire(join(cwd, 'package.json'))
+  const workspaceTsPkgs = new Set(collectWorkspaceTsPackages(cwd))
   const corgeEntry = resolveCorgeEntrypoint(cwd)
   const corgeSqlEntry = resolveCorgeSqlEntrypoint(cwd)
   const corgeDpopEntry = resolveCorgeDpopEntrypoint(cwd)
@@ -146,6 +228,8 @@ export const corgeAliasPlugin = (cwd = process.cwd()): Plugin => {
         ) {
           return undefined
         }
+        const wsTarget = resolveWorkspaceTsImport(cwd, args.path, workspaceTsPkgs)
+        if (wsTarget) return { path: wsTarget, external: false }
         try {
           cwdReq.resolve(args.path)
           return undefined
@@ -190,6 +274,66 @@ export const buildConsumerApp = async (cwd = process.cwd(), target?: 'prod' | 'd
     ...(target ? { define: { 'process.env.CORGE_DEPLOY_TARGET': JSON.stringify(target) } } : {}),
     footer: { js: 'module.exports = module.exports.functions ?? functions;' },
     outfile: 'dist/index.cjs',
+    sourcemap: true
+  })
+
+  const srcContext = join(cwd, 'src/context')
+  if (existsSync(srcContext)) {
+    cpSync(srcContext, join(distDir, 'context'), { recursive: true })
+  }
+}
+
+const standaloneServerPlugin = (cwd: string): Plugin => ({
+  name: 'corge-standalone-server',
+  setup(b) {
+    b.onResolve({ filter: /^virtual:corge-node-server$/ }, () => ({
+      path: 'virtual:corge-node-server',
+      namespace: 'corge-server'
+    }))
+    b.onLoad({ filter: /^virtual:corge-node-server$/, namespace: 'corge-server' }, () => ({
+      contents: [
+        "import { serve } from '@hono/node-server'",
+        "import * as appMod from '@app-entry'",
+        "const useDev = process.env.CORGE_USE_DEV_APP === 'true'",
+        'const selected = useDev ? (appMod.devApp ?? appMod.app) : (appMod.app ?? appMod.devApp)',
+        'const fetch = (req, env, executionCtx) => {',
+        "  if (req.method === 'GET' && new URL(req.url).pathname === '/healthz') {",
+        "    return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } })",
+        '  }',
+        '  if (!selected?.fetch) {',
+        "    return new Response(JSON.stringify({ error: 'App entry missing fetch handler' }), { status: 500, headers: { 'content-type': 'application/json' } })",
+        '  }',
+        '  return selected.fetch(req, env, executionCtx)',
+        '}',
+        'const port = Number(process.env.PORT ?? 8080)',
+        "const hostname = process.env.HOST || '0.0.0.0'",
+        'const server = serve({ fetch, port, hostname })',
+        'const shutdown = () => { server.close(() => process.exit(0)) }',
+        "process.on('SIGTERM', shutdown)",
+        "process.on('SIGINT', shutdown)"
+      ].join('\n'),
+      loader: 'ts',
+      resolveDir: cwd
+    }))
+  }
+})
+
+export const buildStandaloneServer = async (cwd = process.cwd(), target?: 'prod' | 'dev'): Promise<void> => {
+  const distDir = join(cwd, 'dist')
+  rmSync(distDir, { recursive: true, force: true })
+  mkdirSync(distDir, { recursive: true })
+
+  await build({
+    absWorkingDir: cwd,
+    entryPoints: ['virtual:corge-node-server'],
+    bundle: true,
+    platform: 'node',
+    target: 'node24',
+    format: 'esm',
+    packages: 'external',
+    plugins: [standaloneServerPlugin(cwd), corgeAliasPlugin(cwd)],
+    ...(target ? { define: { 'process.env.CORGE_DEPLOY_TARGET': JSON.stringify(target) } } : {}),
+    outfile: 'dist/server.mjs',
     sourcemap: true
   })
 

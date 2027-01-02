@@ -122,7 +122,7 @@ src/
 │   ├── service.ts                # [Chat] ChatService facade (stream, ask, retrieveContext, getContext, messages, cancel)
 │   └── routes.ts                 # [Chat] corgeChatRoutes + Scoped MCP JSON-RPC handler (mcpRoute) + OpenAI-compatible endpoints
 ├── cli/
-│   ├── builder.ts                # [CLI] Consumer esbuild bundler & corgeAliasPlugin (subpaths + pnpm-safe cwd -> corge realpath dep resolution)
+│   ├── builder.ts                # [CLI] Consumer esbuild bundler (`dist/index.cjs` & `corge build --target=node` `dist/server.mjs`), workspace TS package bundling & corgeAliasPlugin
 │   ├── deployer.ts               # [CLI] Branch guard, Firestore/Storage rules & indexes merger, Firebase deploy (corge deploy)
 │   ├── dev-server.ts             # [CLI] Hot-reloading local Hono dev server with Secret Manager injection (corge dev)
 │   ├── env.ts                    # [CLI] GCP Secret Manager env injector (corge env)
