@@ -1,4 +1,4 @@
-import { buildConsumerApp } from '../src/cli/builder'
+import { buildConsumerApp, buildStandaloneServer } from '../src/cli/builder'
 import { deployConsumerApp } from '../src/cli/deployer'
 import { runDevServer } from '../src/cli/dev-server'
 import { runWithGcpEnv } from '../src/cli/env'
@@ -10,9 +10,14 @@ switch (command) {
   case 'dev':
     await runDevServer()
     break
-  case 'build':
-    await buildConsumerApp()
+  case 'build': {
+    const eqTarget = rest.find((a) => a.startsWith('--target='))?.slice('--target='.length)
+    const idxTarget = rest.indexOf('--target')
+    const target = eqTarget ?? (idxTarget !== -1 ? rest[idxTarget + 1] : undefined)
+    if (target === 'node') await buildStandaloneServer()
+    else await buildConsumerApp()
     break
+  }
   case 'deploy':
     await deployConsumerApp(rest[0] as 'prod' | 'dev' | undefined)
     break
@@ -49,7 +54,7 @@ switch (command) {
         '',
         'Commands:',
         '  corge dev                  Start local Hono dev server with GCP Secret Manager + watch mode',
-        '  corge build                Bundle src/index.ts + @corgelabs/corge into dist/index.cjs',
+        '  corge build [--target=node] Bundle src/index.ts into dist/index.cjs (or standalone dist/server.mjs)',
         '  corge deploy <prod|dev>    Guard branch, provision GCP infra, merge base rules/indexes & deploy',
         '  corge test [baseUrl]       Bundle and execute E2E contract test suite (optional live URL)',
         '  corge check                Run tsc --noEmit in workspace',
